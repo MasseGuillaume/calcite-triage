@@ -1,0 +1,455 @@
+diff --git a/core/build.gradle.kts b/core/build.gradle.kts
+index 61417f21c..9d717eb62 100644
+--- a/core/build.gradle.kts
++++ b/core/build.gradle.kts
+@@ -41,6 +41,7 @@ dependencies {
+ 
+     api("com.fasterxml.jackson.core:jackson-annotations")
+     api("org.apache.calcite.avatica:avatica-core")
++    api("org.apiguardian:apiguardian-api")
+ 
+     implementation("com.esri.geometry:esri-geometry-api")
+     implementation("com.fasterxml.jackson.core:jackson-core")
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+index d495a211b..3d33b29e0 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+@@ -22,6 +22,8 @@ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.model.JsonSchema;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ 
++import org.apiguardian.api.API;
++
+ /** Interface for reading connection properties within Calcite code. There is
+  * a method for every property. At some point there will be similar config
+  * classes for system and statement properties. */
+@@ -66,6 +68,12 @@ public interface CalciteConnectionConfig extends ConnectionConfig {
+   boolean spark();
+   /** @see CalciteConnectionProperty#FORCE_DECORRELATE */
+   boolean forceDecorrelate();
++  /** @see CalciteConnectionProperty#VOLCANO_COST_IO_PER_CPU */
++  @API(status = API.Status.EXPERIMENTAL, since = "1.22")
++  default double volcanoCostCpuPerIo() {
++    // Default implementation is for backward-compatibility reasons
++    return CalciteSystemProperty.VOLCANO_DEFAULT_CPU_PER_IO.value();
++  }
+   /** @see CalciteConnectionProperty#TYPE_SYSTEM */
+   <T> T typeSystem(Class<T> typeSystemClass, T defaultTypeSystem);
+   /** @see CalciteConnectionProperty#CONFORMANCE */
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+index b3c9d91f7..23c127f41 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+@@ -170,6 +170,11 @@ public class CalciteConnectionConfigImpl extends ConnectionConfigImpl
+         .getBoolean();
+   }
+ 
++  @Override public double volcanoCostCpuPerIo() {
++    return CalciteConnectionProperty.VOLCANO_COST_IO_PER_CPU.wrap(properties)
++        .getDouble();
++  }
++
+   public <T> T typeSystem(Class<T> typeSystemClass, T defaultTypeSystem) {
+     return CalciteConnectionProperty.TYPE_SYSTEM.wrap(properties)
+         .getPlugin(typeSystemClass, defaultTypeSystem);
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+index d3b9b5395..70f116eb4 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+@@ -23,6 +23,8 @@ import org.apache.calcite.model.JsonSchema;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.util.Bug;
+ 
++import org.apiguardian.api.API;
++
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.Locale;
+@@ -145,6 +147,11 @@ public enum CalciteConnectionProperty implements ConnectionProperty {
+    * If true (the default), Calcite de-correlates the plan. */
+   FORCE_DECORRELATE("forceDecorrelate", Type.BOOLEAN, true, false),
+ 
++  /** Specifies the factor how CPU units convert to IO. Integral numbers are preferred to avoid
++   * 2.4 vs 2,4 parsing issues. */
++  @API(status = API.Status.EXPERIMENTAL, since = "1.22")
++  VOLCANO_COST_IO_PER_CPU("volcanoCostIoPerCpu", Type.NUMBER, 10_000, false),
++
+   /** Type system. The name of a class that implements
+    * {@link org.apache.calcite.rel.type.RelDataTypeSystem} and has a public
+    * default constructor or an {@code INSTANCE} constant. */
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+index 041213fdb..0e77172fa 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+@@ -19,6 +19,8 @@ package org.apache.calcite.config;
+ import com.google.common.base.MoreObjects;
+ import com.google.common.collect.ImmutableSet;
+ 
++import org.apiguardian.api.API;
++
+ import java.io.File;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -27,7 +29,7 @@ import java.util.Locale;
+ import java.util.Properties;
+ import java.util.Set;
+ import java.util.function.Function;
+-import java.util.function.IntPredicate;
++import java.util.function.Predicate;
+ import java.util.stream.Stream;
+ 
+ /**
+@@ -89,6 +91,13 @@ public final class CalciteSystemProperty<T> {
+   public static final CalciteSystemProperty<Boolean> STRICT =
+       booleanProperty("calcite.strict.sql", false);
+ 
++  /**
++   * The default value fo
++   */
++  @API(status = API.Status.EXPERIMENTAL, since = "1.22")
++  public static final CalciteSystemProperty<Double> VOLCANO_DEFAULT_CPU_PER_IO =
++      doubleProperty("calcite.volcano.default.cpu_per_io", 100_000);
++
+   /**
+    * Whether to include a GraphViz representation when dumping the state of the Volcano planner.
+    */
+@@ -330,14 +339,28 @@ public final class CalciteSystemProperty<T> {
+    * </ol>
+    */
+   private static CalciteSystemProperty<Integer> intProperty(String key, int defaultValue,
+-      IntPredicate valueChecker) {
++      Predicate<Integer> valueChecker) {
++    return convertedProperty(key, defaultValue, Integer::parseInt, valueChecker);
++  }
++
++  private static CalciteSystemProperty<Double> doubleProperty(String key, double defaultValue) {
++    return doubleProperty(key, defaultValue, v -> true);
++  }
++
++  private static CalciteSystemProperty<Double> doubleProperty(String key, double defaultValue,
++      Predicate<Double> valueChecker) {
++    return convertedProperty(key, defaultValue, Double::parseDouble, valueChecker);
++  }
++
++  private static <T> CalciteSystemProperty<T> convertedProperty(String key, T defaultValue,
++      Function<String, T> converter, Predicate<T> valueChecker) {
+     return new CalciteSystemProperty<>(key, v -> {
+       if (v == null) {
+         return defaultValue;
+       }
+       try {
+-        int intVal = Integer.parseInt(v);
+-        return valueChecker.test(intVal) ? intVal : defaultValue;
++        T value = converter.apply(v);
++        return valueChecker.test(value) ? value : defaultValue;
+       } catch (NumberFormatException nfe) {
+         return defaultValue;
+       }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoCost.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoCost.java
+index f8d67ec6c..231795939 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoCost.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoCost.java
+@@ -16,10 +16,13 @@
+  */
+ package org.apache.calcite.plan.volcano;
+ 
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.plan.RelOptCost;
+ import org.apache.calcite.plan.RelOptCostFactory;
+ import org.apache.calcite.plan.RelOptUtil;
+ 
++import java.math.BigDecimal;
++import java.math.MathContext;
+ import java.util.Objects;
+ 
+ /**
+@@ -31,64 +34,81 @@ import java.util.Objects;
+ class VolcanoCost implements RelOptCost {
+   //~ Static fields/initializers ---------------------------------------------
+ 
++  private static final MathContext MATH_CONTEXT = new MathContext(5);
++
+   static final VolcanoCost INFINITY =
+       new VolcanoCost(
+           Double.POSITIVE_INFINITY,
+           Double.POSITIVE_INFINITY,
+-          Double.POSITIVE_INFINITY) {
++          Double.POSITIVE_INFINITY,
++          0) {
+         public String toString() {
+           return "{inf}";
+         }
+       };
+ 
+   static final VolcanoCost HUGE =
+-      new VolcanoCost(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE) {
++      new VolcanoCost(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE, 0) {
+         public String toString() {
+           return "{huge}";
+         }
++
++        @Override protected double overallCost() {
++          return Double.MAX_VALUE;
++        }
+       };
+ 
+   static final VolcanoCost ZERO =
+-      new VolcanoCost(0.0, 0.0, 0.0) {
++      new VolcanoCost(0.0, 0.0, 0.0, 0) {
+         public String toString() {
+           return "{0}";
+         }
+       };
+ 
+   static final VolcanoCost TINY =
+-      new VolcanoCost(1.0, 1.0, 0.0) {
++      new VolcanoCost(1.0, 1.0, 0.0, 0) {
+         public String toString() {
+           return "{tiny}";
+         }
+       };
+ 
+-  public static final RelOptCostFactory FACTORY = new Factory();
++  public static final Factory FACTORY = new Factory(
++      CalciteSystemProperty.VOLCANO_DEFAULT_CPU_PER_IO.value());
+ 
+   //~ Instance fields --------------------------------------------------------
+ 
+   final double cpu;
+   final double io;
+   final double rowCount;
++  final double cpuPerIo;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+-  VolcanoCost(double rowCount, double cpu, double io) {
++  VolcanoCost(double rowCount, double cpu, double io, double cpuPerIo) {
+     this.rowCount = rowCount;
+     this.cpu = cpu;
+     this.io = io;
++    this.cpuPerIo = cpuPerIo;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  protected double overallCost() {
++    if (isInfinite()) {
++      return Double.POSITIVE_INFINITY;
++    }
++    return cpu + io * cpuPerIo;
++  }
++
+   public double getCpu() {
+     return cpu;
+   }
+ 
+   public boolean isInfinite() {
+     return (this == INFINITY)
+-        || (this.rowCount == Double.POSITIVE_INFINITY)
+-        || (this.cpu == Double.POSITIVE_INFINITY)
+-        || (this.io == Double.POSITIVE_INFINITY);
++        || (rowCount == Double.POSITIVE_INFINITY)
++        || (cpu == Double.POSITIVE_INFINITY)
++        || (io == Double.POSITIVE_INFINITY);
+   }
+ 
+   public double getIo() {
+@@ -97,22 +117,18 @@ class VolcanoCost implements RelOptCost {
+ 
+   public boolean isLe(RelOptCost other) {
+     VolcanoCost that = (VolcanoCost) other;
+-    if (true) {
+-      return this == that
+-          || this.rowCount <= that.rowCount;
+-    }
+-    return (this == that)
+-        || ((this.rowCount <= that.rowCount)
+-        && (this.cpu <= that.cpu)
+-        && (this.io <= that.io));
++    return this == that
++        || that == INFINITY
++        || cpu <= that.cpu && io <= that.io
++        || overallCost() <= that.overallCost();
+   }
+ 
+   public boolean isLt(RelOptCost other) {
+-    if (true) {
+-      VolcanoCost that = (VolcanoCost) other;
+-      return this.rowCount < that.rowCount;
+-    }
+-    return isLe(other) && !equals(other);
++    VolcanoCost that = (VolcanoCost) other;
++    return this != that
++        && (cpu < that.cpu && io <= that.io
++        || cpu <= that.cpu && io < that.io
++        || overallCost() < that.overallCost());
+   }
+ 
+   public double getRows() {
+@@ -126,27 +142,19 @@ class VolcanoCost implements RelOptCost {
+   public boolean equals(RelOptCost other) {
+     return this == other
+         || other instanceof VolcanoCost
+-        && (this.rowCount == ((VolcanoCost) other).rowCount)
+-        && (this.cpu == ((VolcanoCost) other).cpu)
+-        && (this.io == ((VolcanoCost) other).io);
++        && this.cpu == ((VolcanoCost) other).cpu
++        && this.io == ((VolcanoCost) other).io;
+   }
+ 
+   @Override public boolean equals(Object obj) {
+-    if (obj instanceof VolcanoCost) {
+-      return equals((VolcanoCost) obj);
+-    }
+-    return false;
++    return obj instanceof RelOptCost && equals((RelOptCost) obj);
+   }
+ 
+   public boolean isEqWithEpsilon(RelOptCost other) {
+-    if (!(other instanceof VolcanoCost)) {
+-      return false;
+-    }
+     VolcanoCost that = (VolcanoCost) other;
+-    return (this == that)
+-        || ((Math.abs(this.rowCount - that.rowCount) < RelOptUtil.EPSILON)
+-        && (Math.abs(this.cpu - that.cpu) < RelOptUtil.EPSILON)
+-        && (Math.abs(this.io - that.io) < RelOptUtil.EPSILON));
++    return this == that
++        || Math.abs(this.cpu - that.cpu) < RelOptUtil.EPSILON
++        && Math.abs(this.io - that.io) < RelOptUtil.EPSILON;
+   }
+ 
+   public RelOptCost minus(RelOptCost other) {
+@@ -154,32 +162,29 @@ class VolcanoCost implements RelOptCost {
+       return this;
+     }
+     VolcanoCost that = (VolcanoCost) other;
++    assertSameCpuPerIo(that, " - ");
+     return new VolcanoCost(
+-        this.rowCount - that.rowCount,
+-        this.cpu - that.cpu,
+-        this.io - that.io);
++        rowCount - that.rowCount,
++        cpu - that.cpu,
++        io - that.io,
++        cpuPerIo);
+   }
+ 
+   public RelOptCost multiplyBy(double factor) {
+     if (this == INFINITY) {
+       return this;
+     }
+-    return new VolcanoCost(rowCount * factor, cpu * factor, io * factor);
++    return new VolcanoCost(
++        rowCount * factor, cpu * factor, io * factor, cpuPerIo);
+   }
+ 
+   public double divideBy(RelOptCost cost) {
+     // Compute the geometric average of the ratios of all of the factors
+     // which are non-zero and finite.
+     VolcanoCost that = (VolcanoCost) cost;
++    assertSameCpuPerIo(that, " / ");
+     double d = 1;
+     double n = 0;
+-    if ((this.rowCount != 0)
+-        && !Double.isInfinite(this.rowCount)
+-        && (that.rowCount != 0)
+-        && !Double.isInfinite(that.rowCount)) {
+-      d *= this.rowCount / that.rowCount;
+-      ++n;
+-    }
+     if ((this.cpu != 0)
+         && !Double.isInfinite(this.cpu)
+         && (that.cpu != 0)
+@@ -205,21 +210,47 @@ class VolcanoCost implements RelOptCost {
+     if ((this == INFINITY) || (that == INFINITY)) {
+       return INFINITY;
+     }
++    assertSameCpuPerIo(that, " + ");
+     return new VolcanoCost(
+-        this.rowCount + that.rowCount,
+-        this.cpu + that.cpu,
+-        this.io + that.io);
++        rowCount + that.rowCount,
++        cpu + that.cpu,
++        io + that.io,
++        cpuPerIo);
++  }
++
++  private void assertSameCpuPerIo(VolcanoCost that, String op) {
++    // static HUGE, ZERO, TINY instances have cpuPerIo=0
++    assert this.cpuPerIo == that.cpuPerIo || cpuPerIo == 0 || that.cpuPerIo == 0
++        : "Cost should have the same cpuPerIo. Actual costs are " + this + op + that;
++  }
++
++  private String format(double value) {
++    return new BigDecimal(value, MATH_CONTEXT).stripTrailingZeros().toPlainString();
+   }
+ 
+   public String toString() {
+-    return "{" + rowCount + " rows, " + cpu + " cpu, " + io + " io}";
++    return "{" + format(overallCost()) + " = "
++        + format(rowCount) + " rows, " + format(cpu) + " cpu, " + format(io) + " io}";
+   }
+ 
+   /** Implementation of {@link org.apache.calcite.plan.RelOptCostFactory}
+    * that creates {@link org.apache.calcite.plan.volcano.VolcanoCost}s. */
+-  private static class Factory implements RelOptCostFactory {
++  static class Factory implements RelOptCostFactory {
++    private final double cpuPerIo;
++
++    private Factory(double cpuPerIo) {
++      this.cpuPerIo = cpuPerIo;
++    }
++
++    public static Factory of(double cpuPerIo) {
++      if (cpuPerIo == FACTORY.cpuPerIo) {
++        return FACTORY;
++      }
++      return new Factory(cpuPerIo);
++    }
++
+     public RelOptCost makeCost(double dRows, double dCpu, double dIo) {
+-      return new VolcanoCost(dRows, dCpu, dIo);
++      return new VolcanoCost(dRows, dCpu, dIo, cpuPerIo);
+     }
+ 
+     public RelOptCost makeHugeCost() {
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index 6a1be86c2..11074f868 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -83,6 +83,7 @@ import java.util.Map;
+ import java.util.Set;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
++import javax.annotation.Nullable;
+ 
+ /**
+  * VolcanoPlanner optimizes queries by transforming expressions selectively
+@@ -263,7 +264,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+    */
+   public VolcanoPlanner(RelOptCostFactory costFactory, //
+       Context externalContext) {
+-    super(costFactory == null ? VolcanoCost.FACTORY : costFactory, //
++    super(costFactory == null ? costFactory(externalContext) : costFactory,
+         externalContext);
+     this.zeroCost = this.costFactory.makeZeroCost();
+     // If LOGGER is debug enabled, enable provenance information to be captured
+@@ -273,6 +274,16 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  private static RelOptCostFactory costFactory(@Nullable Context context) {
++    if (context == null) {
++      return VolcanoCost.FACTORY;
++    }
++    CalciteConnectionConfig config = context.unwrap(CalciteConnectionConfig.class);
++    double cpuPerIo = config != null ? config.volcanoCostCpuPerIo()
++        : CalciteSystemProperty.VOLCANO_DEFAULT_CPU_PER_IO.value();
++    return VolcanoCost.Factory.of(cpuPerIo);
++  }
++
+   protected VolcanoPlannerPhaseRuleMappingInitializer
+       getPhaseRuleMappingInitializer() {
+     return phaseRuleMap -> {

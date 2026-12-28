@@ -1,0 +1,608 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+index 16b7853bd..da119f355 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+@@ -94,6 +94,7 @@ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.function.Supplier;
+ 
+ import static org.apache.calcite.linq4j.tree.Expressions.constant;
+@@ -155,6 +156,10 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+ 
+   private final RexImplementorTable implementorTable;
+ 
++  /** Number of parameters of the lambdas that contain the code that this
++   * translator generates. */
++  private final int lambdaDepth;
++
+   /**
+    * Map from RexLiteral's variable name to its literal, which is often a
+    * ({@link org.apache.calcite.linq4j.tree.ConstantExpression}))
+@@ -192,7 +197,8 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+       RexBuilder builder,
+       SqlConformance conformance,
+       @Nullable Function1<String, InputGetter> correlates,
+-      RexImplementorTable implementorTable) {
++      RexImplementorTable implementorTable,
++      int lambdaDepth) {
+     this.program = program; // may be null
+     this.typeFactory = requireNonNull(typeFactory, "typeFactory");
+     this.conformance = requireNonNull(conformance, "conformance");
+@@ -203,6 +209,7 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     this.builder = requireNonNull(builder, "builder");
+     this.correlates = correlates; // may be null
+     this.implementorTable = requireNonNull(implementorTable, "implementorTable");
++    this.lambdaDepth = lambdaDepth;
+   }
+ 
+   /**
+@@ -254,7 +261,7 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     }
+     return new RexToLixTranslator(program, typeFactory, root, inputGetter,
+         list, staticList, new RexBuilder(typeFactory), conformance, null,
+-        implementorTable)
++        implementorTable, 0)
+         .setCorrelates(correlates)
+         .translateList(program.getProjectList(), storageTypes);
+   }
+@@ -281,7 +288,7 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     final RexToLixTranslator translator =
+         new RexToLixTranslator(null, typeFactory, root, null, list,
+             null, new RexBuilder(typeFactory), conformance, null,
+-            RexImpTable.INSTANCE);
++            RexImpTable.INSTANCE, 0);
+     return translator
+         .translateTableFunction(rexCall, inputEnumerable, inputPhysType,
+             outputPhysType);
+@@ -294,7 +301,7 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     final ParameterExpression root = DataContext.ROOT;
+     return new RexToLixTranslator(null, typeFactory, root, inputGetter, list,
+         null, new RexBuilder(typeFactory), conformance, null,
+-        RexImpTable.INSTANCE);
++        RexImpTable.INSTANCE, 0);
+   }
+ 
+   Expression translate(RexNode expr) {
+@@ -1391,7 +1398,7 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     RexToLixTranslator translator =
+         new RexToLixTranslator(program, typeFactory, root, inputGetter, list,
+             null, new RexBuilder(typeFactory), conformance, null,
+-            implementorTable);
++            implementorTable, 0);
+     translator = translator.setCorrelates(correlates);
+     return translator.translate(
+         condition,
+@@ -1412,7 +1419,8 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+       return this;
+     }
+     return new RexToLixTranslator(program, typeFactory, root, inputGetter, list,
+-        staticList, builder, conformance, correlates, implementorTable);
++        staticList, builder, conformance, correlates, implementorTable,
++        lambdaDepth);
+   }
+ 
+   public RexToLixTranslator setCorrelates(
+@@ -1421,7 +1429,8 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+       return this;
+     }
+     return new RexToLixTranslator(program, typeFactory, root, inputGetter, list,
+-        staticList, builder, conformance, correlates, implementorTable);
++        staticList, builder, conformance, correlates, implementorTable,
++        lambdaDepth);
+   }
+ 
+   public Expression getRoot() {
+@@ -1989,8 +1998,24 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+   }
+ 
+   @Override public Result visitLambda(RexLambda lambda) {
+-    final RexNode expression = lambda.getExpression();
+-    final List<RexLambdaRef> rexLambdaRefs = lambda.getParameters();
++    // Rename the parameters: a SQL name may not be a Java identifier, and a
++    // Java lambda may not redeclare a parameter of an enclosing lambda. A new
++    // name must be fresh (see RexLambda.withParameterNames); for example, it
++    // must not be "$lambda0" in x -> EXISTS(b, "$lambda0" -> "$lambda0" > x).
++    final int parameterCount = lambda.getParameters().size();
++    final Set<String> usedNames = lambda.getUsedNames();
++    final List<String> names = new ArrayList<>();
++    for (int i = 0; i < parameterCount; i++) {
++      final String prefix = "$lambda" + (lambdaDepth + i);
++      String name = prefix;
++      for (int k = 0; usedNames.contains(name); k++) {
++        name = prefix + "_" + k;
++      }
++      names.add(name);
++    }
++    final RexLambda renamed = lambda.withParameterNames(names);
++    final RexNode expression = renamed.getExpression();
++    final List<RexLambdaRef> rexLambdaRefs = renamed.getParameters();
+ 
+     // Prepare parameter expressions for lambda expression
+     final ParameterExpression[] parameterExpressions =
+@@ -2008,7 +2033,10 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     }
+ 
+     // Generate code for lambda expression body
+-    final RexToLixTranslator exprTranslator = this.setBlock(new BlockBuilder());
++    final RexToLixTranslator exprTranslator =
++        new RexToLixTranslator(program, typeFactory, root, inputGetter,
++            new BlockBuilder(), staticList, builder, conformance, correlates,
++            implementorTable, lambdaDepth + parameterCount);
+     final Result exprResult = expression.accept(exprTranslator);
+     exprTranslator.list.add(
+         Expressions.return_(null, exprResult.valueVariable));
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 25d2b65c1..efdf42280 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -135,10 +135,12 @@ import java.util.Collections;
+ import java.util.Deque;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.IdentityHashMap;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
+@@ -694,6 +696,15 @@ public abstract class SqlImplementor {
+     final int fieldCount;
+     private final boolean ignoreCast;
+ 
++    /** Identifiers that this context created for references to lambda
++     * parameters. */
++    private final Set<SqlIdentifier> lambdaRefIdentifiers =
++        Collections.newSetFromMap(new IdentityHashMap<>());
++
++    /** Names of the parameters of the lambdas that contain the expression
++     * that this context converts. */
++    private final List<String> lambdaParameterNames = new ArrayList<>();
++
+     protected Context(SqlDialect dialect, int fieldCount) {
+       this(dialect, fieldCount, false);
+     }
+@@ -740,6 +751,79 @@ public abstract class SqlImplementor {
+       return node;
+     }
+ 
++    /** Converts a lambda, keeping the names of its parameters. */
++    private SqlLambda lambdaToSqlWithNames(@Nullable RexProgram program,
++        RexLambda lambda) {
++      final SqlNodeList parameters = new SqlNodeList(POS);
++      for (RexLambdaRef parameter : lambda.getParameters()) {
++        parameters.add(toSql(program, parameter));
++        lambdaParameterNames.add(parameter.getName());
++      }
++      try {
++        final SqlNode expression = toSql(program, lambda.getExpression());
++        return new SqlLambda(POS, parameters, expression);
++      } finally {
++        // Remove the names added above: outside the body of the lambda, its
++        // parameters are not in scope
++        final int size = lambdaParameterNames.size();
++        lambdaParameterNames.subList(size - lambda.getParameters().size(), size)
++            .clear();
++      }
++    }
++
++    /** Converts a lambda. Renames a parameter if its name is the name of
++     * a parameter of an enclosing lambda, or the first name of an identifier
++     * in the body that is not a parameter, such as a column; else, in the
++     * generated SQL, the parameter would hide that name. */
++    private SqlNode lambdaToSql(@Nullable RexProgram program,
++        RexLambda lambda) {
++      // Upper-case names that the parameters must not have
++      final Set<String> usedNames = new HashSet<>();
++      for (String name : lambdaParameterNames) {
++        usedNames.add(name.toUpperCase(Locale.ROOT));
++      }
++      final SqlLambda sqlLambda = lambdaToSqlWithNames(program, lambda);
++      sqlLambda.getExpression().accept(new SqlBasicVisitor<@Nullable Void>() {
++        @Override public @Nullable Void visit(SqlIdentifier id) {
++          if (!lambdaRefIdentifiers.contains(id)) {
++            usedNames.add(id.names.get(0).toUpperCase(Locale.ROOT));
++          }
++          return null;
++        }
++      });
++      boolean clash = false;
++      for (RexLambdaRef parameter : lambda.getParameters()) {
++        clash |= usedNames.contains(parameter.getName().toUpperCase(Locale.ROOT));
++      }
++      if (!clash) {
++        return sqlLambda;
++      }
++      // A new name must also differ from the names of the parameters of this
++      // lambda, and be fresh (see RexLambda.withParameterNames): else it
++      // would capture references
++      final Set<String> avoidedNames = new HashSet<>(usedNames);
++      for (RexLambdaRef parameter : lambda.getParameters()) {
++        avoidedNames.add(parameter.getName().toUpperCase(Locale.ROOT));
++      }
++      for (String name : lambda.getUsedNames()) {
++        avoidedNames.add(name.toUpperCase(Locale.ROOT));
++      }
++      // A parameter without a clash keeps its name
++      final List<String> names = new ArrayList<>();
++      for (RexLambdaRef parameter : lambda.getParameters()) {
++        String name = parameter.getName();
++        if (usedNames.contains(name.toUpperCase(Locale.ROOT))) {
++          for (int i = 0; avoidedNames.contains(name.toUpperCase(Locale.ROOT));
++               i++) {
++            name = parameter.getName() + i;
++          }
++          avoidedNames.add(name.toUpperCase(Locale.ROOT));
++        }
++        names.add(name);
++      }
++      return lambdaToSqlWithNames(program, lambda.withParameterNames(names));
++    }
++
+     /** Converts an expression from {@link RexNode} to {@link SqlNode}
+      * format.
+      *
+@@ -947,17 +1031,14 @@ public abstract class SqlImplementor {
+         }
+ 
+       case LAMBDA:
+-        final RexLambda lambda = (RexLambda) rex;
+-        final SqlNodeList parameters = new SqlNodeList(POS);
+-        for (RexLambdaRef parameter : lambda.getParameters()) {
+-          parameters.add(toSql(program, parameter));
+-        }
+-        final SqlNode expression = toSql(program, lambda.getExpression());
+-        return new SqlLambda(POS, parameters, expression);
++        return lambdaToSql(program, (RexLambda) rex);
+ 
+       case LAMBDA_REF:
+         final RexLambdaRef lambdaRef = (RexLambdaRef) rex;
+-        return new SqlIdentifier(lambdaRef.getName(), POS);
++        final SqlIdentifier lambdaRefIdentifier =
++            new SqlIdentifier(lambdaRef.getName(), POS);
++        lambdaRefIdentifiers.add(lambdaRefIdentifier);
++        return lambdaRefIdentifier;
+ 
+       default:
+         if (rex instanceof RexOver) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexLambda.java b/core/src/main/java/org/apache/calcite/rex/RexLambda.java
+index 6060b95fe..8a244944e 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexLambda.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexLambda.java
+@@ -25,8 +25,11 @@ import com.google.common.collect.ImmutableList;
+ 
+ import org.jspecify.annotations.Nullable;
+ 
++import java.util.ArrayList;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Objects;
++import java.util.Set;
+ 
+ import static java.util.Objects.requireNonNull;
+ 
+@@ -138,6 +141,116 @@ public class RexLambda extends RexNode {
+     return parameters;
+   }
+ 
++  /** Returns the names used in the body of this lambda
++   * (see {@link #withParameterNames}): the names of the parameters of the
++   * inner lambdas, and the names of the references to parameters of outer
++   * lambdas. For the lambda {@code x -> EXISTS(b, y -> y > w)} in
++   * {@code w -> EXISTS(a, x -> EXISTS(b, y -> y > w))}, they are Y and W. */
++  public Set<String> getUsedNames() {
++    final Set<String> parameterNames = new HashSet<>();
++    for (RexLambdaRef parameter : parameters) {
++      parameterNames.add(parameter.getName());
++    }
++    final Set<String> names = new HashSet<>();
++    expression.accept(new RexVisitorImpl<@Nullable Void>(true) {
++      @Override public @Nullable Void visitLambda(RexLambda lambda) {
++        for (RexLambdaRef parameter : lambda.getParameters()) {
++          names.add(parameter.getName());
++        }
++        return super.visitLambda(lambda);
++      }
++
++      @Override public @Nullable Void visitLambdaRef(RexLambdaRef ref) {
++        // A reference with another name refers to a parameter of an inner
++        // lambda, whose name is added above, or of an outer lambda
++        if (!parameterNames.contains(ref.getName())) {
++          names.add(ref.getName());
++        }
++        return null;
++      }
++    });
++    return names;
++  }
++
++  /** Returns this lambda with its parameters alpha-renamed.
++   *
++   * <p>Each new name must be fresh, unless it is the current name of the
++   * parameter: it differs from the other new names and from the names in
++   * {@link #getUsedNames()}, that is, from the names of the parameters of
++   * inner lambdas and of the references to parameters of outer lambdas.
++   * A name that is not fresh would capture references. Renaming X to Y in
++   * {@code x -> EXISTS(b, y -> y > x)} would give
++   * {@code y -> EXISTS(b, y -> y > y)}, where the inner lambda captures the
++   * renamed reference. Renaming X to W in {@code w -> EXISTS(b, x -> x > w)}
++   * would give {@code w -> EXISTS(b, w -> w > w)}, where the renamed
++   * parameter captures the reference to W. This method throws if a name is
++   * not fresh.
++   *
++   * <p>Each reference in the body to a parameter of this lambda gets the new
++   * name, and keeps its index. For example, renaming X in
++   * {@code x -> EXISTS(b, y -> y > x)} renames the reference to X in
++   * {@code y > x}.
++   *
++   * @param freshNames New names of the parameters, one for each parameter,
++   *                   in order */
++  public RexLambda withParameterNames(List<String> freshNames) {
++    final Set<String> usedNames = getUsedNames();
++    final Set<String> newNames = new HashSet<>();
++    for (Ord<RexLambdaRef> p : Ord.zip(parameters)) {
++      final String name = freshNames.get(p.i);
++      Litmus.THROW.check(newNames.add(name),
++          "Cannot give the name {} to two parameters of a lambda", name);
++      Litmus.THROW.check(name.equals(p.e.getName())
++              || !usedNames.contains(name),
++          "Cannot rename lambda parameter {} to {}: the name is not fresh",
++          p.e.getName(), name);
++    }
++    final List<RexLambdaRef> newParameters = new ArrayList<>();
++    for (Ord<RexLambdaRef> p : Ord.zip(parameters)) {
++      newParameters.add(
++          new RexLambdaRef(p.e.getIndex(), freshNames.get(p.i),
++              p.e.getType()));
++    }
++    final RexNode newExpression = expression.accept(new RexShuttle() {
++      // TODO: remove innerNames when it's known that it's illegal to build a
++      // lambda whose parameter has the name of a parameter of an inner lambda
++
++      /** Names of the parameters of the inner lambdas whose scope contains
++       * the current node. */
++      final List<String> innerNames = new ArrayList<>();
++
++      @Override public RexNode visitLambda(RexLambda lambda) {
++        final int size = innerNames.size();
++        for (RexLambdaRef parameter : lambda.getParameters()) {
++          innerNames.add(parameter.getName());
++        }
++        final RexNode e = super.visitLambda(lambda);
++        // Remove the names added above: outside the scope of the inner
++        // lambda, its parameters are not visible
++        innerNames.subList(size, innerNames.size()).clear();
++        return e;
++      }
++
++      @Override public RexNode visitLambdaRef(RexLambdaRef ref) {
++        if (innerNames.contains(ref.getName())) {
++          // A parameter of an inner lambda has this name and hides the
++          // parameter of this lambda
++          return ref;
++        }
++        for (int i = 0; i < parameters.size(); i++) {
++          if (parameters.get(i).getName().equals(ref.getName())) {
++            // Change only the name: the index of the reference may differ
++            // from the index of the parameter
++            return new RexLambdaRef(ref.getIndex(), freshNames.get(i),
++                ref.getType());
++          }
++        }
++        return ref;
++      }
++    });
++    return new RexLambda(newParameters, newExpression);
++  }
++
+   @Override public boolean equals(@Nullable Object o) {
+     return this == o
+         || o instanceof RexLambda
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 6e6d6807f..fa033ea6c 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -11428,6 +11428,70 @@ class RelToSqlConverterTest {
+         .throws_(error4);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7996">[CALCITE-7996]
++   * Lambda parameter names leak in generated code</a>. */
++  @Test void testLambdaParameterNameClash() {
++    // The lambda parameter has the name of the column that the lambda body
++    // reads. In the generated SQL, the parameter must have another name, else
++    // the body reads the parameter instead of the column.
++    final String sql = "select \"EXISTS\"(array[1, 2],\n"
++        + "  \"product_id\" -> \"product_id\" > p.\"product_id\") as r\n"
++        + "from \"foodmart\".\"product\" as p";
++    final String expected = "SELECT EXISTS(ARRAY[1, 2], "
++        + "\"product_id0\" -> \"product_id0\" > \"product_id\") AS \"R\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(sql)
++        .withLibrary(SqlLibrary.SPARK)
++        .ok(expected);
++
++    // The lambda of D moves into the body of the lambda of R, and both
++    // lambdas have a parameter X. In the generated SQL, the parameters must
++    // have different names, else the SQL is not valid.
++    final String sql2 = "select \"EXISTS\"(array[1], x -> x > 0 and d) as r\n"
++        + "from (select \"EXISTS\"(array[2], x -> x > 1) as d\n"
++        + "  from \"foodmart\".\"product\")";
++    final String expected2 = "SELECT EXISTS(ARRAY[1], \"X\" -> \"X\" > 0 AND "
++        + "EXISTS(ARRAY[2], \"X0\" -> \"X0\" > 1)) AS \"R\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(sql2)
++        .withLibrary(SqlLibrary.SPARK)
++        .ok(expected2);
++
++    // As in the first query, the outer parameter "product_id" must have
++    // another name. The new name may not be "product_id0", the name of the
++    // parameter of the inner lambda, else in "product_id0" > "product_id",
++    // the inner lambda would read its own parameter twice.
++    final String sql3 = "select \"EXISTS\"(array[1, 2],\n"
++        + "  \"product_id\" -> \"EXISTS\"(array[3],\n"
++        + "    \"product_id0\" -> \"product_id0\" > \"product_id\")\n"
++        + "  and \"product_id\" > p.\"product_id\") as r\n"
++        + "from \"foodmart\".\"product\" as p";
++    final String expected3 = "SELECT EXISTS(ARRAY[1, 2], \"product_id1\" -> "
++        + "EXISTS(ARRAY[3], \"product_id0\" -> \"product_id0\" > \"product_id1\") "
++        + "AND \"product_id1\" > \"product_id\") AS \"R\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(sql3)
++        .withLibrary(SqlLibrary.SPARK)
++        .ok(expected3);
++
++    // The lambda parameter has the name of a table alias that the generated
++    // SQL uses in a qualified column name, such as "product0"."product_id".
++    // In the generated SQL, the parameter must have another name, else the
++    // qualified name would read a field of the parameter.
++    final String sql4 = "select \"EXISTS\"(array[1, 2],\n"
++        + "  \"product0\" -> \"product0\" > p2.\"product_id\") as r\n"
++        + "from \"foodmart\".\"product\" as p1\n"
++        + "join \"foodmart\".\"product\" as p2 on true";
++    final String expected4 = "SELECT EXISTS(ARRAY[1, 2], "
++        + "\"product00\" -> \"product00\" > \"product0\".\"product_id\") AS \"R\"\n"
++        + "FROM \"foodmart\".\"product\",\n"
++        + "\"foodmart\".\"product\" AS \"product0\"";
++    sql(sql4)
++        .withLibrary(SqlLibrary.SPARK)
++        .ok(expected4);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5265">[CALCITE-5265]
+    * JDBC adapter sometimes adds unnecessary parentheses around SELECT in INSERT</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+index fc6322359..8852b5bc5 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+@@ -1627,6 +1627,64 @@ class RexBuilderTest {
+     assertThat(literal.digest, is("0L:(udt)NOT NULL"));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7996">[CALCITE-7996]
++   * Lambda parameter names leak in generated code</a>.
++   * A new name for a lambda parameter must be fresh; else it would capture
++   * references. Uses "w -&gt; EXISTS(b, x -&gt; x &gt; w)". */
++  @Test void testLambdaParameterFreshNames() {
++    final RelDataTypeFactory typeFactory =
++        new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RexBuilder builder = new RexBuilder(typeFactory);
++    final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
++    final RelDataType arrayType = typeFactory.createArrayType(intType, -1);
++    final RexNode b = builder.makeInputRef(arrayType, 0);
++    final RexLambdaRef w = new RexLambdaRef(0, "W", intType);
++    final RexLambdaRef x = new RexLambdaRef(0, "X", intType);
++    // In the scope of the inner lambda, W has index 1
++    final RexLambdaRef w1 = new RexLambdaRef(1, "W", intType);
++    final RexLambda inner =
++        (RexLambda) builder.makeLambdaCall(
++            builder.makeCall(SqlStdOperatorTable.GREATER_THAN, x, w1),
++            ImmutableList.of(x));
++    final RexLambda outer =
++        (RexLambda) builder.makeLambdaCall(
++            builder.makeCall(SqlLibraryOperators.EXISTS, b, inner),
++            ImmutableList.of(w));
++
++    // V is fresh: renaming W to V also renames the reference in "x > w"
++    assertThat(outer.withParameterNames(ImmutableList.of("V")),
++        hasToString("(V) -> EXISTS($0, (X) -> >(X, V))"));
++
++    // X is not fresh for the outer lambda: in "x > w", the parameter of the
++    // inner lambda would capture the renamed reference
++    final AssertionError e =
++        assertThrows(AssertionError.class, () ->
++            outer.withParameterNames(ImmutableList.of("X")));
++    assertThat(e.getMessage(),
++        is("Cannot rename lambda parameter W to X: the name is not fresh"));
++
++    // W is not fresh for the inner lambda: in "x > w", the renamed parameter
++    // would capture the reference to the parameter of the outer lambda
++    final AssertionError e2 =
++        assertThrows(AssertionError.class, () ->
++            inner.withParameterNames(ImmutableList.of("W")));
++    assertThat(e2.getMessage(),
++        is("Cannot rename lambda parameter X to W: the name is not fresh"));
++
++    // Two parameters cannot get the same name
++    final RexLambdaRef p = new RexLambdaRef(0, "P", intType);
++    final RexLambdaRef q = new RexLambdaRef(1, "Q", intType);
++    final RexLambda pq =
++        (RexLambda) builder.makeLambdaCall(
++            builder.makeCall(SqlStdOperatorTable.GREATER_THAN, p, q),
++            ImmutableList.of(p, q));
++    final AssertionError e3 =
++        assertThrows(AssertionError.class, () ->
++            pq.withParameterNames(ImmutableList.of("R", "R")));
++    assertThat(e3.getMessage(),
++        is("Cannot give the name R to two parameters of a lambda"));
++  }
+ 
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5489">[CALCITE-5489]
+diff --git a/core/src/test/resources/sql/lambda.iq b/core/src/test/resources/sql/lambda.iq
+index 2e4508ac5..30104625c 100644
+--- a/core/src/test/resources/sql/lambda.iq
++++ b/core/src/test/resources/sql/lambda.iq
+@@ -1069,3 +1069,54 @@ from (select a, b, "EXISTS"(b, z -> z > 1) as c
+ (2 rows)
+ 
+ !ok
++
++# [CALCITE-7996] Lambda parameter names leak in generated code
++#
++# The name of a lambda parameter does not have to be a Java identifier:
++# R1 uses a Java keyword, R2 a name with a space, and R3 two nested lambdas
++# whose parameters are named like Java keywords. R3 is true because 2 > 1.
++# Result validated with Spark 3.5.9 and DuckDB 2.0.0, with the translation
++# described for CALCITE-7933; Spark quotes the names with back-ticks.
++select "EXISTS"(a, "class" -> "class" > 1) as r1,
++  "EXISTS"(a, "my x" -> "my x" > 1) as r2,
++  "EXISTS"(a, "this" -> "EXISTS"(a, "int" -> "int" > "this")) as r3
++from (values (array[1, 2])) as t(a);
+++------+------+------+
++| R1   | R2   | R3   |
+++------+------+------+
++| true | true | true |
+++------+------+------+
++(1 row)
++
++!ok
++
++# The lambda of C moves into the body of the lambda of R, and both lambdas
++# have a parameter X. C is true, because 2 > 1, thus R is true.
++# Result validated with Spark 3.5.9 and DuckDB 2.0.0.
++select "EXISTS"(a, x -> x > 0 and c) as r
++from (select a, "EXISTS"(b, x -> x > 1) as c
++      from (values (array[1], array[2])) as t(a, b)) as s;
+++------+
++| R    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
++# The inner lambda has a parameter named "$lambda0", a name that the
++# generated Java code could give to the parameter X of the outer lambda.
++# R is true because 2 > 1.
++# Result validated with Spark 3.5.9 and DuckDB 2.0.0; Spark quotes the name
++# with back-ticks.
++select "EXISTS"(a, x -> "EXISTS"(a, "$lambda0" -> "$lambda0" > x)) as r
++from (values (array[1, 2])) as t(a);
+++------+
++| R    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok

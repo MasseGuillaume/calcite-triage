@@ -1,0 +1,1570 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRules.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRules.java
+index 787163858..cc73d39bb 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRules.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRules.java
+@@ -20,8 +20,12 @@ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.util.trace.CalciteTrace;
+ 
++import com.google.common.collect.ImmutableList;
++
+ import org.slf4j.Logger;
+ 
++import java.util.List;
++
+ /**
+  * Rules and relational operators for the
+  * {@link EnumerableConvention enumerable calling convention}.
+@@ -31,6 +35,9 @@ public class EnumerableRules {
+ 
+   public static final boolean BRIDGE_METHODS = true;
+ 
++  private EnumerableRules() {
++  }
++
+   public static final RelOptRule ENUMERABLE_JOIN_RULE =
+       new EnumerableJoinRule();
+ 
+@@ -43,9 +50,6 @@ public class EnumerableRules {
+   public static final RelOptRule ENUMERABLE_CORRELATE_RULE =
+       new EnumerableCorrelateRule(RelFactories.LOGICAL_BUILDER);
+ 
+-  private EnumerableRules() {
+-  }
+-
+   public static final EnumerableProjectRule ENUMERABLE_PROJECT_RULE =
+       new EnumerableProjectRule();
+ 
+@@ -99,6 +103,31 @@ public class EnumerableRules {
+ 
+   public static final EnumerableTableFunctionScanRule ENUMERABLE_TABLE_FUNCTION_SCAN_RULE =
+       new EnumerableTableFunctionScanRule(RelFactories.LOGICAL_BUILDER);
++
++  public static final List<RelOptRule> ENUMERABLE_RULES = ImmutableList.of(
++      EnumerableRules.ENUMERABLE_JOIN_RULE,
++      EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE,
++      EnumerableRules.ENUMERABLE_SEMI_JOIN_RULE,
++      EnumerableRules.ENUMERABLE_CORRELATE_RULE,
++      EnumerableRules.ENUMERABLE_PROJECT_RULE,
++      EnumerableRules.ENUMERABLE_FILTER_RULE,
++      EnumerableRules.ENUMERABLE_AGGREGATE_RULE,
++      EnumerableRules.ENUMERABLE_SORT_RULE,
++      EnumerableRules.ENUMERABLE_LIMIT_RULE,
++      EnumerableRules.ENUMERABLE_COLLECT_RULE,
++      EnumerableRules.ENUMERABLE_UNCOLLECT_RULE,
++      EnumerableRules.ENUMERABLE_UNION_RULE,
++      EnumerableRules.ENUMERABLE_INTERSECT_RULE,
++      EnumerableRules.ENUMERABLE_MINUS_RULE,
++      EnumerableRules.ENUMERABLE_TABLE_MODIFICATION_RULE,
++      EnumerableRules.ENUMERABLE_VALUES_RULE,
++      EnumerableRules.ENUMERABLE_WINDOW_RULE,
++      EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE,
++      EnumerableRules.ENUMERABLE_TABLE_FUNCTION_SCAN_RULE);
++
++  public static List<RelOptRule> rules() {
++    return ENUMERABLE_RULES;
++  }
+ }
+ 
+ // End EnumerableRules.java
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+index d1f3a5a7f..ad8b4df90 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+@@ -66,6 +66,21 @@ public final class CalciteSystemProperty<T> {
+   public static final CalciteSystemProperty<Boolean> COMMUTE =
+       booleanProperty("calcite.enable.join.commute", false);
+ 
++  /** Whether to enable the collation trait. Some extra optimizations are
++   * possible if enabled, but queries should work either way. At some point
++   * this will become a preference, or we will run multiple phases: first
++   * disabled, then enabled. */
++  public static final CalciteSystemProperty<Boolean> ENABLE_COLLATION_TRAIT =
++      booleanProperty("calite.enable.collation.trait", true);
++
++  /** Whether the enumerable convention is enabled. */
++  public static final CalciteSystemProperty<Boolean> ENABLE_ENUMERABLE =
++      booleanProperty("calite.enable.enumerable", true);
++
++  /** Whether the streaming is enabled. */
++  public static final CalciteSystemProperty<Boolean> ENABLE_STREAM =
++      booleanProperty("calite.enable.stream", true);
++
+   /**
+    *  Whether to follow the SQL standard strictly.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptRules.java b/core/src/main/java/org/apache/calcite/plan/RelOptRules.java
+new file mode 100644
+index 000000000..0e1119cd5
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptRules.java
+@@ -0,0 +1,192 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.plan;
++
++import org.apache.calcite.adapter.enumerable.EnumerableRules;
++import org.apache.calcite.config.CalciteSystemProperty;
++import org.apache.calcite.interpreter.NoneToBindableConverterRule;
++import org.apache.calcite.plan.volcano.AbstractConverter;
++import org.apache.calcite.rel.rules.AbstractMaterializedViewRule;
++import org.apache.calcite.rel.rules.AggregateExpandDistinctAggregatesRule;
++import org.apache.calcite.rel.rules.AggregateJoinTransposeRule;
++import org.apache.calcite.rel.rules.AggregateProjectMergeRule;
++import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
++import org.apache.calcite.rel.rules.AggregateReduceFunctionsRule;
++import org.apache.calcite.rel.rules.AggregateRemoveRule;
++import org.apache.calcite.rel.rules.AggregateStarTableRule;
++import org.apache.calcite.rel.rules.AggregateValuesRule;
++import org.apache.calcite.rel.rules.CalcMergeRule;
++import org.apache.calcite.rel.rules.CalcRemoveRule;
++import org.apache.calcite.rel.rules.DateRangeRules;
++import org.apache.calcite.rel.rules.ExchangeRemoveConstantKeysRule;
++import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
++import org.apache.calcite.rel.rules.FilterCalcMergeRule;
++import org.apache.calcite.rel.rules.FilterJoinRule;
++import org.apache.calcite.rel.rules.FilterMergeRule;
++import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
++import org.apache.calcite.rel.rules.FilterTableScanRule;
++import org.apache.calcite.rel.rules.FilterToCalcRule;
++import org.apache.calcite.rel.rules.IntersectToDistinctRule;
++import org.apache.calcite.rel.rules.JoinAssociateRule;
++import org.apache.calcite.rel.rules.JoinCommuteRule;
++import org.apache.calcite.rel.rules.JoinPushExpressionsRule;
++import org.apache.calcite.rel.rules.JoinPushThroughJoinRule;
++import org.apache.calcite.rel.rules.MaterializedViewFilterScanRule;
++import org.apache.calcite.rel.rules.ProjectCalcMergeRule;
++import org.apache.calcite.rel.rules.ProjectFilterTransposeRule;
++import org.apache.calcite.rel.rules.ProjectMergeRule;
++import org.apache.calcite.rel.rules.ProjectRemoveRule;
++import org.apache.calcite.rel.rules.ProjectToCalcRule;
++import org.apache.calcite.rel.rules.ProjectToWindowRule;
++import org.apache.calcite.rel.rules.ProjectWindowTransposeRule;
++import org.apache.calcite.rel.rules.PruneEmptyRules;
++import org.apache.calcite.rel.rules.ReduceExpressionsRule;
++import org.apache.calcite.rel.rules.SemiJoinRule;
++import org.apache.calcite.rel.rules.SortJoinTransposeRule;
++import org.apache.calcite.rel.rules.SortProjectTransposeRule;
++import org.apache.calcite.rel.rules.SortRemoveConstantKeysRule;
++import org.apache.calcite.rel.rules.SortRemoveRule;
++import org.apache.calcite.rel.rules.SortUnionTransposeRule;
++import org.apache.calcite.rel.rules.TableScanRule;
++import org.apache.calcite.rel.rules.UnionMergeRule;
++import org.apache.calcite.rel.rules.UnionPullUpConstantsRule;
++import org.apache.calcite.rel.rules.UnionToDistinctRule;
++import org.apache.calcite.rel.rules.ValuesReduceRule;
++
++import com.google.common.collect.ImmutableList;
++
++import java.util.List;
++
++/**
++ * This is a utility class for organizing built-in rules and rule related
++ * methods. Currently some rule sets are package private for serving core Calcite.
++ *
++ * @see RelOptRule
++ * @see RelOptUtil
++ */
++public class RelOptRules {
++
++  private RelOptRules() {
++
++  }
++
++  /**
++   * The calc rule set is public for use from {@link org.apache.calcite.tools.Programs}
++   */
++  public static final ImmutableList<RelOptRule> CALC_RULES =
++      ImmutableList.of(
++          NoneToBindableConverterRule.INSTANCE,
++          EnumerableRules.ENUMERABLE_CALC_RULE,
++          EnumerableRules.ENUMERABLE_FILTER_TO_CALC_RULE,
++          EnumerableRules.ENUMERABLE_PROJECT_TO_CALC_RULE,
++          CalcMergeRule.INSTANCE,
++          FilterCalcMergeRule.INSTANCE,
++          ProjectCalcMergeRule.INSTANCE,
++          FilterToCalcRule.INSTANCE,
++          ProjectToCalcRule.INSTANCE,
++          CalcMergeRule.INSTANCE,
++
++          // REVIEW jvs 9-Apr-2006: Do we still need these two?  Doesn't the
++          // combination of CalcMergeRule, FilterToCalcRule, and
++          // ProjectToCalcRule have the same effect?
++          FilterCalcMergeRule.INSTANCE,
++          ProjectCalcMergeRule.INSTANCE);
++
++  static final List<RelOptRule> BASE_RULES = ImmutableList.of(
++      AggregateStarTableRule.INSTANCE,
++      AggregateStarTableRule.INSTANCE2,
++      TableScanRule.INSTANCE,
++      CalciteSystemProperty.COMMUTE.value()
++          ? JoinAssociateRule.INSTANCE
++          : ProjectMergeRule.INSTANCE,
++      FilterTableScanRule.INSTANCE,
++      ProjectFilterTransposeRule.INSTANCE,
++      FilterProjectTransposeRule.INSTANCE,
++      FilterJoinRule.FILTER_ON_JOIN,
++      JoinPushExpressionsRule.INSTANCE,
++      AggregateExpandDistinctAggregatesRule.INSTANCE,
++      AggregateReduceFunctionsRule.INSTANCE,
++      FilterAggregateTransposeRule.INSTANCE,
++      ProjectWindowTransposeRule.INSTANCE,
++      JoinCommuteRule.INSTANCE,
++      JoinPushThroughJoinRule.RIGHT,
++      JoinPushThroughJoinRule.LEFT,
++      SortProjectTransposeRule.INSTANCE,
++      SortJoinTransposeRule.INSTANCE,
++      SortRemoveConstantKeysRule.INSTANCE,
++      SortUnionTransposeRule.INSTANCE,
++      ExchangeRemoveConstantKeysRule.EXCHANGE_INSTANCE,
++      ExchangeRemoveConstantKeysRule.SORT_EXCHANGE_INSTANCE);
++
++  static final List<RelOptRule> ABSTRACT_RULES = ImmutableList.of(
++      AggregateProjectPullUpConstantsRule.INSTANCE2,
++      UnionPullUpConstantsRule.INSTANCE,
++      PruneEmptyRules.UNION_INSTANCE,
++      PruneEmptyRules.INTERSECT_INSTANCE,
++      PruneEmptyRules.MINUS_INSTANCE,
++      PruneEmptyRules.PROJECT_INSTANCE,
++      PruneEmptyRules.FILTER_INSTANCE,
++      PruneEmptyRules.SORT_INSTANCE,
++      PruneEmptyRules.AGGREGATE_INSTANCE,
++      PruneEmptyRules.JOIN_LEFT_INSTANCE,
++      PruneEmptyRules.JOIN_RIGHT_INSTANCE,
++      PruneEmptyRules.SORT_FETCH_ZERO_INSTANCE,
++      UnionMergeRule.INSTANCE,
++      UnionMergeRule.INTERSECT_INSTANCE,
++      UnionMergeRule.MINUS_INSTANCE,
++      ProjectToWindowRule.PROJECT,
++      FilterMergeRule.INSTANCE,
++      DateRangeRules.FILTER_INSTANCE,
++      IntersectToDistinctRule.INSTANCE);
++
++  static final List<RelOptRule> ABSTRACT_RELATIONAL_RULES = ImmutableList.of(
++      FilterJoinRule.FILTER_ON_JOIN,
++      FilterJoinRule.JOIN,
++      AbstractConverter.ExpandConversionRule.INSTANCE,
++      JoinCommuteRule.INSTANCE,
++      SemiJoinRule.PROJECT,
++      SemiJoinRule.JOIN,
++      AggregateRemoveRule.INSTANCE,
++      UnionToDistinctRule.INSTANCE,
++      ProjectRemoveRule.INSTANCE,
++      AggregateJoinTransposeRule.INSTANCE,
++      AggregateProjectMergeRule.INSTANCE,
++      CalcRemoveRule.INSTANCE,
++      SortRemoveRule.INSTANCE);
++
++  static final List<RelOptRule> CONSTANT_REDUCTION_RULES = ImmutableList.of(
++      ReduceExpressionsRule.PROJECT_INSTANCE,
++      ReduceExpressionsRule.FILTER_INSTANCE,
++      ReduceExpressionsRule.CALC_INSTANCE,
++      ReduceExpressionsRule.WINDOW_INSTANCE,
++      ReduceExpressionsRule.JOIN_INSTANCE,
++      ValuesReduceRule.FILTER_INSTANCE,
++      ValuesReduceRule.PROJECT_FILTER_INSTANCE,
++      ValuesReduceRule.PROJECT_INSTANCE,
++      AggregateValuesRule.INSTANCE);
++
++  static final List<RelOptRule> MATERIALIZATION_RULES = ImmutableList.of(
++      MaterializedViewFilterScanRule.INSTANCE,
++      AbstractMaterializedViewRule.INSTANCE_PROJECT_FILTER,
++      AbstractMaterializedViewRule.INSTANCE_FILTER,
++      AbstractMaterializedViewRule.INSTANCE_PROJECT_JOIN,
++      AbstractMaterializedViewRule.INSTANCE_JOIN,
++      AbstractMaterializedViewRule.INSTANCE_PROJECT_AGGREGATE,
++      AbstractMaterializedViewRule.INSTANCE_AGGREGATE);
++}
++
++// End RelOptRules.java
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 809dd27dc..decf873d1 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -16,7 +16,12 @@
+  */
+ package org.apache.calcite.plan;
+ 
++import org.apache.calcite.adapter.enumerable.EnumerableBindable;
++import org.apache.calcite.adapter.enumerable.EnumerableInterpreterRule;
++import org.apache.calcite.adapter.enumerable.EnumerableRules;
+ import org.apache.calcite.avatica.AvaticaConnection;
++import org.apache.calcite.config.CalciteSystemProperty;
++import org.apache.calcite.interpreter.Bindables;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelHomogeneousShuttle;
+@@ -45,15 +50,10 @@ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.logical.LogicalJoin;
+ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+-import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
+-import org.apache.calcite.rel.rules.DateRangeRules;
+-import org.apache.calcite.rel.rules.FilterMergeRule;
+-import org.apache.calcite.rel.rules.IntersectToDistinctRule;
++import org.apache.calcite.rel.rules.JoinAssociateRule;
+ import org.apache.calcite.rel.rules.MultiJoin;
+-import org.apache.calcite.rel.rules.ProjectToWindowRule;
+-import org.apache.calcite.rel.rules.PruneEmptyRules;
+-import org.apache.calcite.rel.rules.UnionMergeRule;
+-import org.apache.calcite.rel.rules.UnionPullUpConstantsRule;
++import org.apache.calcite.rel.rules.ProjectTableScanRule;
++import org.apache.calcite.rel.stream.StreamRules;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+@@ -1682,26 +1682,83 @@ public abstract class RelOptUtil {
+     return joinRel;
+   }
+ 
++  @Deprecated // to be removed before 2.0
+   public static void registerAbstractRels(RelOptPlanner planner) {
+-    planner.addRule(AggregateProjectPullUpConstantsRule.INSTANCE2);
+-    planner.addRule(UnionPullUpConstantsRule.INSTANCE);
+-    planner.addRule(PruneEmptyRules.UNION_INSTANCE);
+-    planner.addRule(PruneEmptyRules.INTERSECT_INSTANCE);
+-    planner.addRule(PruneEmptyRules.MINUS_INSTANCE);
+-    planner.addRule(PruneEmptyRules.PROJECT_INSTANCE);
+-    planner.addRule(PruneEmptyRules.FILTER_INSTANCE);
+-    planner.addRule(PruneEmptyRules.SORT_INSTANCE);
+-    planner.addRule(PruneEmptyRules.AGGREGATE_INSTANCE);
+-    planner.addRule(PruneEmptyRules.JOIN_LEFT_INSTANCE);
+-    planner.addRule(PruneEmptyRules.JOIN_RIGHT_INSTANCE);
+-    planner.addRule(PruneEmptyRules.SORT_FETCH_ZERO_INSTANCE);
+-    planner.addRule(UnionMergeRule.INSTANCE);
+-    planner.addRule(UnionMergeRule.INTERSECT_INSTANCE);
+-    planner.addRule(UnionMergeRule.MINUS_INSTANCE);
+-    planner.addRule(ProjectToWindowRule.PROJECT);
+-    planner.addRule(FilterMergeRule.INSTANCE);
+-    planner.addRule(DateRangeRules.FILTER_INSTANCE);
+-    planner.addRule(IntersectToDistinctRule.INSTANCE);
++    registerAbstractRules(planner);
++  }
++
++  public static void registerAbstractRules(RelOptPlanner planner) {
++    RelOptRules.ABSTRACT_RULES.forEach(planner::addRule);
++  }
++
++  public static void registerAbstractRelationalRules(RelOptPlanner planner) {
++    RelOptRules.ABSTRACT_RELATIONAL_RULES.forEach(planner::addRule);
++    if (CalciteSystemProperty.COMMUTE.value()) {
++      planner.addRule(JoinAssociateRule.INSTANCE);
++    }
++  }
++
++  private static void registerEnumerableRules(RelOptPlanner planner) {
++    EnumerableRules.ENUMERABLE_RULES.forEach(planner::addRule);
++  }
++
++  private static void registerBaseRules(RelOptPlanner planner) {
++    RelOptRules.BASE_RULES.forEach(planner::addRule);
++  }
++
++  private static void registerReductionRules(RelOptPlanner planner) {
++    RelOptRules.CONSTANT_REDUCTION_RULES.forEach(planner::addRule);
++  }
++
++  private static void registerMaterializationRules(RelOptPlanner planner) {
++    RelOptRules.MATERIALIZATION_RULES.forEach(planner::addRule);
++  }
++
++  private static void registerCalcRules(RelOptPlanner planner) {
++    RelOptRules.CALC_RULES.forEach(planner::addRule);
++  }
++
++  public static void registerDefaultRules(RelOptPlanner planner,
++      boolean enableMaterialziations, boolean enableBindable) {
++    if (CalciteSystemProperty.ENABLE_COLLATION_TRAIT.value()) {
++      registerAbstractRelationalRules(planner);
++    }
++    registerAbstractRules(planner);
++    registerBaseRules(planner);
++
++    if (enableMaterialziations) {
++      registerMaterializationRules(planner);
++    }
++    if (enableBindable) {
++      for (RelOptRule rule : Bindables.RULES) {
++        planner.addRule(rule);
++      }
++    }
++    planner.addRule(Bindables.BINDABLE_TABLE_SCAN_RULE);
++    planner.addRule(ProjectTableScanRule.INSTANCE);
++    planner.addRule(ProjectTableScanRule.INTERPRETER);
++
++    if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()) {
++      registerEnumerableRules(planner);
++      planner.addRule(EnumerableInterpreterRule.INSTANCE);
++    }
++
++    if (enableBindable && CalciteSystemProperty.ENABLE_ENUMERABLE.value()) {
++      planner.addRule(
++          EnumerableBindable.EnumerableToBindableConverterRule.INSTANCE);
++    }
++
++    if (CalciteSystemProperty.ENABLE_STREAM.value()) {
++      for (RelOptRule rule : StreamRules.RULES) {
++        planner.addRule(rule);
++      }
++    }
++
++    // Change the below to enable constant-reduction.
++    if (false) {
++      registerReductionRules(planner);
++    }
++
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index 6500110cf..3a8a1d010 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -48,17 +48,6 @@ import org.apache.calcite.rel.externalize.RelWriterImpl;
+ import org.apache.calcite.rel.metadata.JaninoRelMetadataProvider;
+ import org.apache.calcite.rel.metadata.RelMetadataProvider;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+-import org.apache.calcite.rel.rules.AggregateJoinTransposeRule;
+-import org.apache.calcite.rel.rules.AggregateProjectMergeRule;
+-import org.apache.calcite.rel.rules.AggregateRemoveRule;
+-import org.apache.calcite.rel.rules.CalcRemoveRule;
+-import org.apache.calcite.rel.rules.FilterJoinRule;
+-import org.apache.calcite.rel.rules.JoinAssociateRule;
+-import org.apache.calcite.rel.rules.JoinCommuteRule;
+-import org.apache.calcite.rel.rules.ProjectRemoveRule;
+-import org.apache.calcite.rel.rules.SemiJoinRule;
+-import org.apache.calcite.rel.rules.SortRemoveRule;
+-import org.apache.calcite.rel.rules.UnionToDistinctRule;
+ import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.util.Litmus;
+@@ -899,24 +888,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+   }
+ 
+   public void registerAbstractRelationalRules() {
+-    addRule(FilterJoinRule.FILTER_ON_JOIN);
+-    addRule(FilterJoinRule.JOIN);
+-    addRule(AbstractConverter.ExpandConversionRule.INSTANCE);
+-    addRule(JoinCommuteRule.INSTANCE);
+-    addRule(SemiJoinRule.PROJECT);
+-    addRule(SemiJoinRule.JOIN);
+-    if (CalciteSystemProperty.COMMUTE.value()) {
+-      addRule(JoinAssociateRule.INSTANCE);
+-    }
+-    addRule(AggregateRemoveRule.INSTANCE);
+-    addRule(UnionToDistinctRule.INSTANCE);
+-    addRule(ProjectRemoveRule.INSTANCE);
+-    addRule(AggregateJoinTransposeRule.INSTANCE);
+-    addRule(AggregateProjectMergeRule.INSTANCE);
+-    addRule(CalcRemoveRule.INSTANCE);
+-    addRule(SortRemoveRule.INSTANCE);
+-
+-    // todo: rule which makes Project({OrdinalRef}) disappear
++    RelOptUtil.registerAbstractRelationalRules(this);
+   }
+ 
+   public void registerSchema(RelOptSchema schema) {
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+index d2dcf5bc8..307ec0c39 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+@@ -82,6 +82,16 @@ import java.util.function.Predicate;
+  * functions defined schemas.
+  */
+ public class CalciteCatalogReader implements Prepare.CatalogReader {
++
++  public static final CatalogReaderFactory FACTORY = new CatalogReaderFactory() {
++    @Override public Prepare.CatalogReader create(CalciteSchema rootSchema,
++        List<String> defaultSchema, RelDataTypeFactory typeFactory,
++        CalciteConnectionConfig config1) {
++      return new CalciteCatalogReader(rootSchema, defaultSchema,
++          typeFactory, config1);
++    }
++  };
++
+   protected final CalciteSchema rootSchema;
+   protected final RelDataTypeFactory typeFactory;
+   private final List<List<String>> schemaPaths;
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 2c08b7682..114fa2f9b 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -16,11 +16,9 @@
+  */
+ package org.apache.calcite.prepare;
+ 
+-import org.apache.calcite.adapter.enumerable.EnumerableBindable;
+ import org.apache.calcite.adapter.enumerable.EnumerableCalc;
+ import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+ import org.apache.calcite.adapter.enumerable.EnumerableInterpretable;
+-import org.apache.calcite.adapter.enumerable.EnumerableInterpreterRule;
+ import org.apache.calcite.adapter.enumerable.EnumerableRel;
+ import org.apache.calcite.adapter.enumerable.EnumerableRules;
+ import org.apache.calcite.adapter.enumerable.RexToLixTranslator;
+@@ -31,7 +29,6 @@ import org.apache.calcite.avatica.Meta;
+ import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.interpreter.BindableConvention;
+-import org.apache.calcite.interpreter.Bindables;
+ import org.apache.calcite.interpreter.Interpreters;
+ import org.apache.calcite.jdbc.CalcitePrepare;
+ import org.apache.calcite.jdbc.CalciteSchema;
+@@ -72,33 +69,6 @@ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.core.TableScan;
+-import org.apache.calcite.rel.rules.AbstractMaterializedViewRule;
+-import org.apache.calcite.rel.rules.AggregateExpandDistinctAggregatesRule;
+-import org.apache.calcite.rel.rules.AggregateReduceFunctionsRule;
+-import org.apache.calcite.rel.rules.AggregateStarTableRule;
+-import org.apache.calcite.rel.rules.AggregateValuesRule;
+-import org.apache.calcite.rel.rules.ExchangeRemoveConstantKeysRule;
+-import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
+-import org.apache.calcite.rel.rules.FilterJoinRule;
+-import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
+-import org.apache.calcite.rel.rules.FilterTableScanRule;
+-import org.apache.calcite.rel.rules.JoinAssociateRule;
+-import org.apache.calcite.rel.rules.JoinCommuteRule;
+-import org.apache.calcite.rel.rules.JoinPushExpressionsRule;
+-import org.apache.calcite.rel.rules.JoinPushThroughJoinRule;
+-import org.apache.calcite.rel.rules.MaterializedViewFilterScanRule;
+-import org.apache.calcite.rel.rules.ProjectFilterTransposeRule;
+-import org.apache.calcite.rel.rules.ProjectMergeRule;
+-import org.apache.calcite.rel.rules.ProjectTableScanRule;
+-import org.apache.calcite.rel.rules.ProjectWindowTransposeRule;
+-import org.apache.calcite.rel.rules.ReduceExpressionsRule;
+-import org.apache.calcite.rel.rules.SortJoinTransposeRule;
+-import org.apache.calcite.rel.rules.SortProjectTransposeRule;
+-import org.apache.calcite.rel.rules.SortRemoveConstantKeysRule;
+-import org.apache.calcite.rel.rules.SortUnionTransposeRule;
+-import org.apache.calcite.rel.rules.TableScanRule;
+-import org.apache.calcite.rel.rules.ValuesReduceRule;
+-import org.apache.calcite.rel.stream.StreamRules;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+@@ -165,22 +135,28 @@ import static org.apache.calcite.util.Static.RESOURCE;
+  * subject to change without notice.</p>
+  */
+ public class CalcitePrepareImpl implements CalcitePrepare {
+-  /** Whether to enable the collation trait. Some extra optimizations are
+-   * possible if enabled, but queries should work either way. At some point
+-   * this will become a preference, or we will run multiple phases: first
+-   * disabled, then enabled. */
+-  private static final boolean ENABLE_COLLATION_TRAIT = true;
++
++  @Deprecated // to be removed before 2.0
++  private static final boolean ENABLE_COLLATION_TRAIT =
++      CalciteSystemProperty.ENABLE_COLLATION_TRAIT.value();
++
++  @Deprecated // to be removed before 2.0
++  public static final boolean ENABLE_ENUMERABLE =
++      CalciteSystemProperty.ENABLE_ENUMERABLE.value();
++
++  @Deprecated // to be removed before 2.0
++  public static final boolean ENABLE_STREAM =
++      CalciteSystemProperty.ENABLE_STREAM.value();
++
++  @Deprecated // to be removed before 2.0
++  public static final List<RelOptRule> ENUMERABLE_RULES =
++      EnumerableRules.ENUMERABLE_RULES;
++
+ 
+   /** Whether the bindable convention should be the root convention of any
+    * plan. If not, enumerable convention is the default. */
+   public final boolean enableBindable = Hook.ENABLE_BINDABLE.get(false);
+ 
+-  /** Whether the enumerable convention is enabled. */
+-  public static final boolean ENABLE_ENUMERABLE = true;
+-
+-  /** Whether the streaming is enabled. */
+-  public static final boolean ENABLE_STREAM = true;
+-
+   private static final Set<String> SIMPLE_SQLS =
+       ImmutableSet.of(
+           "SELECT 1",
+@@ -190,67 +166,6 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+           "values 1",
+           "VALUES 1");
+ 
+-  public static final List<RelOptRule> ENUMERABLE_RULES =
+-      ImmutableList.of(
+-          EnumerableRules.ENUMERABLE_JOIN_RULE,
+-          EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE,
+-          EnumerableRules.ENUMERABLE_SEMI_JOIN_RULE,
+-          EnumerableRules.ENUMERABLE_CORRELATE_RULE,
+-          EnumerableRules.ENUMERABLE_PROJECT_RULE,
+-          EnumerableRules.ENUMERABLE_FILTER_RULE,
+-          EnumerableRules.ENUMERABLE_AGGREGATE_RULE,
+-          EnumerableRules.ENUMERABLE_SORT_RULE,
+-          EnumerableRules.ENUMERABLE_LIMIT_RULE,
+-          EnumerableRules.ENUMERABLE_COLLECT_RULE,
+-          EnumerableRules.ENUMERABLE_UNCOLLECT_RULE,
+-          EnumerableRules.ENUMERABLE_UNION_RULE,
+-          EnumerableRules.ENUMERABLE_INTERSECT_RULE,
+-          EnumerableRules.ENUMERABLE_MINUS_RULE,
+-          EnumerableRules.ENUMERABLE_TABLE_MODIFICATION_RULE,
+-          EnumerableRules.ENUMERABLE_VALUES_RULE,
+-          EnumerableRules.ENUMERABLE_WINDOW_RULE,
+-          EnumerableRules.ENUMERABLE_TABLE_SCAN_RULE,
+-          EnumerableRules.ENUMERABLE_TABLE_FUNCTION_SCAN_RULE);
+-
+-  private static final List<RelOptRule> DEFAULT_RULES =
+-      ImmutableList.of(
+-          AggregateStarTableRule.INSTANCE,
+-          AggregateStarTableRule.INSTANCE2,
+-          TableScanRule.INSTANCE,
+-          CalciteSystemProperty.COMMUTE.value()
+-              ? JoinAssociateRule.INSTANCE
+-              : ProjectMergeRule.INSTANCE,
+-          FilterTableScanRule.INSTANCE,
+-          ProjectFilterTransposeRule.INSTANCE,
+-          FilterProjectTransposeRule.INSTANCE,
+-          FilterJoinRule.FILTER_ON_JOIN,
+-          JoinPushExpressionsRule.INSTANCE,
+-          AggregateExpandDistinctAggregatesRule.INSTANCE,
+-          AggregateReduceFunctionsRule.INSTANCE,
+-          FilterAggregateTransposeRule.INSTANCE,
+-          ProjectWindowTransposeRule.INSTANCE,
+-          JoinCommuteRule.INSTANCE,
+-          JoinPushThroughJoinRule.RIGHT,
+-          JoinPushThroughJoinRule.LEFT,
+-          SortProjectTransposeRule.INSTANCE,
+-          SortJoinTransposeRule.INSTANCE,
+-          SortRemoveConstantKeysRule.INSTANCE,
+-          SortUnionTransposeRule.INSTANCE,
+-          ExchangeRemoveConstantKeysRule.EXCHANGE_INSTANCE,
+-          ExchangeRemoveConstantKeysRule.SORT_EXCHANGE_INSTANCE);
+-
+-  private static final List<RelOptRule> CONSTANT_REDUCTION_RULES =
+-      ImmutableList.of(
+-          ReduceExpressionsRule.PROJECT_INSTANCE,
+-          ReduceExpressionsRule.FILTER_INSTANCE,
+-          ReduceExpressionsRule.CALC_INSTANCE,
+-          ReduceExpressionsRule.WINDOW_INSTANCE,
+-          ReduceExpressionsRule.JOIN_INSTANCE,
+-          ValuesReduceRule.FILTER_INSTANCE,
+-          ValuesReduceRule.PROJECT_FILTER_INSTANCE,
+-          ValuesReduceRule.PROJECT_INSTANCE,
+-          AggregateValuesRule.INSTANCE);
+-
+   public CalcitePrepareImpl() {
+   }
+ 
+@@ -520,71 +435,26 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+     final VolcanoPlanner planner =
+         new VolcanoPlanner(costFactory, externalContext);
+     planner.addRelTraitDef(ConventionTraitDef.INSTANCE);
+-    if (ENABLE_COLLATION_TRAIT) {
++    if (CalciteSystemProperty.ENABLE_COLLATION_TRAIT.value()) {
+       planner.addRelTraitDef(RelCollationTraitDef.INSTANCE);
+-      planner.registerAbstractRelationalRules();
+-    }
+-    RelOptUtil.registerAbstractRels(planner);
+-    for (RelOptRule rule : DEFAULT_RULES) {
+-      planner.addRule(rule);
+-    }
+-    if (prepareContext.config().materializationsEnabled()) {
+-      planner.addRule(MaterializedViewFilterScanRule.INSTANCE);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_PROJECT_FILTER);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_FILTER);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_PROJECT_JOIN);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_JOIN);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_PROJECT_AGGREGATE);
+-      planner.addRule(AbstractMaterializedViewRule.INSTANCE_AGGREGATE);
+-    }
+-    if (enableBindable) {
+-      for (RelOptRule rule : Bindables.RULES) {
+-        planner.addRule(rule);
+-      }
+-    }
+-    planner.addRule(Bindables.BINDABLE_TABLE_SCAN_RULE);
+-    planner.addRule(ProjectTableScanRule.INSTANCE);
+-    planner.addRule(ProjectTableScanRule.INTERPRETER);
+-
+-    if (ENABLE_ENUMERABLE) {
+-      for (RelOptRule rule : ENUMERABLE_RULES) {
+-        planner.addRule(rule);
+-      }
+-      planner.addRule(EnumerableInterpreterRule.INSTANCE);
+-    }
+-
+-    if (enableBindable && ENABLE_ENUMERABLE) {
+-      planner.addRule(
+-          EnumerableBindable.EnumerableToBindableConverterRule.INSTANCE);
+     }
++    RelOptUtil.registerDefaultRules(planner,
++        prepareContext.config().materializationsEnabled(),
++        enableBindable);
+ 
+-    if (ENABLE_STREAM) {
+-      for (RelOptRule rule : StreamRules.RULES) {
+-        planner.addRule(rule);
+-      }
+-    }
+-
+-    // Change the below to enable constant-reduction.
+-    if (false) {
+-      for (RelOptRule rule : CONSTANT_REDUCTION_RULES) {
+-        planner.addRule(rule);
+-      }
+-    }
+-
+-    final SparkHandler spark = prepareContext.spark();
++    final CalcitePrepare.SparkHandler spark = prepareContext.spark();
+     if (spark.enabled()) {
+       spark.registerRules(
+           new SparkHandler.RuleSetBuilder() {
+-          public void addRule(RelOptRule rule) {
+-            // TODO:
+-          }
++            public void addRule(RelOptRule rule) {
++              // TODO:
++            }
+ 
+-          public void removeRule(RelOptRule rule) {
+-            // TODO:
+-          }
+-        });
++            public void removeRule(RelOptRule rule) {
++              // TODO:
++            }
++          });
+     }
+-
+     Hook.PLANNER.run(planner); // allow test to add or remove rules
+ 
+     return planner;
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteSqlValidator.java b/core/src/main/java/org/apache/calcite/prepare/CalciteSqlValidator.java
+index 4445f4363..e305be84d 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteSqlValidator.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteSqlValidator.java
+@@ -18,13 +18,33 @@ package org.apache.calcite.prepare;
+ 
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.sql.SqlInsert;
+ import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.validate.SqlConformance;
++import org.apache.calcite.sql.validate.SqlValidatorFactory;
+ import org.apache.calcite.sql.validate.SqlValidatorImpl;
+ 
+ /** Validator. */
+ class CalciteSqlValidator extends SqlValidatorImpl {
++
++  public static final SqlValidatorFactory FACTORY = new SqlValidatorFactory() {
++        @Override public SqlValidatorImpl create(SqlOperatorTable opTab,
++            Prepare.CatalogReader catalogReader, RelDataTypeFactory typeFactory,
++            SqlConformance conformance) {
++          if (!(catalogReader instanceof CalciteCatalogReader)) {
++            throw new IllegalArgumentException(
++                "catalog reader must implement CalciteCatalogReader");
++          }
++          if (!(typeFactory instanceof JavaTypeFactory)) {
++            throw new IllegalArgumentException(
++                "typeFactory reader must implement JavaTypeFactory");
++          }
++          return new CalciteSqlValidator(opTab, (CalciteCatalogReader) catalogReader,
++              (JavaTypeFactory) typeFactory, conformance);
++        }
++      };
++
+   CalciteSqlValidator(SqlOperatorTable opTab,
+       CalciteCatalogReader catalogReader, JavaTypeFactory typeFactory,
+       SqlConformance conformance) {
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CatalogReaderFactory.java b/core/src/main/java/org/apache/calcite/prepare/CatalogReaderFactory.java
+new file mode 100644
+index 000000000..69e9233c0
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/prepare/CatalogReaderFactory.java
+@@ -0,0 +1,33 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.prepare;
++
++import org.apache.calcite.config.CalciteConnectionConfig;
++import org.apache.calcite.jdbc.CalciteSchema;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++
++import java.util.List;
++
++/**
++ * The factory to create instance for {@link Prepare.CatalogReader}.
++ */
++public interface CatalogReaderFactory {
++  Prepare.CatalogReader create(CalciteSchema rootSchema,
++      List<String> defaultSchema, RelDataTypeFactory typeFactory, CalciteConnectionConfig config);
++}
++
++// End CatalogReaderFactory.java
+diff --git a/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java b/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
+index 5305e91e1..1cffeeb6b 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
+@@ -20,19 +20,27 @@ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.CalciteConnectionConfigImpl;
+ import org.apache.calcite.config.CalciteConnectionProperty;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.jdbc.CalciteSchema;
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.plan.Context;
++import org.apache.calcite.plan.ConventionTraitDef;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptTable.ViewExpander;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitDef;
+ import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.plan.volcano.VolcanoPlanner;
++import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelRoot;
+ import org.apache.calcite.rel.metadata.CachingRelMetadataProvider;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexExecutor;
++import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperatorTable;
+@@ -40,18 +48,18 @@ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorFactory;
+ import org.apache.calcite.sql2rel.RelDecorrelator;
+ import org.apache.calcite.sql2rel.SqlRexConvertletTable;
+ import org.apache.calcite.sql2rel.SqlToRelConverter;
++import org.apache.calcite.sql2rel.SqlToRelConverterFactory;
+ import org.apache.calcite.tools.FrameworkConfig;
+-import org.apache.calcite.tools.Frameworks;
+ import org.apache.calcite.tools.Planner;
+ import org.apache.calcite.tools.Program;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelConversionException;
+ import org.apache.calcite.tools.ValidationException;
+ import org.apache.calcite.util.Pair;
+-import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
+@@ -63,7 +71,9 @@ import java.util.Properties;
+ public class PlannerImpl implements Planner, ViewExpander {
+   private final SqlOperatorTable operatorTable;
+   private final ImmutableList<Program> programs;
+-  private final FrameworkConfig config;
++  private final FrameworkConfig frameworkConfig;
++  private final Context context;
++  private final CalciteConnectionConfig connectionConfig;
+ 
+   /** Holds the trait definitions to be registered with planner. May be null. */
+   private final ImmutableList<RelTraitDef> traitDefs;
+@@ -84,7 +94,7 @@ public class PlannerImpl implements Planner, ViewExpander {
+   private RexExecutor executor;
+ 
+   // set in STATE_4_VALIDATE
+-  private CalciteSqlValidator validator;
++  private SqlValidator validator;
+   private SqlNode validatedSqlNode;
+ 
+   // set in STATE_5_CONVERT
+@@ -93,7 +103,7 @@ public class PlannerImpl implements Planner, ViewExpander {
+   /** Creates a planner. Not a public API; call
+    * {@link org.apache.calcite.tools.Frameworks#getPlanner} instead. */
+   public PlannerImpl(FrameworkConfig config) {
+-    this.config = config;
++    this.frameworkConfig = config;
+     this.defaultSchema = config.getDefaultSchema();
+     this.operatorTable = config.getOperatorTable();
+     this.programs = config.getPrograms();
+@@ -103,9 +113,24 @@ public class PlannerImpl implements Planner, ViewExpander {
+     this.traitDefs = config.getTraitDefs();
+     this.convertletTable = config.getConvertletTable();
+     this.executor = config.getExecutor();
++    this.context = config.getContext();
++    this.connectionConfig = connConfig();
+     reset();
+   }
+ 
++  private CalciteConnectionConfig connConfig() {
++    CalciteConnectionConfig unwrapped = context.unwrap(CalciteConnectionConfig.class);
++    if (unwrapped != null) {
++      return unwrapped;
++    }
++    Properties properties = new Properties();
++    properties.setProperty(CalciteConnectionProperty.CASE_SENSITIVE.camelName(),
++        String.valueOf(parserConfig.caseSensitive()));
++    properties.setProperty(CalciteConnectionProperty.CONFORMANCE.camelName(),
++        String.valueOf(frameworkConfig.getParserConfig().conformance()));
++    return new CalciteConnectionConfigImpl(properties);
++  }
++
+   /** Makes sure that the state is at least the given state. */
+   private void ensure(State state) {
+     if (state == this.state) {
+@@ -140,26 +165,30 @@ public class PlannerImpl implements Planner, ViewExpander {
+       reset();
+     }
+     ensure(State.STATE_1_RESET);
+-    Frameworks.withPlanner(
+-        (cluster, relOptSchema, rootSchema) -> {
+-          Util.discard(rootSchema); // use our own defaultSchema
+-          typeFactory = (JavaTypeFactory) cluster.getTypeFactory();
+-          planner = cluster.getPlanner();
+-          planner.setExecutor(executor);
+-          return null;
+-        },
+-        config);
++
++    RelDataTypeSystem typeSystem =
++        connectionConfig.typeSystem(RelDataTypeSystem.class,
++            RelDataTypeSystem.DEFAULT);
++    typeFactory = new JavaTypeFactoryImpl(typeSystem);
++    planner = new VolcanoPlanner(frameworkConfig.getCostFactory(), context);
++    RelOptUtil.registerDefaultRules(planner,
++        connectionConfig.materializationsEnabled(),
++        Hook.ENABLE_BINDABLE.get(false));
++    planner.setExecutor(executor);
+ 
+     state = State.STATE_2_READY;
+ 
+     // If user specify own traitDef, instead of default default trait,
+-    // first, clear the default trait def registered with planner
+-    // then, register the trait def specified in traitDefs.
++    // register the trait def specified in traitDefs.
+     if (this.traitDefs != null) {
+-      planner.clearRelTraitDefs();
+       for (RelTraitDef def : this.traitDefs) {
+         planner.addRelTraitDef(def);
+       }
++    } else {
++      planner.addRelTraitDef(ConventionTraitDef.INSTANCE);
++      if (CalciteSystemProperty.ENABLE_COLLATION_TRAIT.value()) {
++        planner.addRelTraitDef(RelCollationTraitDef.INSTANCE);
++      }
+     }
+   }
+ 
+@@ -176,13 +205,22 @@ public class PlannerImpl implements Planner, ViewExpander {
+     return sqlNode;
+   }
+ 
++  private SqlValidator createValidator(SqlConformance conformance,
++      Prepare.CatalogReader catalogReader) {
++    SqlValidatorFactory factory = context.unwrap(SqlValidatorFactory.class);
++    if (factory == null) {
++      factory = CalciteSqlValidator.FACTORY;
++    }
++    return factory.create(operatorTable, catalogReader, typeFactory,
++        conformance);
++  }
++
+   public SqlNode validate(SqlNode sqlNode) throws ValidationException {
+     ensure(State.STATE_3_PARSED);
+     final SqlConformance conformance = conformance();
+-    final CalciteCatalogReader catalogReader = createCatalogReader();
++    final Prepare.CatalogReader catalogReader = createCatalogReader();
+     this.validator =
+-        new CalciteSqlValidator(operatorTable, catalogReader, typeFactory,
+-            conformance);
++        createValidator(conformance, catalogReader);
+     this.validator.setIdentifierExpansion(true);
+     try {
+       validatedSqlNode = validator.validate(sqlNode);
+@@ -194,15 +232,7 @@ public class PlannerImpl implements Planner, ViewExpander {
+   }
+ 
+   private SqlConformance conformance() {
+-    final Context context = config.getContext();
+-    if (context != null) {
+-      final CalciteConnectionConfig connectionConfig =
+-          context.unwrap(CalciteConnectionConfig.class);
+-      if (connectionConfig != null) {
+-        return connectionConfig.conformance();
+-      }
+-    }
+-    return config.getParserConfig().conformance();
++    return connectionConfig.conformance();
+   }
+ 
+   public Pair<SqlNode, RelDataType> validateAndGetType(SqlNode sqlNode)
+@@ -218,6 +248,16 @@ public class PlannerImpl implements Planner, ViewExpander {
+     return rel(sql).rel;
+   }
+ 
++  private SqlToRelConverter createSqlToRelConverter(Prepare.CatalogReader catalogReader,
++      SqlValidator validator, RelOptCluster cluster, SqlToRelConverter.Config config) {
++    SqlToRelConverterFactory factory = context.unwrap(SqlToRelConverterFactory.class);
++    if (factory == null) {
++      factory = SqlToRelConverter.FACTORY;
++    }
++    return factory.create(this, validator,
++        catalogReader, cluster, convertletTable, config);
++  }
++
+   public RelRoot rel(SqlNode sql) throws RelConversionException {
+     ensure(State.STATE_4_VALIDATED);
+     assert validatedSqlNode != null;
+@@ -229,8 +269,8 @@ public class PlannerImpl implements Planner, ViewExpander {
+         .withConvertTableAccess(false)
+         .build();
+     final SqlToRelConverter sqlToRelConverter =
+-        new SqlToRelConverter(this, validator,
+-            createCatalogReader(), cluster, convertletTable, config);
++        createSqlToRelConverter(createCatalogReader(), validator,
++            cluster, config);
+     root =
+         sqlToRelConverter.convertQuery(validatedSqlNode, false, true);
+     root = root.withRel(sqlToRelConverter.flattenTypes(root.rel, true));
+@@ -270,11 +310,10 @@ public class PlannerImpl implements Planner, ViewExpander {
+     }
+ 
+     final SqlConformance conformance = conformance();
+-    final CalciteCatalogReader catalogReader =
++    final Prepare.CatalogReader catalogReader =
+         createCatalogReader().withSchemaPath(schemaPath);
+     final SqlValidator validator =
+-        new CalciteSqlValidator(operatorTable, catalogReader, typeFactory,
+-            conformance);
++        createValidator(conformance, catalogReader);
+     validator.setIdentifierExpansion(true);
+ 
+     final RexBuilder rexBuilder = createRexBuilder();
+@@ -286,9 +325,7 @@ public class PlannerImpl implements Planner, ViewExpander {
+         .withConvertTableAccess(false)
+         .build();
+     final SqlToRelConverter sqlToRelConverter =
+-        new SqlToRelConverter(this, validator,
+-            catalogReader, cluster, convertletTable, config);
+-
++        createSqlToRelConverter(catalogReader, validator, cluster, config);
+     final RelRoot root =
+         sqlToRelConverter.convertQuery(sqlNode, true, false);
+     final RelRoot root2 =
+@@ -300,21 +337,14 @@ public class PlannerImpl implements Planner, ViewExpander {
+   }
+ 
+   // CalciteCatalogReader is stateless; no need to store one
+-  private CalciteCatalogReader createCatalogReader() {
++  private Prepare.CatalogReader createCatalogReader() {
+     final SchemaPlus rootSchema = rootSchema(defaultSchema);
+-    final Context context = config.getContext();
+-    final CalciteConnectionConfig connectionConfig;
+ 
+-    if (context != null) {
+-      connectionConfig = context.unwrap(CalciteConnectionConfig.class);
+-    } else {
+-      Properties properties = new Properties();
+-      properties.setProperty(CalciteConnectionProperty.CASE_SENSITIVE.camelName(),
+-              String.valueOf(parserConfig.caseSensitive()));
+-      connectionConfig = new CalciteConnectionConfigImpl(properties);
++    CatalogReaderFactory factory = context.unwrap(CatalogReaderFactory.class);
++    if (factory == null) {
++      factory = CalciteCatalogReader.FACTORY;
+     }
+-
+-    return new CalciteCatalogReader(
++    return factory.create(
+         CalciteSchema.from(rootSchema),
+         CalciteSchema.from(defaultSchema).path(null),
+         typeFactory, connectionConfig);
+diff --git a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+index b83b15371..63723759d 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.prepare;
+ 
+ import org.apache.calcite.adapter.enumerable.EnumerableTableScan;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.materialize.Lattice;
+@@ -185,7 +186,7 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+     }
+     if (clazz == CalciteSchema.class) {
+       return clazz.cast(
+-          Schemas.subSchema(((CalciteCatalogReader) schema).rootSchema,
++          Schemas.subSchema(((Prepare.CatalogReader) schema).getRootSchema(),
+               Util.skipLast(getQualifiedName())));
+     }
+     return null;
+@@ -272,7 +273,7 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+     if (Hook.ENABLE_BINDABLE.get(false)) {
+       return LogicalTableScan.create(cluster, this);
+     }
+-    if (CalcitePrepareImpl.ENABLE_ENUMERABLE
++    if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()
+         && table instanceof QueryableTable) {
+       return EnumerableTableScan.create(cluster, this);
+     }
+@@ -281,7 +282,7 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+         || table instanceof ProjectableFilterableTable) {
+       return LogicalTableScan.create(cluster, this);
+     }
+-    if (CalcitePrepareImpl.ENABLE_ENUMERABLE) {
++    if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()) {
+       return EnumerableTableScan.create(cluster, this);
+     }
+     throw new AssertionError();
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorFactory.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorFactory.java
+new file mode 100644
+index 000000000..7a5b365a2
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorFactory.java
+@@ -0,0 +1,38 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.validate;
++
++import org.apache.calcite.prepare.Prepare;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.sql.SqlOperatorTable;
++
++/**
++ * The factory to create instance for {@link SqlValidatorImpl}.
++ *
++ *
++ */
++public interface SqlValidatorFactory {
++
++  /** Creates a SqlValidator. */
++  SqlValidatorImpl create(
++      SqlOperatorTable opTab,
++      Prepare.CatalogReader catalogReader,
++      RelDataTypeFactory typeFactory,
++      SqlConformance conformance);
++}
++
++// End SqlValidatorFactory.java
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 698a0287c..cc596d232 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -227,6 +227,16 @@ public class SqlToRelConverter {
+    * static table. */
+   public static final int DEFAULT_IN_SUB_QUERY_THRESHOLD = 20;
+ 
++  public static final SqlToRelConverterFactory FACTORY = new SqlToRelConverterFactory() {
++    @Override public SqlToRelConverter create(
++        RelOptTable.ViewExpander viewExpander1, SqlValidator validator1,
++        Prepare.CatalogReader catalogReader1, RelOptCluster cluster1,
++        SqlRexConvertletTable convertletTable, Config config1) {
++      return new SqlToRelConverter(viewExpander1, validator1, catalogReader1,
++          cluster1, convertletTable, config1);
++    }
++  };
++
+   @Deprecated // to be removed before 2.0
+   public static final int DEFAULT_IN_SUBQUERY_THRESHOLD =
+       DEFAULT_IN_SUB_QUERY_THRESHOLD;
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverterFactory.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverterFactory.java
+new file mode 100644
+index 000000000..57ce2b2f6
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverterFactory.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql2rel;
++
++import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptTable;
++import org.apache.calcite.prepare.Prepare;
++import org.apache.calcite.sql.validate.SqlValidator;
++
++/**
++ * The factory to create instance for {@link SqlToRelConverter}.
++ */
++public interface SqlToRelConverterFactory {
++
++  /** Creates a SqlToRelConverter. */
++  SqlToRelConverter create(
++      RelOptTable.ViewExpander viewExpander,
++      SqlValidator validator,
++      Prepare.CatalogReader catalogReader,
++      RelOptCluster cluster,
++      SqlRexConvertletTable convertletTable,
++      SqlToRelConverter.Config config);
++}
++
++// End SqlToRelConverterFactory.java
+diff --git a/core/src/main/java/org/apache/calcite/tools/Frameworks.java b/core/src/main/java/org/apache/calcite/tools/Frameworks.java
+index 49cd1ac3f..414a9fd2a 100644
+--- a/core/src/main/java/org/apache/calcite/tools/Frameworks.java
++++ b/core/src/main/java/org/apache/calcite/tools/Frameworks.java
+@@ -21,6 +21,7 @@ import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.materialize.MapSqlStatisticProvider;
+ import org.apache.calcite.materialize.SqlStatisticProvider;
+ import org.apache.calcite.plan.Context;
++import org.apache.calcite.plan.Contexts;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptCostFactory;
+ import org.apache.calcite.plan.RelOptSchema;
+@@ -210,6 +211,7 @@ public class Frameworks {
+       convertletTable = StandardConvertletTable.INSTANCE;
+       operatorTable = SqlStdOperatorTable.instance();
+       programs = ImmutableList.of();
++      context = Contexts.empty();
+       parserConfig = SqlParser.Config.DEFAULT;
+       sqlToRelConverterConfig = SqlToRelConverter.Config.DEFAULT;
+       typeSystem = RelDataTypeSystem.DEFAULT;
+diff --git a/core/src/main/java/org/apache/calcite/tools/Programs.java b/core/src/main/java/org/apache/calcite/tools/Programs.java
+index bc1da9048..c46fd3614 100644
+--- a/core/src/main/java/org/apache/calcite/tools/Programs.java
++++ b/core/src/main/java/org/apache/calcite/tools/Programs.java
+@@ -19,12 +19,12 @@ package org.apache.calcite.tools;
+ import org.apache.calcite.adapter.enumerable.EnumerableRules;
+ import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.CalciteSystemProperty;
+-import org.apache.calcite.interpreter.NoneToBindableConverterRule;
+ import org.apache.calcite.plan.RelOptCostImpl;
+ import org.apache.calcite.plan.RelOptLattice;
+ import org.apache.calcite.plan.RelOptMaterialization;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptRule;
++import org.apache.calcite.plan.RelOptRules;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.plan.hep.HepMatchOrder;
+@@ -40,22 +40,17 @@ import org.apache.calcite.rel.metadata.RelMetadataProvider;
+ import org.apache.calcite.rel.rules.AggregateExpandDistinctAggregatesRule;
+ import org.apache.calcite.rel.rules.AggregateReduceFunctionsRule;
+ import org.apache.calcite.rel.rules.AggregateStarTableRule;
+-import org.apache.calcite.rel.rules.CalcMergeRule;
+ import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
+-import org.apache.calcite.rel.rules.FilterCalcMergeRule;
+ import org.apache.calcite.rel.rules.FilterJoinRule;
+ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
+ import org.apache.calcite.rel.rules.FilterTableScanRule;
+-import org.apache.calcite.rel.rules.FilterToCalcRule;
+ import org.apache.calcite.rel.rules.JoinAssociateRule;
+ import org.apache.calcite.rel.rules.JoinCommuteRule;
+ import org.apache.calcite.rel.rules.JoinPushThroughJoinRule;
+ import org.apache.calcite.rel.rules.JoinToMultiJoinRule;
+ import org.apache.calcite.rel.rules.LoptOptimizeJoinRule;
+ import org.apache.calcite.rel.rules.MultiJoinOptimizeBushyRule;
+-import org.apache.calcite.rel.rules.ProjectCalcMergeRule;
+ import org.apache.calcite.rel.rules.ProjectMergeRule;
+-import org.apache.calcite.rel.rules.ProjectToCalcRule;
+ import org.apache.calcite.rel.rules.SemiJoinRule;
+ import org.apache.calcite.rel.rules.SortProjectTransposeRule;
+ import org.apache.calcite.rel.rules.SubQueryRemoveRule;
+@@ -76,24 +71,8 @@ import java.util.List;
+  * Utilities for creating {@link Program}s.
+  */
+ public class Programs {
+-  public static final ImmutableList<RelOptRule> CALC_RULES =
+-      ImmutableList.of(
+-          NoneToBindableConverterRule.INSTANCE,
+-          EnumerableRules.ENUMERABLE_CALC_RULE,
+-          EnumerableRules.ENUMERABLE_FILTER_TO_CALC_RULE,
+-          EnumerableRules.ENUMERABLE_PROJECT_TO_CALC_RULE,
+-          CalcMergeRule.INSTANCE,
+-          FilterCalcMergeRule.INSTANCE,
+-          ProjectCalcMergeRule.INSTANCE,
+-          FilterToCalcRule.INSTANCE,
+-          ProjectToCalcRule.INSTANCE,
+-          CalcMergeRule.INSTANCE,
+-
+-          // REVIEW jvs 9-Apr-2006: Do we still need these two?  Doesn't the
+-          // combination of CalcMergeRule, FilterToCalcRule, and
+-          // ProjectToCalcRule have the same effect?
+-          FilterCalcMergeRule.INSTANCE,
+-          ProjectCalcMergeRule.INSTANCE);
++  @Deprecated // to be removed before 2.0
++  public static final ImmutableList<RelOptRule> CALC_RULES = RelOptRules.CALC_RULES;
+ 
+   /** Program that converts filters and projects to {@link Calc}s. */
+   public static final Program CALC_PROGRAM =
+@@ -255,7 +234,7 @@ public class Programs {
+   }
+ 
+   public static Program calc(RelMetadataProvider metadataProvider) {
+-    return hep(CALC_RULES, true, metadataProvider);
++    return hep(RelOptRules.CALC_RULES, true, metadataProvider);
+   }
+ 
+   @Deprecated // to be removed before 2.0
+diff --git a/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java b/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
+index 29c0ec3a4..b25e3647a 100644
+--- a/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
+@@ -19,11 +19,14 @@ package org.apache.calcite.tools;
+ import org.apache.calcite.DataContext;
+ import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+ import org.apache.calcite.adapter.enumerable.EnumerableTableScan;
++import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.CalciteSystemProperty;
++import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.linq4j.Enumerable;
+ import org.apache.calcite.linq4j.QueryProvider;
+ import org.apache.calcite.linq4j.Queryable;
+ import org.apache.calcite.linq4j.tree.Expression;
++import org.apache.calcite.plan.Contexts;
+ import org.apache.calcite.plan.ConventionTraitDef;
+ import org.apache.calcite.plan.RelOptAbstractTable;
+ import org.apache.calcite.plan.RelOptCluster;
+@@ -34,9 +37,13 @@ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitDef;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.plan.volcano.AbstractConverter;
++import org.apache.calcite.prepare.CalciteCatalogReader;
++import org.apache.calcite.prepare.CatalogReaderFactory;
+ import org.apache.calcite.prepare.Prepare;
++import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelDistributionTraitDef;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelRoot;
+ import org.apache.calcite.rel.core.TableModify;
+ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.logical.LogicalTableModify;
+@@ -61,11 +68,20 @@ import org.apache.calcite.server.CalciteServerStatement;
+ import org.apache.calcite.sql.SqlExplainFormat;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.validate.SqlConformance;
++import org.apache.calcite.sql.validate.SqlNameMatcher;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorFactory;
++import org.apache.calcite.sql.validate.SqlValidatorImpl;
++import org.apache.calcite.sql2rel.SqlRexConvertletTable;
++import org.apache.calcite.sql2rel.SqlToRelConverter;
++import org.apache.calcite.sql2rel.SqlToRelConverterFactory;
+ import org.apache.calcite.test.CalciteAssert;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.TestUtil;
+@@ -73,6 +89,7 @@ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
++import org.junit.Assert;
+ import org.junit.Test;
+ 
+ import java.lang.reflect.Type;
+@@ -193,6 +210,146 @@ public class FrameworksTest {
+         });
+   }
+ 
++  @Test public void testDefaultRules() throws Exception {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("MYTABLE", new TableImpl());
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(rootSchema)
++        .programs((Program) (planner, rel, requiredOutputTraits, materializations,
++            lattices) -> {
++          planner.setRoot(
++              planner.changeTraits(rel, requiredOutputTraits));
++          return planner.findBestExp();
++        })
++        .build();
++    final Planner planner = Frameworks.getPlanner(config);
++    SqlNode parsed = planner.parse("select \"id\", \"name\" from mytable");
++    SqlNode validated = planner.validate(parsed);
++    RelRoot rel = planner.rel(validated);
++    RelTraitSet traitSet = RelTraitSet.createEmpty();
++    traitSet = traitSet.plus(EnumerableConvention.INSTANCE);
++    traitSet = traitSet.plus(RelCollations.EMPTY);
++    RelNode best = planner.transform(0, traitSet, rel.rel);
++    Assert.assertThat(Util.toLinux(RelOptUtil.toString(best)),
++        equalTo("EnumerableTableScan(table=[[MYTABLE]])\n"));
++  }
++
++  @Test public void testDefaultRulesOverridden() throws Exception {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("MYTABLE", new TableImpl());
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(rootSchema)
++        .programs(Programs.ofRules()) // override default rules
++        .build();
++    final Planner planner = Frameworks.getPlanner(config);
++    SqlNode parsed = planner.parse("select \"id\", \"name\" from mytable");
++    SqlNode validated = planner.validate(parsed);
++    RelRoot rel = planner.rel(validated);
++    RelTraitSet traitSet = RelTraitSet.createEmpty();
++    traitSet = traitSet.plus(EnumerableConvention.INSTANCE);
++    traitSet = traitSet.plus(RelCollations.EMPTY);
++    try {
++      planner.transform(0, traitSet, rel.rel);
++      Assert.fail("default rules are disabled, but successfully planned");
++    } catch (RelOptPlanner.CannotPlanException e) {
++      // should fail
++    }
++  }
++
++  @Test public void testValidatorFactory() throws Exception {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("MYTABLE", new TableImpl());
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(rootSchema)
++        .programs(Programs.ofRules())
++        .context(
++            Contexts.of(new SqlValidatorFactory() {
++              @Override public SqlValidatorImpl create(SqlOperatorTable opTab,
++                  Prepare.CatalogReader catalogReader, RelDataTypeFactory typeFactory,
++                  SqlConformance conformance) {
++                return new SqlValidatorImpl(opTab, catalogReader, typeFactory, conformance) {
++                  @Override public SqlNode validate(SqlNode topNode) {
++                    // fails immediately for testing
++                    throw new FailsImmediately();
++                  }
++                };
++              }
++            }))
++        .build();
++    final Planner planner = Frameworks.getPlanner(config);
++    SqlNode parsed = planner.parse("select \"id\", \"name\" from mytable");
++    try {
++      planner.validate(parsed);
++      Assert.fail("validation should fail, but succeed");
++    } catch (FailsImmediately e) {
++      // should fail
++    }
++  }
++
++  @Test public void testSqlToRelConverterFactory() throws Exception {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("MYTABLE", new TableImpl());
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(rootSchema)
++        .programs(Programs.ofRules())
++        .context(
++            Contexts.of(new SqlToRelConverterFactory() {
++              @Override public SqlToRelConverter create(RelOptTable.ViewExpander viewExpander,
++                  SqlValidator validator, Prepare.CatalogReader catalogReader,
++                  RelOptCluster cluster, SqlRexConvertletTable convertletTable,
++                  SqlToRelConverter.Config config) {
++                return new SqlToRelConverter(viewExpander, validator, catalogReader, cluster,
++                    convertletTable, config) {
++                  @Override public RelRoot convertQuery(SqlNode query, boolean needsValidation,
++                      boolean top) {
++                    // fails immediately for testing
++                    throw new FailsImmediately();
++                  }
++                };
++              }
++            }))
++        .build();
++    final Planner planner = Frameworks.getPlanner(config);
++    SqlNode parsed = planner.parse("select \"id\", \"name\" from mytable");
++    SqlNode validated = planner.validate(parsed);
++    try {
++      planner.rel(validated);
++      Assert.fail("sql-to-rel should fail, but succeed");
++    } catch (FailsImmediately e) {
++      // should fail
++    }
++  }
++
++  @Test public void testCatalogReaderFactory() throws Exception {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("MYTABLE", new TableImpl());
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(rootSchema)
++        .programs(Programs.ofRules())
++        .context(
++            Contexts.of(new CatalogReaderFactory() {
++              @Override public Prepare.CatalogReader create(CalciteSchema rootSchema,
++                  List<String> defaultSchema, RelDataTypeFactory typeFactory,
++                  CalciteConnectionConfig config) {
++                return new CalciteCatalogReader(rootSchema, defaultSchema, typeFactory, config) {
++                  @Override public SqlNameMatcher nameMatcher() {
++                    // fails immediately for testing
++                    throw new FailsImmediately();
++                  }
++                };
++              }
++            }))
++        .build();
++    final Planner planner = Frameworks.getPlanner(config);
++    SqlNode parsed = planner.parse("select \"id\", \"name\" from mytable2");
++    try {
++      planner.validate(parsed);
++      Assert.fail("validation should fail on calling catalog reader, but succeed");
++    } catch (FailsImmediately e) {
++      // should fail
++    }
++  }
++
+   /** Tests that the validator expands identifiers by default.
+    *
+    * <p>Test case for
+@@ -435,6 +592,13 @@ public class FrameworksTest {
+       return 38;
+     }
+   }
++
++  /**
++   * A fake error for testing custom factories.
++   */
++  private static class FailsImmediately extends Error {
++
++  }
+ }
+ 
+ // End FrameworksTest.java

@@ -1,0 +1,358 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorValidator.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorValidator.java
+index a4d157fd7..8d12700b9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorValidator.java
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorValidator.java
+@@ -106,6 +106,12 @@ public class SqlAdvisorValidator extends SqlValidatorImpl {
+     return expr;
+   }
+ 
++  @Override public SqlNode expandWithAlias(SqlNode expr,
++      SqlValidatorScope scope, SqlSelect sqlSelect) {
++    // Disable expansion. It doesn't help us come up with better hints.
++    return expr;
++  }
++
+   @Override public SqlNode expandOrderExpr(SqlSelect select, SqlNode orderExpr) {
+     // Disable expansion. It doesn't help us come up with better hints.
+     return orderExpr;
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index c1a479d03..8fe65c6ce 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -3491,8 +3491,15 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       Preconditions.checkArgument(join.getCondition() == null);
+       break;
+     case ON:
+-      final SqlNode condition = expand(getCondition(join), joinScope);
+-      join.setOperand(5, condition);
++      SqlNode condition = getCondition(join);
++      SqlNode expandedCondition = condition;
++      if (scope.getNode() instanceof SqlSelect) {
++        expandedCondition = expandWithAlias(condition, joinScope, (SqlSelect) scope.getNode());
++      } else {
++        expandedCondition = expand(condition, joinScope);
++      }
++      join.setOperand(5, expandedCondition);
++      condition = getCondition(join);
+       validateWhereOrOn(joinScope, condition, "ON");
+       checkRollUp(null, join, condition, joinScope, "ON");
+       break;
+@@ -4429,7 +4436,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       return;
+     }
+     final SqlValidatorScope whereScope = getWhereScope(select);
+-    final SqlNode expandedWhere = expand(where, whereScope);
++    final SqlNode expandedWhere = expandWithAlias(where, whereScope, select);
+     select.setWhere(expandedWhere);
+     validateWhereOrOn(whereScope, expandedWhere, "WHERE");
+   }
+@@ -6133,7 +6140,17 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     return newExpr;
+   }
+ 
+-  @Override public boolean isSystemField(RelDataTypeField field) {
++  public SqlNode expandWithAlias(SqlNode expr,
++      SqlValidatorScope scope, SqlSelect select) {
++    final Expander expander = new ExtendedAliasExpander(this, scope, select);
++    SqlNode newExpr = expr.accept(expander);
++    if (expr != newExpr) {
++      setOriginal(newExpr, expr);
++    }
++    return newExpr;
++  }
++
++  public boolean isSystemField(RelDataTypeField field) {
+     return false;
+   }
+ 
+@@ -6690,17 +6707,70 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++
++  /**
++   * Shuttle which walks over an expression replacing usage of alias with underlying expression.
++   */
++  static class ExtendedAliasExpander extends Expander {
++    SqlSelect select;
++
++    ExtendedAliasExpander(SqlValidatorImpl validator, SqlValidatorScope scope,
++        SqlSelect select) {
++      super(validator, scope);
++      this.select = select;
++    }
++
++    @Override public SqlNode visit(SqlIdentifier id) {
++      if (id.isSimple()) {
++        try {
++          SqlNode sqlNode = super.visit(id);
++          return sqlNode;
++        } catch (Exception e) {
++          String name = id.getSimple();
++          SqlNode expr = null;
++          final SqlNameMatcher nameMatcher =
++              validator.catalogReader.nameMatcher();
++          int n = 0;
++          for (SqlNode s : select.getSelectList()) {
++            final String alias = SqlValidatorUtil.getAlias(s, -1);
++            if (alias != null && nameMatcher.matches(alias, name)) {
++              expr = s;
++              n++;
++            }
++          }
++          if (n == 0) {
++            return super.visit(id);
++          } else if (n > 1) {
++            // More than one column has this alias.
++            throw validator.newValidationError(id,
++                RESOURCE.columnAmbiguous(name));
++          }
++          expr = stripAs(expr);
++          if (expr instanceof SqlIdentifier) {
++            if (((SqlIdentifier) expr).names.equals(id.names)) {
++              // Not an alias , don't want to update parser position
++              return super.visit(id);
++            }
++            expr = getScope().fullyQualify((SqlIdentifier) expr).identifier;
++          }
++          validator.setOriginal(expr, id);
++          return expr;
++        }
++      }
++      return super.visit(id);
++    }
++  }
++
+   /**
+    * Converts an expression into canonical form by fully-qualifying any
+    * identifiers. For common columns in USING, it will be converted to
+    * COALESCE(A.col, B.col) AS col.
+    */
+-  static class SelectExpander extends Expander {
+-    final SqlSelect select;
++  static class SelectExpander extends ExtendedAliasExpander {
+ 
+     SelectExpander(SqlValidatorImpl validator, SelectScope scope,
+         SqlSelect select) {
+-      super(validator, scope);
++      super(validator, scope, select);
+       this.select = select;
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index c32047d18..9f079626d 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -732,6 +732,7 @@ public class SqlToRelConverter {
+ 
+     convertWhere(
+         bb,
++        select,
+         select.getWhere());
+ 
+     final List<SqlNode> orderExprList = new ArrayList<>();
+@@ -1091,12 +1092,13 @@ public class SqlToRelConverter {
+ 
+   /**
+    * Converts a WHERE clause.
+-   *
+-   * @param bb    Blackboard
++   *  @param bb    Blackboard
++   * @param select
+    * @param where WHERE clause, may be null
+    */
+   private void convertWhere(
+       final Blackboard bb,
++      final SqlSelect select,
+       final @Nullable SqlNode where) {
+     if (where == null) {
+       return;
+@@ -1104,9 +1106,25 @@ public class SqlToRelConverter {
+     SqlNode newWhere = pushDownNotForIn(bb.scope(), where);
+     replaceSubQueries(bb, newWhere, RelOptUtil.Logic.UNKNOWN_AS_FALSE);
+     final RexNode convertedWhere = bb.convertExpression(newWhere);
+-    final RexNode convertedWhere2 =
++    RexNode convertedWhere2 =
+         RexUtil.removeNullabilityCast(typeFactory, convertedWhere);
+ 
++    List<RexNode> rexNodeSelectList  = select.getSelectList().stream().map(bb::convertExpression)
++        .collect(Collectors.toList());
++    // Check to see if the filter expression  has a referenced expression in select List and
++    // do some referencing accordingly
++    ProjectCSERexVisitor visitor = new ProjectCSERexVisitor(
++        rexBuilder,
++        rexNodeSelectList,
++        bb.root());
++
++    convertedWhere2 = convertedWhere2.accept(visitor);
++
++    if(visitor.pushProjects){
++      convertSelectList(bb, select,  new ArrayList<>());
++      select.setSelectList(SqlNodeList.EMPTY);
++    }
++
+     // only allocate filter if the condition is not TRUE
+     if (convertedWhere2.isAlwaysTrue()) {
+       return;
+@@ -1130,6 +1148,44 @@ public class SqlToRelConverter {
+     bb.setRoot(r, false);
+   }
+ 
++  /**
++   * Tries to implement CSE by seeing if a rex node is already defined in
++   * the List of projects Rel and returning a refIndex instead of the raw node
++   */
++  private static final class ProjectCSERexVisitor extends RexShuttle {
++    private final RexBuilder rexBuilder;
++    private final List<RexNode> projects;
++    private final RelNode input;
++
++    private boolean pushProjects;
++
++    ProjectCSERexVisitor(RexBuilder rexBuilder, List<RexNode> projects, RelNode input) {
++      this.rexBuilder = rexBuilder;
++      this.projects = projects;
++      this.input = input;
++      this.pushProjects = false;
++    }
++
++    @Override public RexNode visitCall(RexCall call) {
++      List<RexNode> projections = projects;
++      for (int i = 0; i < projections.size(); i++) {
++        RexNode project = projections.get(i);
++        if (call.equals(project)) {
++          pushProjects = true;
++          return rexBuilder.makeInputRef(project.getType(), i);
++        }
++      }
++
++      return rexBuilder.makeCall(
++          call.getType(),
++          call.getOperator(),
++          call.operands
++              .stream()
++              .map(operand -> operand.accept(this))
++              .collect(Collectors.toList()));
++    }
++  }
++
+   private void replaceSubQueries(
+       final Blackboard bb,
+       final SqlNode expr,
+@@ -4495,6 +4551,9 @@ public class SqlToRelConverter {
+       SqlSelect select,
+       List<SqlNode> orderList) {
+     SqlNodeList selectList = select.getSelectList();
++    if(selectList.isEmpty()){
++      return;
++    }
+     selectList = validator().expandStar(selectList, select, false);
+ 
+     replaceSubQueries(bb, selectList, RelOptUtil.Logic.TRUE_FALSE_UNKNOWN);
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index e21ac0ede..93674579f 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -2815,6 +2815,61 @@ class RelToSqlConverterTest {
+     sql(query).ok(expected);
+   }
+ 
++  @Test public void testSelectQueryAliasInWhereClause() {
++    String query = "select  \"cases_per_pallet\" as c from \"product\" where c > 100 ";
++    final String expected = "SELECT \"cases_per_pallet\" AS \"C\"\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "WHERE \"cases_per_pallet\" > 100";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectQueryAliasInWhereClauseAndGroupBy() {
++    String query = "select  \"cases_per_pallet\" as c, upper(c) from"
++        + " \"product\" WHERE c > 100 Group BY c";
++    final String expected = "SELECT \"cases_per_pallet\" AS \"C\", UPPER(CAST"
++        + "(\"cases_per_pallet\" AS VARCHAR CHARACTER SET \"ISO-8859-1\"))\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "WHERE \"cases_per_pallet\" > 100\n"
++        + "GROUP BY \"cases_per_pallet\"";
++    // Convert rel node to SQL with MySql dialect,
++    // in which "isGroupBy" is true.
++    sql(query).withBigQuery().ok(expected);
++  }
++
++
++  @Test public void testSelectQueryAliasInSelectList() {
++    String query = "select  \"cases_per_pallet\" as c, upper(c) from \"product\" ORDER BY c";
++    final String expected = "SELECT \"cases_per_pallet\" AS \"C\", UPPER(CAST"
++        + "(\"cases_per_pallet\" AS VARCHAR CHARACTER SET \"ISO-8859-1\"))\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "ORDER BY \"cases_per_pallet\"";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectQueryAliasInOn() {
++    String query = "select  \"employee_id\" as c, \"product_id\" p from \"product\" "
++            + " JOIN \"employee\" "
++            + " ON c = p ";
++    final String expected = "SELECT \"employee\".\"employee_id\" AS \"C\","
++        + " \"product\".\"product_id\" AS \"P\"\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "INNER JOIN \"foodmart\".\"employee\" "
++        + "ON \"product\".\"product_id\" = \"employee\".\"employee_id\"";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectQueryAliasPreferenceForInnerSubQuery() {
++    String query = "select  \"employee_id\" as c, lower(c) from "
++            + "( SELECT \"employee_id\", \"gender\" AS c "
++            + "FROM \"employee\")";
++
++    final String expected = "SELECT \"employee_id\" AS \"C\", "
++        + "LOWER(\"gender\")\nFROM \"foodmart\".\"employee\"";
++    sql(query).ok(expected);
++  }
++
++
++
+   @Test void testSelectQueryWithGroup() {
+     String query = "select"
+         + " count(*), sum(\"employee_id\") from \"reserve_employee\" "
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 0ebe20039..dfc015c91 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -4712,4 +4712,13 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     String sql = "SELECT CAST(CAST(? AS INTEGER) AS CHAR)";
+     sql(sql).ok();
+   }
++
++
++  @Test public void testAliasCommonExpressionPushdown() {
++    sql("SELECT rand() r FROM emp\n"
++        + "WHERE r  > 0.4")
++//        .conformance(SqlConformanceEnum.LENIENT)
++        .ok();
++  }
++
+ }
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 818f2a608..81c3ded77 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -230,6 +230,18 @@ LogicalProject(JOB_NAME=[CASE(SEARCH($1, Sarg['810000', '820000']:CHAR(6)), $1,
+     LogicalProject(DEPTNO=[$7], JOB=[$2], EMPNO=[$0])
+       LogicalFilter(condition=[OR(<>($2, ''), =($2, '810000'), =($2, '820000'))])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testAliasCommonExpressionPushdown">
++    <Resource name="sql">
++      <![CDATA[SELECT rand() r FROM emp WHERE r > 0.4]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalFilter(condition=[>($0, 0.4:DECIMAL(2, 1))])
++  LogicalProject(R=[RAND()])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

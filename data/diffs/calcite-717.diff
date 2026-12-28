@@ -1,0 +1,938 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/CalcMergeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/CalcMergeRule.java
+index 0173c3fab..d236e4cbe 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/CalcMergeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/CalcMergeRule.java
+@@ -23,6 +23,7 @@ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ 
+ /**
+@@ -58,7 +59,7 @@ public class CalcMergeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+-  public void onMatch(RelOptRuleCall call) {
++  @Override public boolean matches(RelOptRuleCall call) {
+     final Calc topCalc = call.rel(0);
+     final Calc bottomCalc = call.rel(1);
+ 
+@@ -67,9 +68,20 @@ public class CalcMergeRule extends RelOptRule {
+     // through a filter.
+     RexProgram topProgram = topCalc.getProgram();
+     if (RexOver.containsOver(topProgram)) {
+-      return;
++      return false;
+     }
+ 
++    // Don't merge a calc which contains non-deterministic expr onto a calc and
++    // don't also merge a calc onto a calc which contains non-deterministic expr.
++    return RexUtil.isDeterministic(topProgram.getExprList())
++        && RexUtil.isDeterministic(bottomCalc.getProgram().getExprList());
++  }
++
++  public void onMatch(RelOptRuleCall call) {
++    final Calc topCalc = call.rel(0);
++    final Calc bottomCalc = call.rel(1);
++    RexProgram topProgram = topCalc.getProgram();
++
+     // Merge the programs together.
+ 
+     RexProgram mergedProgram =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
+index f65d874b1..139f088db 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
+@@ -24,11 +24,13 @@ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Aggregate;
+ import org.apache.calcite.rel.core.Aggregate.Group;
++import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ import org.apache.calcite.util.ImmutableBitSet;
+@@ -88,6 +90,16 @@ public class FilterAggregateTransposeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean matches(RelOptRuleCall call) {
++    final Aggregate aggRel = call.rel(1);
++    for (AggregateCall aggCall : aggRel.getAggCallList()) {
++      if (!aggCall.getAggregation().isDeterministic()) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   public void onMatch(RelOptRuleCall call) {
+     final Filter filterRel = call.rel(0);
+     final Aggregate aggRel = call.rel(1);
+@@ -108,7 +120,7 @@ public class FilterAggregateTransposeRule extends RelOptRule {
+ 
+     for (RexNode condition : conditions) {
+       ImmutableBitSet rCols = RelOptUtil.InputFinder.bits(condition);
+-      if (canPush(aggRel, rCols)) {
++      if (RexUtil.isDeterministic(condition) && canPush(aggRel, rCols)) {
+         pushedConditions.add(
+             condition.accept(
+                 new RelOptUtil.RexInputConverter(rexBuilder, origFields,
+@@ -118,6 +130,9 @@ public class FilterAggregateTransposeRule extends RelOptRule {
+         remainingConditions.add(condition);
+       }
+     }
++    if (pushedConditions.isEmpty()) {
++      return;
++    }
+ 
+     final RelBuilder builder = call.builder();
+     RelNode rel =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterCalcMergeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterCalcMergeRule.java
+index b422763ca..74903e384 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterCalcMergeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterCalcMergeRule.java
+@@ -25,6 +25,7 @@ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ 
+ /**
+@@ -59,7 +60,7 @@ public class FilterCalcMergeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+-  public void onMatch(RelOptRuleCall call) {
++  @Override public boolean matches(RelOptRuleCall call) {
+     final LogicalFilter filter = call.rel(0);
+     final LogicalCalc calc = call.rel(1);
+ 
+@@ -67,9 +68,19 @@ public class FilterCalcMergeRule extends RelOptRule {
+     // That would effectively be pushing a multiset down through a filter.
+     // We'll have chance to merge later, when the over is expanded.
+     if (calc.getProgram().containsAggs()) {
+-      return;
++      return false;
+     }
+ 
++    // Don't merge a filter which contains non-deterministic expr onto a calc and
++    // don't also merge a filter onto a calc which contains non-deterministic expr.
++    return RexUtil.isDeterministic(filter.getCondition())
++        && RexUtil.isDeterministic(calc.getProgram().getExprList());
++  }
++
++  public void onMatch(RelOptRuleCall call) {
++    final LogicalFilter filter = call.rel(0);
++    final LogicalCalc calc = call.rel(1);
++
+     // Create a program containing the filter.
+     final RexBuilder rexBuilder = filter.getCluster().getRexBuilder();
+     final RexProgramBuilder progBuilder =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
+index 0bb383099..3c875bc8f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
+@@ -122,31 +122,48 @@ public abstract class FilterJoinRule extends RelOptRule {
+ 
+   protected void perform(RelOptRuleCall call, Filter filter,
+       Join join) {
+-    final List<RexNode> joinFilters =
+-        RelOptUtil.conjunctions(join.getCondition());
+-    final List<RexNode> origJoinFilters = ImmutableList.copyOf(joinFilters);
++    final List<RexNode> deterministicJoinFilters = Lists.<RexNode>newArrayList();
++    final List<RexNode> nondeterministicJoinFilters = Lists.<RexNode>newArrayList();
++    for (RexNode expr : RelOptUtil.conjunctions(join.getCondition())) {
++      if (RexUtil.isDeterministic(expr)) {
++        deterministicJoinFilters.add(expr);
++      } else {
++        nondeterministicJoinFilters.add(expr);
++      }
++    }
++    final List<RexNode> origDeterministicJoinFilters =
++        ImmutableList.copyOf(deterministicJoinFilters);
+ 
+     // If there is only the joinRel,
+     // make sure it does not match a cartesian product joinRel
+     // (with "true" condition), otherwise this rule will be applied
+     // again on the new cartesian product joinRel.
+-    if (filter == null && joinFilters.isEmpty()) {
++    if (filter == null && deterministicJoinFilters.isEmpty()) {
+       return;
+     }
+ 
+-    final List<RexNode> aboveFilters =
+-        filter != null
+-            ? RelOptUtil.conjunctions(filter.getCondition())
+-            : Lists.<RexNode>newArrayList();
+-    final ImmutableList<RexNode> origAboveFilters =
+-        ImmutableList.copyOf(aboveFilters);
++
++    final List<RexNode> deterministicAboveFilters = Lists.<RexNode>newArrayList();
++    final List<RexNode> nondeterministicAboveFilters = Lists.<RexNode>newArrayList();
++    if (filter != null) {
++      for (RexNode expr : RelOptUtil.conjunctions(filter.getCondition())) {
++        if (RexUtil.isDeterministic(expr)) {
++          deterministicAboveFilters.add(expr);
++        } else {
++          nondeterministicAboveFilters.add(expr);
++        }
++      }
++    }
++
++    final ImmutableList<RexNode> origDeterministicAboveFilters =
++        ImmutableList.copyOf(deterministicAboveFilters);
+ 
+     // Simplify Outer Joins
+     JoinRelType joinType = join.getJoinType();
+     if (smart
+-        && !origAboveFilters.isEmpty()
++        && !origDeterministicAboveFilters.isEmpty()
+         && join.getJoinType() != JoinRelType.INNER) {
+-      joinType = RelOptUtil.simplifyJoin(join, origAboveFilters, joinType);
++      joinType = RelOptUtil.simplifyJoin(join, origDeterministicAboveFilters, joinType);
+     }
+ 
+     final List<RexNode> leftFilters = new ArrayList<>();
+@@ -164,26 +181,26 @@ public abstract class FilterJoinRule extends RelOptRule {
+     boolean filterPushed = false;
+     if (RelOptUtil.classifyFilters(
+         join,
+-        aboveFilters,
++        deterministicAboveFilters,
+         joinType,
+         !(join instanceof EquiJoin),
+         !joinType.generatesNullsOnLeft(),
+         !joinType.generatesNullsOnRight(),
+-        joinFilters,
++        deterministicJoinFilters,
+         leftFilters,
+         rightFilters)) {
+       filterPushed = true;
+     }
+ 
+     // Move join filters up if needed
+-    validateJoinFilters(aboveFilters, joinFilters, join, joinType);
++    validateJoinFilters(deterministicAboveFilters, deterministicJoinFilters, join, joinType);
+ 
+     // If no filter got pushed after validate, reset filterPushed flag
+     if (leftFilters.isEmpty()
+         && rightFilters.isEmpty()
+-        && joinFilters.size() == origJoinFilters.size()) {
+-      if (Sets.newHashSet(joinFilters)
+-          .equals(Sets.newHashSet(origJoinFilters))) {
++        && deterministicJoinFilters.size() == origDeterministicJoinFilters.size()) {
++      if (Sets.newHashSet(deterministicJoinFilters)
++          .equals(Sets.newHashSet(origDeterministicJoinFilters))) {
+         filterPushed = false;
+       }
+     }
+@@ -193,12 +210,12 @@ public abstract class FilterJoinRule extends RelOptRule {
+     // not on the side which is preserved.
+     if (RelOptUtil.classifyFilters(
+         join,
+-        joinFilters,
++        deterministicJoinFilters,
+         joinType,
+         false,
+         !joinType.generatesNullsOnRight(),
+         !joinType.generatesNullsOnLeft(),
+-        joinFilters,
++        deterministicJoinFilters,
+         leftFilters,
+         rightFilters)) {
+       filterPushed = true;
+@@ -208,7 +225,7 @@ public abstract class FilterJoinRule extends RelOptRule {
+     // then this rule is a no-op
+     if ((!filterPushed
+             && joinType == join.getJoinType())
+-        || (joinFilters.isEmpty()
++        || (deterministicJoinFilters.isEmpty()
+             && leftFilters.isEmpty()
+             && rightFilters.isEmpty())) {
+       return;
+@@ -229,9 +246,11 @@ public abstract class FilterJoinRule extends RelOptRule {
+         ImmutableList.<RelDataType>builder()
+             .addAll(RelOptUtil.getFieldTypeList(leftRel.getRowType()))
+             .addAll(RelOptUtil.getFieldTypeList(rightRel.getRowType())).build();
++    List<RexNode> leftJoinFilters = Lists.newArrayList(deterministicJoinFilters);
++    leftJoinFilters.addAll(nondeterministicJoinFilters);
+     final RexNode joinFilter =
+         RexUtil.composeConjunction(rexBuilder,
+-            RexUtil.fixUp(rexBuilder, joinFilters, fieldTypes),
++            RexUtil.fixUp(rexBuilder, leftJoinFilters, fieldTypes),
+             false);
+ 
+     // If nothing actually got pushed and there is nothing leftover,
+@@ -265,9 +284,11 @@ public abstract class FilterJoinRule extends RelOptRule {
+     // NOT NULL due to the join-type getting stricter.
+     relBuilder.convert(join.getRowType(), false);
+ 
++    List<RexNode> leftAboveFilters = Lists.newArrayList(deterministicAboveFilters);
++    leftAboveFilters.addAll(nondeterministicAboveFilters);
+     // create a FilterRel on top of the join if needed
+     relBuilder.filter(
+-        RexUtil.fixUp(rexBuilder, aboveFilters,
++        RexUtil.fixUp(rexBuilder, leftAboveFilters,
+             RelOptUtil.getFieldTypeList(relBuilder.peek().getRowType())));
+ 
+     call.transformTo(relBuilder.build());
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+index 3bdb5f591..4f4d56f1e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+@@ -90,6 +90,13 @@ public class FilterProjectTransposeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean matches(RelOptRuleCall call) {
++    final Filter filterRel = call.rel(0);
++    final Project project = call.rel(1);
++    return RexUtil.isDeterministic(filterRel.getCondition())
++        && RexUtil.isDeterministic(project.getProjects());
++  }
++
+   public void onMatch(RelOptRuleCall call) {
+     final Filter filter = call.rel(0);
+     final Project project = call.rel(1);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+index db327ba99..050ed1ce9 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+@@ -27,9 +27,12 @@ import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ 
++import com.google.common.collect.Lists;
++
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+@@ -65,7 +68,22 @@ public class FilterSetOpTransposeRule extends RelOptRule {
+     Filter filterRel = call.rel(0);
+     SetOp setOp = call.rel(1);
+ 
+-    RexNode condition = filterRel.getCondition();
++    final List<RexNode> deterministicFilters = Lists.<RexNode>newArrayList();
++    final List<RexNode> nondeterministicFilters = Lists.<RexNode>newArrayList();
++    for (RexNode expr : RelOptUtil.conjunctions(filterRel.getCondition())) {
++      if (RexUtil.isDeterministic(expr)) {
++        deterministicFilters.add(expr);
++      } else {
++        nondeterministicFilters.add(expr);
++      }
++    }
++
++    if (deterministicFilters.isEmpty()) {
++      return;
++    }
++
++    final RelBuilder builder = call.builder();
++    final RexNode condition = builder.and(deterministicFilters);
+ 
+     // create filters on top of each setop child, modifying the filter
+     // condition to reference each setop child
+@@ -89,8 +107,13 @@ public class FilterSetOpTransposeRule extends RelOptRule {
+     // create a new setop whose children are the filters created above
+     SetOp newSetOp =
+         setOp.copy(setOp.getTraitSet(), newSetOpInputs);
++    builder.push(newSetOp);
++
++    if (!nondeterministicFilters.isEmpty()) {
++      builder.filter(nondeterministicFilters);
++    }
+ 
+-    call.transformTo(newSetOp);
++    call.transformTo(builder.build());
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectCalcMergeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectCalcMergeRule.java
+index 568c31b01..2364be1c5 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectCalcMergeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectCalcMergeRule.java
+@@ -27,6 +27,7 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ import org.apache.calcite.util.Pair;
+ 
+@@ -82,7 +83,10 @@ public class ProjectCalcMergeRule extends RelOptRule {
+             null,
+             project.getRowType(),
+             cluster.getRexBuilder());
+-    if (RexOver.containsOver(program)) {
++    // Don't merge a project onto a calc which contains non-deterministic expr.
++    if (RexOver.containsOver(program)
++        || !RexUtil.isDeterministic(project.getProjects())
++        || !RexUtil.isDeterministic(calc.getProgram().getExprList())) {
+       LogicalCalc projectAsCalc = LogicalCalc.create(calc, program);
+       call.transformTo(projectAsCalc);
+       return;
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index 6f467bed7..a0817c51b 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -577,6 +577,21 @@ public class RexUtil {
+     }
+   }
+ 
++  /**
++   * Returns whether a given expressions is deterministic.
++   *
++   * @param list Expression
++   * @return true if tree result is deterministic, false otherwise
++   */
++  public static boolean isDeterministic(List<RexNode> list) {
++    for (RexNode e : list) {
++      if (!isDeterministic(e)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   public static List<RexNode> retainDeterministic(List<RexNode> list) {
+     List<RexNode> conjuctions = Lists.newArrayList();
+     for (RexNode x : list) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/UdfSqlOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/UdfSqlOperatorTable.java
+new file mode 100644
+index 000000000..becda4e4b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/UdfSqlOperatorTable.java
+@@ -0,0 +1,74 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlTypeFamily;
++import org.apache.calcite.sql.util.ReflectiveSqlOperatorTable;
++
++/**
++ * Operator table that contains user defined functions.
++ */
++public class UdfSqlOperatorTable extends ReflectiveSqlOperatorTable {
++  //~ Static fields/initializers ---------------------------------------------
++
++  /**
++   * The table of contains Oracle-specific operators.
++   */
++  private static UdfSqlOperatorTable instance;
++
++  public static final SqlFunction RAND_SUBSTR = new SqlFunction(
++      "RAND_SUBSTR",
++      SqlKind.OTHER_FUNCTION,
++      ReturnTypes.ARG0_NULLABLE_VARYING,
++      null,
++      OperandTypes.or(
++          OperandTypes.family(SqlTypeFamily.STRING, SqlTypeFamily.INTEGER),
++          OperandTypes.family(SqlTypeFamily.STRING, SqlTypeFamily.INTEGER, SqlTypeFamily.INTEGER)
++      ),
++      SqlFunctionCategory.STRING) {
++    @Override public boolean isDeterministic() {
++      return false;
++    }
++  };
++
++  public static final SqlFunction RAND_AVG = new SqlAvgAggFunction("RAND_AVG", SqlKind.AVG) {
++    @Override public boolean isDeterministic() {
++      return false;
++    }
++  };
++
++  /**
++   * Returns the udf operator table, creating it if necessary.
++   */
++  public static synchronized UdfSqlOperatorTable instance() {
++    if (instance == null) {
++      // Creates and initializes the standard operator table.
++      // Uses two-phase construction, because we can't initialize the
++      // table until the constructor of the sub-class has completed.
++      instance = new UdfSqlOperatorTable();
++      instance.init();
++    }
++    return instance;
++  }
++}
++
++// End UdfSqlOperatorTable.java
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 028e7eb34..314550bab 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -61,6 +61,7 @@ import org.apache.calcite.rel.rules.CalcMergeRule;
+ import org.apache.calcite.rel.rules.CoerceInputsRule;
+ import org.apache.calcite.rel.rules.DateRangeRules;
+ import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
++import org.apache.calcite.rel.rules.FilterCalcMergeRule;
+ import org.apache.calcite.rel.rules.FilterJoinRule;
+ import org.apache.calcite.rel.rules.FilterMergeRule;
+ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
+@@ -76,6 +77,7 @@ import org.apache.calcite.rel.rules.JoinPushExpressionsRule;
+ import org.apache.calcite.rel.rules.JoinPushTransitivePredicatesRule;
+ import org.apache.calcite.rel.rules.JoinToMultiJoinRule;
+ import org.apache.calcite.rel.rules.JoinUnionTransposeRule;
++import org.apache.calcite.rel.rules.ProjectCalcMergeRule;
+ import org.apache.calcite.rel.rules.ProjectFilterTransposeRule;
+ import org.apache.calcite.rel.rules.ProjectJoinTransposeRule;
+ import org.apache.calcite.rel.rules.ProjectMergeRule;
+@@ -3922,6 +3924,145 @@ public class RelOptRulesTest extends RelOptTestBase {
+     final String planAfter = NL + RelOptUtil.toString(relAfter);
+     diffRepos.assertEquals("planAfter", "${planAfter}", planAfter);
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastAggWithNondeterministicFilter() {
++    final String sql = "select ename, empno, c from\n"
++        + " (select ename, empno, count(*) as c from emp group by ename, empno) t\n"
++        + " where rand_substr(ename, 1, 3) = 'Tom' and empno = 10";
++    checkPlanning(FilterAggregateTransposeRule.INSTANCE, sql);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastAggWithNondeterministicAggCall() {
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterAggregateTransposeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, empno, c from\n"
++        + " (select ename, empno, rand_avg(sal) as c from emp group by ename, empno) t\n"
++        + " where empno = 10";
++    checkPlanning(tester, null, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastJoinWithNondeterministicFilter() {
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterJoinRule.FILTER_ON_JOIN)
++        .addRuleInstance(FilterJoinRule.JOIN)
++        .build();
++    final String sql = "select ename, emp.deptno from emp, dept\n"
++        + "where emp.deptno = dept.deptno and rand_substr(name, 1, 5) = 'Sales'";
++    checkPlanning(program, sql);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastUnionWithNondeterministicFilter() {
++    final String sql = "select * from (\n"
++        + "select * from (values (10, 'a'), (30, 'b')) as t1 (x, y)\n"
++        + "union all\n"
++        + "select * from (values (20, 'c')) as t2 (x, y)\n"
++        + ")\n"
++        + "where rand_substr(y, 1, 2) > 'b' and x > 10";
++    checkPlanning(FilterSetOpTransposeRule.INSTANCE, sql);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastProjectWithNondeterministicFilter() {
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterProjectTransposeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, deptno from\n"
++        + "(select ename, deptno from emp) t\n"
++        + "where rand_substr(ename, 1, 3) <> 'Tom' and deptno > 10";
++    checkPlanning(tester, null, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testPushFilterPastProjectWithNondeterministicProject() {
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterProjectTransposeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, deptno from\n"
++        + "(select rand_substr(ename, 1, 3) as ename, deptno from emp) t\n"
++        + "where deptno > 10 and ename <> 'Tom'";
++    checkPlanning(tester, null, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testFilterCalcMergeWithNondeterministicFilter() {
++    HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(ProjectToCalcRule.INSTANCE)
++        .build();
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterCalcMergeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, deptno from\n"
++        + "(select ename, deptno from emp) t\n"
++        + "where rand_substr(ename, 1, 3) = 'Tom' and deptno > 10";
++    checkPlanning(tester, preProgram, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testFilterCalcMergeWithNondeterministicCalc() {
++    HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(ProjectToCalcRule.INSTANCE)
++        .build();
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(FilterCalcMergeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, deptno from\n"
++        + "(select rand_substr(ename, 1, 3) as ename, deptno from emp) t\n"
++        + "where deptno > 10";
++    checkPlanning(tester, preProgram, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testCalcMergeWithNondeterministicCalc() {
++    HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(ProjectToCalcRule.INSTANCE)
++        .addRuleInstance(FilterToCalcRule.INSTANCE)
++        .build();
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(CalcMergeRule.INSTANCE)
++        .build();
++    final String sql = "select ename, deptno from\n"
++        + "(select ename, deptno from emp) t\n"
++        + "where rand_substr(ename, 1, 3) = 'Tom' and deptno > 10";
++    checkPlanning(tester, preProgram, new HepPlanner(program), sql, true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2348">[CALCITE-2348]
++   * handling non-deterministic operator in rules</a> */
++  @Test public void testProjectCalcMergeWithNondeterministicProject() {
++    HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(FilterToCalcRule.INSTANCE)
++        .build();
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(ProjectCalcMergeRule.INSTANCE)
++        .build();
++    final String sql = "select rand_substr(name, 1, 3) as name, deptno from\n"
++        + "(select deptno, name from dept where deptno > 10) t";
++    checkPlanning(tester, preProgram, new HepPlanner(program), sql);
++  }
+ }
+ 
+ // End RelOptRulesTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java b/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
+index c1b42d01e..7ee0c6395 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
+@@ -46,8 +46,10 @@ import org.apache.calcite.schema.ColumnStrategy;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.fun.UdfSqlOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
++import org.apache.calcite.sql.util.ChainedSqlOperatorTable;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
+@@ -676,7 +678,10 @@ public abstract class SqlToRelTestBase {
+      */
+     protected SqlOperatorTable createOperatorTable() {
+       final MockSqlOperatorTable opTab =
+-          new MockSqlOperatorTable(SqlStdOperatorTable.instance());
++          new MockSqlOperatorTable(
++              ChainedSqlOperatorTable.of(
++                  SqlStdOperatorTable.instance(),
++                  UdfSqlOperatorTable.instance()));
+       MockSqlOperatorTable.addRamp(opTab);
+       return opTab;
+     }
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index af39d3c20..3b850f918 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -8456,6 +8456,249 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+             LogicalFilter(condition=[>($2, 2)])
+               LogicalProject(ENAME=[$1], EMPNO=[$0], R=[$5])
+                 LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastAggWithNondeterministicFilter">
++        <Resource name="sql">
++            <![CDATA[select ename, empno, c from
++            (select ename, empno, count(*) as c from emp group by ename, empno) t
++             where rand_substr(ename, 1, 3) = 'Tom' and empno = 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(ENAME=[$0], EMPNO=[$1], C=[$2])
++  LogicalFilter(condition=[AND(=(RAND_SUBSTR($0, 1, 3), 'Tom'), =($1, 10))])
++    LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++      LogicalProject(ENAME=[$1], EMPNO=[$0])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(ENAME=[$0], EMPNO=[$1], C=[$2])
++  LogicalFilter(condition=[=(RAND_SUBSTR($0, 1, 3), 'Tom')])
++    LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++      LogicalFilter(condition=[=($1, 10)])
++        LogicalProject(ENAME=[$1], EMPNO=[$0])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastAggWithNondeterministicAggCall">
++        <Resource name="sql">
++            <![CDATA[select ename, empno, c from
++ (select ename, empno, rand_avg(sal) as c from emp group by ename, empno) t
++ where empno = 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(ENAME=[$0], EMPNO=[$1], C=[$2])
++  LogicalFilter(condition=[=($1, 10)])
++    LogicalAggregate(group=[{0, 1}], C=[RAND_AVG($2)])
++      LogicalProject(ENAME=[$1], EMPNO=[$0], SAL=[$5])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(ENAME=[$0], EMPNO=[$1], C=[$2])
++  LogicalAggregate(group=[{0, 1}], C=[RAND_AVG($2)])
++    LogicalFilter(condition=[=($1, 10)])
++      LogicalProject(ENAME=[$1], EMPNO=[$0], SAL=[$5])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastJoinWithNondeterministicFilter">
++        <Resource name="sql">
++            <![CDATA[select * from emp, dept where emp.deptno = dept.deptno and rand_substr(name, 1, 5) = 'Sales']]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(ENAME=[$1], DEPTNO=[$7])
++  LogicalFilter(condition=[AND(=($7, $9), =(RAND_SUBSTR($10, 1, 5), 'Sales'))])
++    LogicalJoin(condition=[true], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(ENAME=[$1], DEPTNO=[$7])
++  LogicalFilter(condition=[=(RAND_SUBSTR($10, 1, 5), 'Sales')])
++    LogicalJoin(condition=[=($7, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastUnionWithNondeterministicFilter">
++        <Resource name="sql">
++            <![CDATA[select * from (
++select * from (values (10, 'a'), (30, 'b')) as t1 (x, y)
++union all
++select * from (values (20, 'c')) as t2 (x, y)
++)
++where rand_substr(y, 1, 2) > 'b' and x > 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(X=[$0], Y=[$1])
++  LogicalFilter(condition=[AND(>(RAND_SUBSTR($1, 1, 2), 'b'), >($0, 10))])
++    LogicalUnion(all=[true])
++      LogicalProject(X=[$0], Y=[$1])
++        LogicalValues(tuples=[[{ 10, 'a' }, { 30, 'b' }]])
++      LogicalProject(X=[$0], Y=[$1])
++        LogicalValues(tuples=[[{ 20, 'c' }]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(X=[$0], Y=[$1])
++  LogicalFilter(condition=[>(RAND_SUBSTR($1, 1, 2), 'b')])
++    LogicalUnion(all=[true])
++      LogicalFilter(condition=[>($0, 10)])
++        LogicalProject(X=[$0], Y=[$1])
++          LogicalValues(tuples=[[{ 10, 'a' }, { 30, 'b' }]])
++      LogicalFilter(condition=[>($0, 10)])
++        LogicalProject(X=[$0], Y=[$1])
++          LogicalValues(tuples=[[{ 20, 'c' }]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastProjectWithNondeterministicFilter">
++        <Resource name="sql">
++            <![CDATA[select ename, deptno from
++            (select ename, deptno from emp) t
++            where rand_substr(ename, 1, 3) <> 'Tom' and deptno > 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(ENAME=[$0], DEPTNO=[$1])
++  LogicalFilter(condition=[AND(<>(RAND_SUBSTR($0, 1, 3), 'Tom'), >($1, 10))])
++    LogicalProject(ENAME=[$1], DEPTNO=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(ENAME=[$0], DEPTNO=[$1])
++  LogicalFilter(condition=[AND(<>(RAND_SUBSTR($0, 11, 3), 'Tom'), >($1, 10))])
++    LogicalProject(ENAME=[$1], DEPTNO=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testPushFilterPastProjectWithNondeterministicProject">
++        <Resource name="sql">
++            <![CDATA[select ename, deptno from
++(select rand_substr(ename, 1, 3) as ename, deptno from emp) t
++where deptno > 10 and ename <> 'Tome']]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(ENAME=[$0], DEPTNO=[$1])
++  LogicalFilter(condition=[AND(>($1, 10), <>($0, 'Tom'))])
++    LogicalProject(ENAME=[RAND_SUBSTR($1, 1, 3)], DEPTNO=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(ENAME=[$0], DEPTNO=[$1])
++  LogicalFilter(condition=[AND(>($1, 10), <>($0, 'Tom'))])
++    LogicalProject(ENAME=[RAND_SUBSTR($1, 1, 3)], DEPTNO=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testFilterCalcMergeWithNondeterministicFilter">
++        <Resource name="sql">
++            <![CDATA[select ename, deptno from
++(select ename, deptno from emp) t
++where rand_substr(ename, 1, 3) = 'Tom' and deptno > 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalFilter(condition=[AND(=(RAND_SUBSTR($0, 1, 3), 'Tom'), >($1, 10))])
++    LogicalCalc(expr#0..8=[{inputs}], ENAME=[$t1], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalFilter(condition=[AND(=(RAND_SUBSTR($0, 1, 3), 'Tom'), >($1, 10))])
++    LogicalCalc(expr#0..8=[{inputs}], ENAME=[$t1], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testFilterCalcMergeWithNondeterministicCalc">
++        <Resource name="sql">
++            <![CDATA[select ename, deptno from
++(select rand_substr(ename, 1, 3) as ename, deptno from emp) t
++where and deptno > 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalFilter(condition=[>($1, 10)])
++    LogicalCalc(expr#0..8=[{inputs}], expr#9=[1], expr#10=[3], expr#11=[RAND_SUBSTR($t1, $t9, $t10)], ENAME=[$t11], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalFilter(condition=[>($1, 10)])
++    LogicalCalc(expr#0..8=[{inputs}], expr#9=[1], expr#10=[3], expr#11=[RAND_SUBSTR($t1, $t9, $t10)], ENAME=[$t11], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testCalcMergeWithNondeterministicCalc">
++        <Resource name="sql">
++            <![CDATA[select ename, deptno from
++(select ename, deptno from emp) t
++where rand_substr(ename, 1, 3) = 'Tom' and deptno > 10]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[3], expr#4=[RAND_SUBSTR($t0, $t2, $t3)], expr#5=['Tom'], expr#6=[=($t4, $t5)], expr#7=[10], expr#8=[>($t1, $t7)], expr#9=[AND($t6, $t8)], proj#0..1=[{exprs}], $condition=[$t9])
++    LogicalCalc(expr#0..8=[{inputs}], ENAME=[$t1], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])
++  LogicalCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[3], expr#4=[RAND_SUBSTR($t0, $t2, $t3)], expr#5=['Tom'], expr#6=[=($t4, $t5)], expr#7=[10], expr#8=[>($t1, $t7)], expr#9=[AND($t6, $t8)], proj#0..1=[{exprs}], $condition=[$t9])
++    LogicalCalc(expr#0..8=[{inputs}], ENAME=[$t1], DEPTNO=[$t7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testProjectCalcMergeWithNondeterministicProject">
++        <Resource name="sql">
++            <![CDATA[select rand_substr(name, 1, 3) as name, deptno from (select deptno, name from dept where deptno > 10) t]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(NAME=[RAND_SUBSTR($1, 1, 3)], DEPTNO=[$0])
++  LogicalProject(DEPTNO=[$0], NAME=[$1])
++    LogicalCalc(expr#0..1=[{inputs}], expr#2=[10], expr#3=[>($t0, $t2)], proj#0..1=[{exprs}], $condition=[$t3])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[3], expr#4=[RAND_SUBSTR($t1, $t2, $t3)], NAME=[$t4], DEPTNO=[$t0])
++  LogicalCalc(expr#0..1=[{inputs}], expr#2=[10], expr#3=[>($t0, $t2)], proj#0..1=[{exprs}], $condition=[$t3])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>

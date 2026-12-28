@@ -1,0 +1,752 @@
+diff --git a/bom/build.gradle.kts b/bom/build.gradle.kts
+index 510a437f6..77cd3134b 100644
+--- a/bom/build.gradle.kts
++++ b/bom/build.gradle.kts
+@@ -143,6 +143,7 @@ dependencies {
+         apiv("org.scala-lang:scala-library")
+         apiv("org.slf4j:slf4j-api", "slf4j")
+         apiv("org.slf4j:slf4j-log4j12", "slf4j")
++        apiv("org.sosy-lab:javasmt-solver-z3", "javasmt")
+         apiv("redis.clients:jedis")
+         apiv("sqlline:sqlline")
+         runtimev("org.junit.jupiter:junit-jupiter-engine", "junit5")
+diff --git a/core/build.gradle.kts b/core/build.gradle.kts
+index 8586bcb24..27e746121 100644
+--- a/core/build.gradle.kts
++++ b/core/build.gradle.kts
+@@ -74,6 +74,7 @@ dependencies {
+     testImplementation("org.apache.commons:commons-pool2")
+     testImplementation("org.hsqldb:hsqldb")
+     testImplementation("org.incava:java-diff")
++    testImplementation("org.sosy-lab:javasmt-solver-z3")
+     testImplementation("sqlline:sqlline")
+     testImplementation(kotlin("stdlib-jdk8"))
+     testImplementation(kotlin("test"))
+diff --git a/core/src/test/java/org/apache/calcite/test/SmtLibTest.java b/core/src/test/java/org/apache/calcite/test/SmtLibTest.java
+new file mode 100644
+index 000000000..007465faf
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/SmtLibTest.java
+@@ -0,0 +1,127 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.logical.LogicalFilter;
++import org.apache.calcite.rel.logical.LogicalProject;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.rex.RexLiteral;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexProgramBuilderBase;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.test.verifier.RexVerifier;
++
++import com.microsoft.z3.BoolExpr;
++import com.microsoft.z3.Context;
++import com.microsoft.z3.Expr;
++import com.microsoft.z3.Solver;
++
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++/**
++ * Testing for integrating z3 with calcite to verify equivalence.
++ **/
++
++public class SmtLibTest extends RexProgramBuilderBase {
++  static boolean z3Loads;
++  /**
++   * Check z3 dynamic library exits before run all other tests.
++   */
++  @BeforeAll static void testZ3Lib() {
++    try {
++      Context z3Context = new Context();
++      Expr x = z3Context.mkIntConst("x");
++      Expr one = z3Context.mkInt(1);
++      BoolExpr eq = z3Context.mkEq(x, one);
++      Solver solver = z3Context.mkSolver();
++      solver.add(eq);
++      solver.check();
++      z3Loads = true;
++    } catch (Error e) {
++      /** skip all tests if z3 is loaded **/
++      assumeTrue(false);
++      z3Loads = false;
++    }
++  }
++
++  /** Converts a SQL string to a relational expression using mock schema. */
++  private RelNode toRel(String sql) {
++    final SqlToRelTestBase test = new SqlToRelTestBase() {
++    };
++    return test.createTester().convertSqlToRel(sql).rel;
++  }
++
++  /** Converts a where condition string to a RexNode using mock schema on emp table. */
++  private RexNode toRex(String cond) {
++    final String sql = "select *\n"
++        + "from emp where"
++        + cond;
++    final RelNode relNode = toRel(sql);
++    LogicalProject project = (LogicalProject) relNode;
++    LogicalFilter filter = (LogicalFilter) project.getInput();
++    return filter.getCondition();
++  }
++
++  private boolean checkEqual(String cond1, String cond2) {
++    RexNode rexNode1 = toRex(cond1);
++    RexNode rexNode2 = toRex(cond2);
++    return RexVerifier.logicallyEquivalent(rexNode1, rexNode2);
++  }
++
++  @Test void rexNodeEq1() {
++    final String cond1 = " empno > 10 and deptno = 5";
++    final String cond2 = " empno + deptno > 15 and deptno = 5";
++    assertEquals(checkEqual(cond1, cond2), true);
++  }
++
++  @Test void rexNodeNotEq1() {
++    final String cond1 = " empno > 10 and deptno = 10";
++    final String cond2 = " empno + deptno > 15 and deptno = 10";
++    assertEquals(checkEqual(cond1, cond2), false);
++  }
++
++  @Test void testSimplifyIsNotNull() {
++    RelDataType intType =
++        typeFactory.createTypeWithNullability(
++            typeFactory.createSqlType(SqlTypeName.INTEGER), false);
++    RelDataType intNullableType =
++        typeFactory.createTypeWithNullability(
++            typeFactory.createSqlType(SqlTypeName.INTEGER), true);
++    final RexInputRef i0 = rexBuilder.makeInputRef(intNullableType, 0);
++    final RexInputRef i1 = rexBuilder.makeInputRef(intNullableType, 1);
++    final RexInputRef i2 = rexBuilder.makeInputRef(intType, 2);
++    final RexInputRef i3 = rexBuilder.makeInputRef(intType, 3);
++    final RexLiteral null_ = rexBuilder.makeNullLiteral(intType);
++    checkSimplify(isNotNull(lt(i0, i1)));
++    checkSimplify(isNotNull(lt(i0, i2)));
++    checkSimplify(isNotNull(lt(i2, i3)));
++    checkSimplify(isNotNull(lt(i0, literal(1))));
++    checkSimplify(isNotNull(lt(i0, null_)));
++  }
++
++  private void checkSimplify(RexNode node) {
++    RexNode newNode = simplify.simplify(node);
++    assertEquals(RexVerifier.logicallyEquivalent(node, newNode), true);
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/verifier/RexToSymbolicColumn.java b/core/src/test/java/org/apache/calcite/test/verifier/RexToSymbolicColumn.java
+new file mode 100644
+index 000000000..4f879c923
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/verifier/RexToSymbolicColumn.java
+@@ -0,0 +1,266 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test.verifier;
++
++import org.apache.calcite.rex.RexCall;
++import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.rex.RexLiteral;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++import com.microsoft.z3.ArithExpr;
++import com.microsoft.z3.BoolExpr;
++import com.microsoft.z3.Context;
++import com.microsoft.z3.Expr;
++
++import java.math.BigDecimal;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++/**
++ * Convert Rex Node to Symbolic Column.
++ **/
++
++public class RexToSymbolicColumn {
++
++  private RexToSymbolicColumn() {
++     // not called
++  }
++
++  public static List<SqlKind> logicSQL = Arrays.asList(
++      SqlKind.AND, SqlKind.OR, SqlKind.NOT, SqlKind.IN);
++
++  public static List<SqlKind> isNullSQL = Arrays.asList(
++      SqlKind.IS_NULL, SqlKind.IS_NOT_NULL);
++
++  public static List<SqlKind> binaryArithmetic = Arrays.asList(
++      SqlKind.LESS_THAN, SqlKind.LESS_THAN_OR_EQUAL,
++      SqlKind.GREATER_THAN, SqlKind.GREATER_THAN_OR_EQUAL,
++      SqlKind.EQUALS, SqlKind.NOT_EQUALS, SqlKind.PLUS, SqlKind.MINUS,
++      SqlKind.TIMES, SqlKind.DIVIDE);
++
++  public static SymbolicColumn rexToColumn(RexNode node, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    if (node instanceof RexLiteral) {
++      RexLiteral constant = (RexLiteral) node;
++      return constantToColumn(constant, z3Context);
++    } else if (node instanceof RexInputRef) {
++      RexInputRef inputRef = (RexInputRef) node;
++      return refToColumn(inputRef, columns);
++    } else if (node instanceof RexCall) {
++      RexCall rexCall = (RexCall) node;
++      return rexCallToColumn(rexCall, columns, z3Context, env);
++    }
++    /** unhandled cases **/
++    return null;
++  }
++
++  private static SymbolicColumn constantToColumn(RexLiteral constant, Context z3Context) {
++    SqlTypeName type = constant.getTypeName();
++    if (type == SqlTypeName.NULL) {
++      Expr dummyValue = SymbolicColumn.dummyValue(constant, z3Context);
++      return new SymbolicColumn(dummyValue, z3Context.mkTrue());
++    } else {
++      Expr symbolicValue = constantNotNullToExpr(constant, z3Context);
++      return new SymbolicColumn(symbolicValue, z3Context.mkFalse());
++    }
++  }
++
++  private static Expr constantNotNullToExpr(RexLiteral constant, Context z3Context) {
++    SqlTypeName type = constant.getTypeName();
++    if (SqlTypeName.APPROX_TYPES.contains(type)) {
++      return approxToExpr(constant, z3Context);
++    }
++    if (SqlTypeName.INT_TYPES.contains(type)) {
++      BigDecimal value = (BigDecimal) constant.getValue();
++      int intConstant = value.intValue();
++      return z3Context.mkInt(intConstant);
++    }
++    if (type == SqlTypeName.DECIMAL) {
++      BigDecimal value = (BigDecimal) constant.getValue();
++      return z3Context.mkReal(value.toString());
++    }
++    if (SqlTypeName.BOOLEAN_TYPES.contains(type)) {
++      Boolean value = (Boolean) constant.getValue();
++      return z3Context.mkBool(value);
++    }
++    /** unhandled cases **/
++    return z3Context.mkInt(0);
++
++  }
++
++  private static Expr approxToExpr(RexLiteral constant, Context z3Context) {
++    SqlTypeName type = constant.getTypeName();
++    if (SqlTypeName.APPROX_TYPES.contains(type)) {
++      if (constant.getValue() instanceof Double) {
++        Double value = (Double) constant.getValue();
++        return z3Context.mkReal(value.toString());
++      }
++      if (constant.getValue() instanceof Float) {
++        Float value = (Float) constant.getValue();
++        return z3Context.mkReal(value.toString());
++      }
++    }
++    BigDecimal value = (BigDecimal) constant.getValue();
++    return z3Context.mkReal(value.toString());
++  }
++
++  private static SymbolicColumn refToColumn(RexInputRef inputRef, List<SymbolicColumn> columns) {
++    int index = inputRef.getIndex();
++    return columns.get(index);
++  }
++
++  private static SymbolicColumn rexCallToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    if (rexCall.isA(logicSQL)) {
++      return boolCombineToColumn(rexCall, columns, z3Context, env);
++    } else if (rexCall.isA(isNullSQL)) {
++      return nullFunToColumn(rexCall, columns, z3Context, env);
++    } else if (rexCall.isA(binaryArithmetic)) {
++      return binaryArithmeticToColumn(rexCall, columns, z3Context, env);
++    }
++    /** unhandled rex call node **/
++    return null;
++  }
++
++  private static SymbolicColumn boolCombineToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    SqlKind sqlKind = rexCall.getKind();
++    switch (sqlKind) {
++    case NOT: {
++      return notToColumn(rexCall, columns, z3Context, env);
++    }
++    case AND: {
++      return andToColumn(rexCall, columns, z3Context, env);
++    }
++    case OR: {
++      return orToColumn(rexCall, columns, z3Context, env);
++    }
++    default: {
++      /** unhandled cases **/
++      return null;
++    }
++    }
++  }
++
++  private static SymbolicColumn notToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    RexNode operand = rexCall.getOperands().get(0);
++    SymbolicColumn symbolicColumn = rexToColumn(operand, columns, z3Context, env);
++    Expr value = symbolicColumn.getSymbolicValue();
++    BoolExpr isNull = symbolicColumn.getSymbolicNull();
++    return new SymbolicColumn(z3Context.mkNot((BoolExpr) value), isNull);
++  }
++
++  private static SymbolicColumn andToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    List<BoolExpr> values = new ArrayList<>();
++    List<BoolExpr> isNulls = new ArrayList<>();
++    List<BoolExpr> falseValues = new ArrayList<>();
++    for (RexNode operand: rexCall.getOperands()) {
++      SymbolicColumn symbolicColumn = rexToColumn(operand, columns, z3Context, env);
++      BoolExpr value = (BoolExpr) symbolicColumn.getSymbolicValue();
++      BoolExpr isNull = symbolicColumn.getSymbolicNull();
++      values.add(value);
++      isNulls.add(isNull);
++      falseValues.add(z3Context.mkOr(isNull, value));
++    }
++    BoolExpr outputValue = Z3Utility.mkAnd(values, z3Context);
++    BoolExpr oneIsNull = Z3Utility.mkOr(isNulls, z3Context);
++    BoolExpr allIsNotNull = Z3Utility.mkAnd(falseValues, z3Context);
++    BoolExpr outputNull = z3Context.mkAnd(oneIsNull, allIsNotNull);
++    return new SymbolicColumn(outputValue, outputNull);
++  }
++
++  private static SymbolicColumn orToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    List<BoolExpr> values = new ArrayList<>();
++    List<BoolExpr> isNulls = new ArrayList<>();
++    List<BoolExpr> falseValues = new ArrayList<>();
++    for (RexNode operand: rexCall.getOperands()) {
++      SymbolicColumn symbolicColumn = rexToColumn(operand, columns, z3Context, env);
++      BoolExpr value = (BoolExpr) symbolicColumn.getSymbolicValue();
++      BoolExpr isNull = symbolicColumn.getSymbolicNull();
++      values.add(value);
++      isNulls.add(isNull);
++      falseValues.add(z3Context.mkOr(isNull, z3Context.mkNot(value)));
++    }
++    BoolExpr outputValue = Z3Utility.mkOr(values, z3Context);
++    BoolExpr allNull = Z3Utility.mkAnd(falseValues, z3Context);
++    BoolExpr oneIsNull = Z3Utility.mkOr(isNulls, z3Context);
++    BoolExpr outputNull = z3Context.mkAnd(allNull, oneIsNull);
++    return new SymbolicColumn(outputValue, outputNull);
++  }
++
++  private static SymbolicColumn nullFunToColumn(RexCall rexCall, List<SymbolicColumn> columns,
++      Context z3Context, List<BoolExpr> env) {
++    RexNode operand = rexCall.getOperands().get(0);
++    SqlKind sqlKind = rexCall.getKind();
++    SymbolicColumn symbolicColumn = rexToColumn(operand, columns, z3Context, env);
++    if (sqlKind == SqlKind.IS_NULL) {
++      return new SymbolicColumn(symbolicColumn.getSymbolicNull(), z3Context.mkFalse());
++    }
++    if (sqlKind == SqlKind.IS_NOT_NULL) {
++      Expr negationValue = z3Context.mkNot(symbolicColumn.getSymbolicNull());
++      return new SymbolicColumn(negationValue, z3Context.mkFalse());
++    }
++    /** this should not happen **/
++    return null;
++  }
++
++  private static SymbolicColumn binaryArithmeticToColumn(RexCall rexCall,
++      List<SymbolicColumn> columns, Context z3Context, List<BoolExpr> env) {
++    RexNode left = rexCall.getOperands().get(0);
++    RexNode right = rexCall.getOperands().get(1);
++    SymbolicColumn leftColumn = rexToColumn(left, columns, z3Context, env);
++    SymbolicColumn rightColumn = rexToColumn(right, columns, z3Context, env);
++    SqlKind sqlKind = rexCall.getKind();
++    Expr leftValue = leftColumn.getSymbolicValue();
++    Expr rightValue = rightColumn.getSymbolicValue();
++    Expr newValue = binaryArithmeticToValue(sqlKind, leftValue, rightValue, z3Context);
++    BoolExpr leftIsNull = leftColumn.getSymbolicNull();
++    BoolExpr rightIsNull = rightColumn.getSymbolicNull();
++    BoolExpr newIsNull = z3Context.mkOr(leftIsNull, rightIsNull);
++    return new SymbolicColumn(newValue, newIsNull);
++
++  }
++
++  private static Expr binaryArithmeticToValue(SqlKind sqlKind, Expr leftValue,
++      Expr rightValue, Context z3Context) {
++    switch (sqlKind) {
++    case PLUS: return z3Context.mkAdd((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case MINUS: return z3Context.mkSub((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case DIVIDE: return z3Context.mkDiv((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case TIMES: return z3Context.mkMul((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case LESS_THAN: return z3Context.mkLt((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case LESS_THAN_OR_EQUAL: return z3Context.mkLe((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case GREATER_THAN:
++      return z3Context.mkGt((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case GREATER_THAN_OR_EQUAL:
++      return z3Context.mkGe((ArithExpr) leftValue, (ArithExpr) rightValue);
++    case EQUALS: return z3Context.mkEq(leftValue, rightValue);
++    case NOT_EQUALS: return z3Context.mkNot(z3Context.mkEq(leftValue, rightValue));
++    default:
++      /** unhandled cases **/
++      return null;
++
++    }
++  }
++
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/verifier/RexVerifier.java b/core/src/test/java/org/apache/calcite/test/verifier/RexVerifier.java
+new file mode 100644
+index 000000000..906b1f072
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/verifier/RexVerifier.java
+@@ -0,0 +1,118 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test.verifier;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexVisitorImpl;
++
++import com.microsoft.z3.BoolExpr;
++import com.microsoft.z3.Context;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++
++/**
++ * Verify if two given Rex Node are logically equivalent.
++ **/
++public class RexVerifier {
++
++  private RexVerifier() {
++    // not called
++  }
++
++
++  /**
++   * Verify if two given Rex Node are logically equivalent on same inputs.
++   * False can mean unknown.
++   */
++  public static boolean logicallyEquivalent(RexNode n1, RexNode n2) {
++    Map<Integer, RelDataType> indexWithType = new HashMap<>();
++    RexInputRefFinder finder = new RexInputRefFinder(indexWithType);
++    n1.accept(finder);
++    finder = new RexInputRefFinder(finder.getIndexWithType());
++    n2.accept(finder);
++    indexWithType = finder.getIndexWithType();
++    Context z3Context = new Context();
++    List<SymbolicColumn> symbolicInputs = constructSymbolicInputs(indexWithType, z3Context);
++    return logicallyEquivalent(n1, symbolicInputs, n2, symbolicInputs, z3Context);
++  }
++
++  /**
++   * Verify if two given Rex Node are logically equivalent on different inputs.
++   */
++  public static boolean logicallyEquivalent(RexNode n1, List<SymbolicColumn> input1,
++      RexNode n2, List<SymbolicColumn> input2, Context z3Context) {
++    List<BoolExpr> env = new ArrayList<>();
++    SymbolicColumn symbolicCond1 =
++        RexToSymbolicColumn.rexToColumn(n1, input1, z3Context, env);
++    SymbolicColumn symbolicCond2 =
++        RexToSymbolicColumn.rexToColumn(n2, input2, z3Context, env);
++    return SymbolicColumn.checkCondEq(symbolicCond1, symbolicCond2, env, z3Context);
++  }
++
++  private static List<SymbolicColumn> constructSymbolicInputs(
++      Map<Integer, RelDataType> indexWithType, Context z3Context) {
++    int maximumIndex = 0;
++    for (Map.Entry<Integer, RelDataType> inputRef : indexWithType.entrySet()) {
++      if (inputRef.getKey() > maximumIndex) {
++        maximumIndex = inputRef.getKey();
++      }
++    }
++    List<SymbolicColumn> symbolicColumns = new ArrayList<>();
++    for (int i = 0; i <= maximumIndex; i++) {
++      if (indexWithType.containsKey(i)) {
++        SymbolicColumn symbolicColumn =
++            SymbolicColumn.mkNewSymbolicColumn(z3Context, indexWithType.get(i));
++        symbolicColumns.add(symbolicColumn);
++      } else {
++        SymbolicColumn unusedColumn = SymbolicColumn.mkUnusedColumn(z3Context);
++        symbolicColumns.add(unusedColumn);
++      }
++    }
++    return symbolicColumns;
++  }
++
++  /**
++   * Walks over an expression and collects all input ref index.
++   */
++  private static class RexInputRefFinder extends RexVisitorImpl<Void> {
++    private Map<Integer, RelDataType> indexWithType;
++
++    RexInputRefFinder(Map<Integer, RelDataType> knownIndexWithType) {
++      super(true);
++      this.indexWithType = knownIndexWithType;
++    }
++
++    public Map<Integer, RelDataType> getIndexWithType() {
++      return this.indexWithType;
++    }
++
++    @Override public Void visitInputRef(RexInputRef inputRef) {
++      int index = inputRef.getIndex();
++      if (!indexWithType.containsKey(index)) {
++        indexWithType.put(index, inputRef.getType());
++      }
++      return null;
++    }
++  }
++
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/verifier/SymbolicColumn.java b/core/src/test/java/org/apache/calcite/test/verifier/SymbolicColumn.java
+new file mode 100644
+index 000000000..3f1da5c3c
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/verifier/SymbolicColumn.java
+@@ -0,0 +1,116 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test.verifier;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++import com.microsoft.z3.BoolExpr;
++import com.microsoft.z3.Context;
++import com.microsoft.z3.Expr;
++import com.microsoft.z3.Sort;
++
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++
++
++/**
++ * A Symbolic column symbolically represent a column.
++ * It has two field: SymbolicValue, and SymbolicNull
++ * SymbolicValue represents the value of column
++ * SymbolicNull indicates if the value is null
++ **/
++
++public class SymbolicColumn {
++  /** Each SymbolicColumn is unique. **/
++  private static AtomicInteger count = new AtomicInteger();
++
++  private Expr symbolicValue;
++  private BoolExpr symbolicNull;
++
++  public static SymbolicColumn mkNewSymbolicColumn(Context z3Context, RexNode node) {
++    return mkNewSymbolicColumn(z3Context, node.getType());
++  }
++
++  public static SymbolicColumn mkNewSymbolicColumn(Context z3Context, RelDataType type) {
++    int id = count.getAndIncrement();
++    Expr value = z3Context.mkConst("value" + id, type2Sort(type, z3Context));
++    BoolExpr valueNull = z3Context.mkBoolConst("isN" + id);
++    if (!type.isNullable()) {
++      valueNull = z3Context.mkFalse();
++    }
++    return new SymbolicColumn(value, valueNull);
++  }
++
++  public static SymbolicColumn mkUnusedColumn(Context z3Context) {
++    int id = count.getAndIncrement();
++    Expr value = z3Context.mkConst("value" + id, z3Context.mkIntSort());
++    BoolExpr valueNull = z3Context.mkBoolConst("isN" + id);
++    return new SymbolicColumn(value, valueNull);
++  }
++
++  private static Sort type2Sort(RelDataType type, Context z3Context) {
++    SqlTypeName typeName = type.getSqlTypeName();
++    if (SqlTypeName.INT_TYPES.contains(typeName)) {
++      return z3Context.mkIntSort();
++    } else if (SqlTypeName.APPROX_TYPES.contains(type)) {
++      return z3Context.mkRealSort();
++    } else if (SqlTypeName.BOOLEAN_TYPES.contains(type)) {
++      return z3Context.mkBoolSort();
++    } else {
++      /** unhandled type for now **/
++      return null;
++    }
++  }
++
++  public static Expr dummyValue(RexNode node, Context z3Context) {
++    int id = count.getAndIncrement();
++    RelDataType type = node.getType();
++    Expr dummyValue = z3Context.mkConst("value" + id, type2Sort(type, z3Context));
++    return dummyValue;
++  }
++
++  public static boolean checkCondEq(SymbolicColumn cond1,
++      SymbolicColumn cond2, List<BoolExpr> env, Context z3Context) {
++    BoolExpr cond1Hold = cond1.getValueTrue(z3Context);
++    BoolExpr cond2Hold = cond2.getValueTrue(z3Context);
++    return Z3Utility.isCondEq(env, cond1Hold, cond2Hold, z3Context);
++  }
++
++  public SymbolicColumn(Expr symbolicValue, BoolExpr symbolicNull) {
++    this.symbolicValue = symbolicValue;
++    this.symbolicNull = symbolicNull;
++  }
++
++  public Expr getSymbolicValue() {
++    return this.symbolicValue;
++  }
++
++  public BoolExpr getSymbolicNull() {
++    return this.symbolicNull;
++  }
++
++  // return the boolean formula indicates the symbolic condition holds
++  public BoolExpr getValueTrue(Context z3Context) {
++    return z3Context.mkAnd((BoolExpr) symbolicValue, z3Context.mkNot(symbolicNull));
++  }
++
++  @Override public String toString() {
++    return "(Symbolic Value:" + this.symbolicValue + " , Is Null:" + this.symbolicNull + ")";
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/verifier/Z3Utility.java b/core/src/test/java/org/apache/calcite/test/verifier/Z3Utility.java
+new file mode 100644
+index 000000000..c4e0d08ae
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/verifier/Z3Utility.java
+@@ -0,0 +1,59 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test.verifier;
++
++import com.microsoft.z3.BoolExpr;
++import com.microsoft.z3.Context;
++import com.microsoft.z3.Solver;
++import com.microsoft.z3.Status;
++
++import java.util.List;
++
++/**
++ * Help functions for using z3.
++ **/
++
++public class Z3Utility {
++
++  private Z3Utility() {
++    // not called
++  }
++
++  public static BoolExpr mkAnd(List<BoolExpr> constraints, Context z3Context) {
++    BoolExpr[] andC = new BoolExpr[constraints.size()];
++    constraints.toArray(andC);
++    return (BoolExpr) z3Context.mkAnd(andC).simplify();
++  }
++
++  public static BoolExpr mkOr(List<BoolExpr> constraints, Context z3Context) {
++    BoolExpr[] orC = new BoolExpr[constraints.size()];
++    constraints.toArray(orC);
++    return (BoolExpr) z3Context.mkOr(orC).simplify();
++  }
++
++  public static boolean isCondEq(List<BoolExpr> env,
++      BoolExpr cond1Hold, BoolExpr cond2Hold, Context z3Context) {
++    BoolExpr[] equation = new BoolExpr[env.size() + 1];
++    for (int i = 0; i < env.size(); i++) {
++      equation[i] = env.get(i);
++    }
++    equation[env.size()] = z3Context.mkNot(z3Context.mkEq(cond1Hold, cond2Hold));
++    Solver s = z3Context.mkSolver();
++    s.add(equation);
++    return s.check() == Status.UNSATISFIABLE;
++  }
++}
+diff --git a/gradle.properties b/gradle.properties
+index f3c2558e7..01e837b11 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -102,6 +102,7 @@ jackson-databind.version=2.9.10.1
+ jackson.version=2.10.0
+ janino.version=3.0.11
+ java-diff.version=1.1.2
++javasmt.version=z3-4.4.1-1558-gf96cfea
+ jcip-annotations.version=1.0-1
+ jcommander.version=1.72
+ jedis.version=3.3.0

@@ -1,0 +1,195 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index 3eddd4ff2..bc10faae9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.sql;
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.avatica.util.TimeUnit;
++import org.apache.calcite.avatica.util.TimeUnitRange;
+ import org.apache.calcite.config.CharLiteralStyle;
+ import org.apache.calcite.config.NullCollation;
+ import org.apache.calcite.linq4j.function.Experimental;
+@@ -962,6 +963,28 @@ public class SqlDialect {
+     return aggCall;
+   }
+ 
++  /**
++   * Returns the time unit of an {@code EXTRACT} call, or null if it cannot be
++   * determined.
++   *
++   * <p>Operand 0 is a {@link SqlIntervalQualifier} if the call was created by
++   * the parser, and a symbol {@link SqlLiteral} holding a {@link TimeUnitRange}
++   * if it was created by {@code RelToSqlConverter}. If it is anything else (for
++   * example, a custom time frame), returns null, and the caller should use
++   * the default unparse.
++   */
++  protected static @Nullable TimeUnitRange getExtractTimeUnitRange(SqlCall extractCall) {
++    final SqlNode operand = extractCall.operand(0);
++    if (operand instanceof SqlIntervalQualifier) {
++      return ((SqlIntervalQualifier) operand).timeUnitRange;
++    }
++    if (operand instanceof SqlLiteral
++        && ((SqlLiteral) operand).getValue() instanceof TimeUnitRange) {
++      return ((SqlLiteral) operand).getValueAs(TimeUnitRange.class);
++    }
++    return null;
++  }
++
+   /**
+    * Returns the SqlNode for emulating the null direction for the given field
+    * or <code>null</code> if no emulation needs to be done.
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/ClickHouseSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/ClickHouseSqlDialect.java
+index 6b23e648a..5c1334370 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/ClickHouseSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/ClickHouseSqlDialect.java
+@@ -360,8 +360,11 @@ public class ClickHouseSqlDialect extends SqlDialect {
+       }
+       break;
+     case EXTRACT:
+-      SqlLiteral node = call.operand(0);
+-      TimeUnitRange unit = node.getValueAs(TimeUnitRange.class);
++      final TimeUnitRange unit = getExtractTimeUnitRange(call);
++      if (unit == null) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
+       String funName;
+       switch (unit) {
+       case DOW:
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+index 539a982b4..3d2459feb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -310,8 +310,11 @@ public class MysqlSqlDialect extends SqlDialect {
+       break;
+ 
+     case EXTRACT:
+-      SqlLiteral node = call.operand(0);
+-      TimeUnitRange unit = node.getValueAs(TimeUnitRange.class);
++      final TimeUnitRange unit = getExtractTimeUnitRange(call);
++      if (unit == null) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
+       String funName;
+       switch (unit) {
+       case DOW:
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/StarRocksSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/StarRocksSqlDialect.java
+index dc2fed680..4ab8b012c 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/StarRocksSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/StarRocksSqlDialect.java
+@@ -132,10 +132,13 @@ public class StarRocksSqlDialect extends MysqlSqlDialect {
+       unparseHiveTrim(writer, call, leftPrec, rightPrec);
+       break;
+     case EXTRACT:
++      final TimeUnitRange unit = getExtractTimeUnitRange(call);
++      if (unit == null) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
+       writer.print(call.getOperator().getName());
+       final SqlWriter.Frame extractFrame = writer.startList("(", ")");
+-      SqlLiteral node = call.operand(0);
+-      TimeUnitRange unit = node.getValueAs(TimeUnitRange.class);
+       String funName;
+       switch (unit) {
+       case DOW:
+@@ -149,8 +152,12 @@ public class StarRocksSqlDialect extends MysqlSqlDialect {
+       }
+       writer.print(funName);
+       writer.print(" FROM ");
+-      String value = ((SqlLiteral) call.operand(1)).toValue();
+-      writer.print("'" + value + "'");
++      final SqlNode operand = call.operand(1);
++      if (operand instanceof SqlLiteral) {
++        writer.print("'" + ((SqlLiteral) operand).toValue() + "'");
++      } else {
++        operand.unparse(writer, 0, 0);
++      }
+       writer.endList(extractFrame);
+       break;
+     case FLOOR:
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index e6df055fc..1abff210d 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -83,6 +83,7 @@ import org.apache.calcite.sql.dialect.PhoenixSqlDialect;
+ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+ import org.apache.calcite.sql.dialect.PrestoSqlDialect;
+ import org.apache.calcite.sql.dialect.SqliteSqlDialect;
++import org.apache.calcite.sql.dialect.StarRocksSqlDialect;
+ import org.apache.calcite.sql.fun.SqlBetweenOperator;
+ import org.apache.calcite.sql.fun.SqlLibrary;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+@@ -3745,6 +3746,70 @@ class RelToSqlConverterTest {
+     sql(query).withLibrary(SqlLibrary.BIG_QUERY).withMssql().ok(expected);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8040">[CALCITE-8040]
++   * MysqlSqlDialect throws ClassCastException when unparsing a parsed EXTRACT
++   * call</a>.
++   *
++   * <p>A parsed EXTRACT call has a
++   * {@link org.apache.calcite.sql.SqlIntervalQualifier}, rather than a literal,
++   * as its first operand. */
++  @Test void testMysqlExtractFromParsedSql() throws Exception {
++    final SqlDialect dialect = MysqlSqlDialect.DEFAULT;
++    final String date = "CAST('2000-01-01' AS DATE)";
++    final String timestamp = "CAST('2000-01-01 00:00:00' AS TIMESTAMP)";
++    checkParsedExtract(dialect, "DAY", date,
++        "SELECT EXTRACT(DAY FROM CAST('2000-01-01' AS DATE))");
++    checkParsedExtract(dialect, "HOUR", timestamp,
++        "SELECT EXTRACT(HOUR FROM CAST('2000-01-01 00:00:00' AS TIMESTAMP))");
++    checkParsedExtract(dialect, "DOW", date,
++        "SELECT DAYOFWEEK(CAST('2000-01-01' AS DATE))");
++    checkParsedExtract(dialect, "DOY", date,
++        "SELECT DAYOFYEAR(CAST('2000-01-01' AS DATE))");
++  }
++
++  /** As {@link #testMysqlExtractFromParsedSql()}, but for ClickHouse. */
++  @Test void testClickHouseExtractFromParsedSql() throws Exception {
++    final SqlDialect dialect = ClickHouseSqlDialect.DEFAULT;
++    final String date = "DATE '2000-01-01'";
++    checkParsedExtract(dialect, "DAY", date,
++        "SELECT EXTRACT(DAY FROM DATE '2000-01-01')");
++    checkParsedExtract(dialect, "DOW", date,
++        "SELECT DAYOFWEEK(DATE '2000-01-01')");
++    checkParsedExtract(dialect, "DOY", date,
++        "SELECT DAYOFYEAR(DATE '2000-01-01')");
++    checkParsedExtract(dialect, "WEEK", date,
++        "SELECT toWeek(DATE '2000-01-01')");
++  }
++
++  /** As {@link #testMysqlExtractFromParsedSql()}, but for StarRocks. */
++  @Test void testStarRocksExtractFromParsedSql() throws Exception {
++    final SqlDialect dialect = StarRocksSqlDialect.DEFAULT;
++    final String date = "DATE '2000-01-01'";
++    checkParsedExtract(dialect, "DAY", date,
++        "SELECT EXTRACT(DAY FROM '2000-01-01')");
++    checkParsedExtract(dialect, "DOW", date,
++        "SELECT EXTRACT(DAYOFWEEK FROM '2000-01-01')");
++    checkParsedExtract(dialect, "DOY", date,
++        "SELECT EXTRACT(DAYOFYEAR FROM '2000-01-01')");
++    // The second operand need not be a literal
++    checkParsedExtract(dialect, "DAY", "D",
++        "SELECT EXTRACT(DAY FROM `D`)");
++    checkParsedExtract(dialect, "DOW", "D",
++        "SELECT EXTRACT(DAYOFWEEK FROM `D`)");
++  }
++
++  /** Parses {@code SELECT EXTRACT(<unit> FROM <operand>)} and checks
++   * how it unparses in a given dialect. */
++  private static void checkParsedExtract(SqlDialect dialect, String unit,
++      String operand, String expected) throws Exception {
++    final SqlParser.Config config = dialect.configureParser(SqlParser.config());
++    final SqlNode node =
++        SqlParser.create("SELECT EXTRACT(" + unit + " FROM " + operand + ")",
++            config).parseQuery();
++    assertThat(node.toSqlString(dialect).getSql(), is(expected));
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-6150">[CALCITE-6150]
+    * JDBC adapter for ClickHouse generates incorrect SQL for certain units in

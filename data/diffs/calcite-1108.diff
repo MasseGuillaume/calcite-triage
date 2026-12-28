@@ -1,0 +1,1734 @@
+diff --git a/core/src/main/codegen/config.fmpp b/core/src/main/codegen/config.fmpp
+index 7b3fca2d3..7f5573073 100644
+--- a/core/src/main/codegen/config.fmpp
++++ b/core/src/main/codegen/config.fmpp
+@@ -144,6 +144,7 @@ data: {
+         "GOTO"
+         "GRANTED"
+         "HIERARCHY"
++        "IGNORE"
+         "IMMEDIATE"
+         "IMMEDIATELY"
+         "IMPLEMENTATION"
+@@ -229,6 +230,7 @@ data: {
+         "RELATIVE"
+         "REPEATABLE"
+         "REPLACE"
++        "RESPECT"
+         "RESTART"
+         "RESTRICT"
+         "RETURNED_CARDINALITY"
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 5dfa66eef..22e16410b 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -5652,6 +5652,24 @@ SqlCall withinGroup(SqlNode arg) :
+     }
+ }
+ 
++SqlCall nullTreatment(SqlCall arg) :
++{
++    final Span span;
++}
++{
++    (
++        <IGNORE> { span = span(); } <NULLS> {
++            return SqlStdOperatorTable.IGNORE_NULLS.createCall(
++                span.end(this), arg);
++        }
++    |
++        <RESPECT> { span = span(); } <NULLS> {
++            return SqlStdOperatorTable.RESPECT_NULLS.createCall(
++                span.end(this), arg);
++        }
++    )
++}
++
+ /**
+  * Parses a call to a named function (could be a builtin with regular
+  * syntax, or else a UDF).
+@@ -5710,6 +5728,9 @@ SqlNode NamedFunctionCall() :
+     {
+         call = createCall(qualifiedName, s.end(this), funcType, quantifier, args);
+     }
++    [
++        call = nullTreatment(call)
++    ]
+     [
+         call = withinGroup(call)
+     ]
+@@ -6398,6 +6419,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < HOLD: "HOLD" >
+ |   < HOUR: "HOUR" >
+ |   < IDENTITY: "IDENTITY" >
++|   < IGNORE: "IGNORE" >
+ |   < IMMEDIATE: "IMMEDIATE" >
+ |   < IMMEDIATELY: "IMMEDIATELY" >
+ |   < IMPLEMENTATION: "IMPLEMENTATION" >
+@@ -6609,6 +6631,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < REPEATABLE: "REPEATABLE" >
+ |   < REPLACE: "REPLACE" >
+ |   < RESET: "RESET" >
++|   < RESPECT: "RESPECT" >
+ |   < RESTART: "RESTART" >
+ |   < RESTRICT: "RESTRICT" >
+ |   < RESULT: "RESULT" >
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
+index 480579381..f5e767371 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
+@@ -210,6 +210,9 @@ public class EnumerableWindow extends Window implements EnumerableRel {
+       List<AggregateCall> aggregateCalls = group.getAggregateCalls(this);
+       for (int aggIdx = 0; aggIdx < aggregateCalls.size(); aggIdx++) {
+         AggregateCall call = aggregateCalls.get(aggIdx);
++        if (call.ignoreNulls()) {
++          throw new UnsupportedOperationException("Do not support ignore nulls now");
++        }
+         aggs.add(new AggImpState(aggIdx, call, true));
+       }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 52a9ef2a8..a3aefed1f 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -472,6 +472,7 @@ public abstract class RelOptUtil {
+ 
+       final AggregateCall aggCall =
+           AggregateCall.create(SqlStdOperatorTable.MIN,
++              false,
+               false,
+               false,
+               ImmutableList.of(0),
+@@ -565,6 +566,7 @@ public abstract class RelOptUtil {
+ 
+     final AggregateCall aggCall =
+         AggregateCall.create(SqlStdOperatorTable.MIN,
++            false,
+             false,
+             false,
+             ImmutableList.of(projectedKeyCount),
+@@ -774,7 +776,7 @@ public abstract class RelOptUtil {
+     for (int i = 0; i < aggCallCnt; i++) {
+       aggCalls.add(
+           AggregateCall.create(SqlStdOperatorTable.SINGLE_VALUE, false, false,
+-              ImmutableList.of(i), -1, RelCollations.EMPTY, 0, rel, null,
++              false, ImmutableList.of(i), -1, RelCollations.EMPTY, 0, rel, null,
+               null));
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+index 3f33414f6..3ddf3c323 100644
+--- a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
++++ b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+@@ -1294,6 +1294,7 @@ public class SubstitutionVisitor {
+         aggregateCalls.add(
+             AggregateCall.create(getRollup(aggregateCall.getAggregation()),
+                 aggregateCall.isDistinct(), aggregateCall.isApproximate(),
++                aggregateCall.ignoreNulls(),
+                 ImmutableList.of(target.groupSet.cardinality() + i), -1,
+                 aggregateCall.collation, aggregateCall.type,
+                 aggregateCall.name));
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/AggregateCall.java b/core/src/main/java/org/apache/calcite/rel/core/AggregateCall.java
+index d612ea482..5326f5214 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/AggregateCall.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/AggregateCall.java
+@@ -42,6 +42,7 @@ public class AggregateCall {
+ 
+   private final boolean distinct;
+   private final boolean approximate;
++  private final boolean ignoreNulls;
+   public final RelDataType type;
+   public final String name;
+ 
+@@ -69,7 +70,7 @@ public class AggregateCall {
+       List<Integer> argList,
+       RelDataType type,
+       String name) {
+-    this(aggFunction, distinct, false,
++    this(aggFunction, distinct, false, false,
+         argList, -1, RelCollations.EMPTY, type, name);
+   }
+ 
+@@ -88,8 +89,8 @@ public class AggregateCall {
+    * @param name        Name (may be null)
+    */
+   private AggregateCall(SqlAggFunction aggFunction, boolean distinct,
+-      boolean approximate, List<Integer> argList, int filterArg,
+-      RelCollation collation, RelDataType type, String name) {
++      boolean approximate, boolean ignoreNulls, List<Integer> argList,
++      int filterArg, RelCollation collation, RelDataType type, String name) {
+     this.type = Objects.requireNonNull(type);
+     this.name = name;
+     this.aggFunction = Objects.requireNonNull(aggFunction);
+@@ -98,6 +99,7 @@ public class AggregateCall {
+     this.collation = Objects.requireNonNull(collation);
+     this.distinct = distinct;
+     this.approximate = approximate;
++    this.ignoreNulls = ignoreNulls;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -106,7 +108,7 @@ public class AggregateCall {
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, List<Integer> argList, int groupCount, RelNode input,
+       RelDataType type, String name) {
+-    return create(aggFunction, distinct, false, argList, -1,
++    return create(aggFunction, distinct, false, false, argList, -1,
+         RelCollations.EMPTY, groupCount, input, type, name);
+   }
+ 
+@@ -114,7 +116,7 @@ public class AggregateCall {
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, List<Integer> argList, int filterArg, int groupCount,
+       RelNode input, RelDataType type, String name) {
+-    return create(aggFunction, distinct, false, argList, filterArg,
++    return create(aggFunction, distinct, false, false, argList, filterArg,
+         RelCollations.EMPTY, groupCount, input, type, name);
+   }
+ 
+@@ -123,11 +125,11 @@ public class AggregateCall {
+       boolean distinct, boolean approximate, List<Integer> argList,
+       int filterArg, int groupCount,
+       RelNode input, RelDataType type, String name) {
+-    return create(aggFunction, distinct, approximate, argList,
++    return create(aggFunction, distinct, approximate, false, argList,
+         filterArg, RelCollations.EMPTY, groupCount, input, type, name);
+   }
+ 
+-  /** Creates an AggregateCall, inferring its type if {@code type} is null. */
++  @Deprecated // to be removed before 2.0
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, boolean approximate, List<Integer> argList,
+       int filterArg, RelCollation collation, int groupCount,
+@@ -142,15 +144,35 @@ public class AggregateCall {
+               groupCount, filterArg >= 0);
+       type = aggFunction.inferReturnType(callBinding);
+     }
+-    return create(aggFunction, distinct, approximate, argList, filterArg,
++    return create(aggFunction, distinct, approximate, false, argList, filterArg,
+         collation, type, name);
+   }
+ 
++  /** Creates an AggregateCall, inferring its type if {@code type} is null. */
++  public static AggregateCall create(SqlAggFunction aggFunction,
++      boolean distinct, boolean approximate, boolean ignoreNulls,
++      List<Integer> argList, int filterArg, RelCollation collation,
++      int groupCount,
++      RelNode input, RelDataType type, String name) {
++    if (type == null) {
++      final RelDataTypeFactory typeFactory =
++          input.getCluster().getTypeFactory();
++      final List<RelDataType> types =
++          SqlTypeUtil.projectTypes(input.getRowType(), argList);
++      final Aggregate.AggCallBinding callBinding =
++          new Aggregate.AggCallBinding(typeFactory, aggFunction, types,
++              groupCount, filterArg >= 0);
++      type = aggFunction.inferReturnType(callBinding);
++    }
++    return create(aggFunction, distinct, approximate, ignoreNulls, argList,
++        filterArg, collation, type, name);
++  }
++
+   @Deprecated // to be removed before 2.0
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, List<Integer> argList, int filterArg, RelDataType type,
+       String name) {
+-    return create(aggFunction, distinct, false, argList, filterArg,
++    return create(aggFunction, distinct, false, false, argList, filterArg,
+         RelCollations.EMPTY, type, name);
+   }
+ 
+@@ -158,18 +180,27 @@ public class AggregateCall {
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, boolean approximate, List<Integer> argList,
+       int filterArg, RelDataType type, String name) {
+-    return create(aggFunction, distinct, approximate, argList, filterArg,
++    return create(aggFunction, distinct, approximate, false, argList, filterArg,
+         RelCollations.EMPTY, type, name);
+   }
+ 
+-  /** Creates an AggregateCall. */
++  @Deprecated // to be removed before 2.0
+   public static AggregateCall create(SqlAggFunction aggFunction,
+       boolean distinct, boolean approximate, List<Integer> argList,
+       int filterArg, RelCollation collation, RelDataType type, String name) {
+-    return new AggregateCall(aggFunction, distinct, approximate, argList,
++    return new AggregateCall(aggFunction, distinct, approximate, false, argList,
+         filterArg, collation, type, name);
+   }
+ 
++  /** Creates an AggregateCall. */
++  public static AggregateCall create(SqlAggFunction aggFunction,
++      boolean distinct, boolean approximate, boolean ignoreNulls,
++      List<Integer> argList, int filterArg, RelCollation collation,
++      RelDataType type, String name) {
++    return new AggregateCall(aggFunction, distinct, approximate, ignoreNulls,
++        argList, filterArg, collation, type, name);
++  }
++
+   /**
+    * Returns whether this AggregateCall is distinct, as in <code>
+    * COUNT(DISTINCT empno)</code>.
+@@ -190,6 +221,15 @@ public class AggregateCall {
+     return approximate;
+   }
+ 
++  /**
++   * Returns whether this AggregateCall ignores nulls.
++   *
++   * @return whether ignore nulls
++   */
++  public final boolean ignoreNulls() {
++    return ignoreNulls;
++  }
++
+   /**
+    * Returns the aggregate function.
+    *
+@@ -247,7 +287,7 @@ public class AggregateCall {
+     if (Objects.equals(this.name, name)) {
+       return this;
+     }
+-    return new AggregateCall(aggFunction, distinct, approximate,
++    return new AggregateCall(aggFunction, distinct, approximate, ignoreNulls,
+         argList,
+         filterArg, RelCollations.EMPTY, type,
+         name);
+@@ -328,8 +368,8 @@ public class AggregateCall {
+    */
+   public AggregateCall copy(List<Integer> args, int filterArg,
+       RelCollation collation) {
+-    return new AggregateCall(aggFunction, distinct, approximate, args,
+-        filterArg, collation, type, name);
++    return new AggregateCall(aggFunction, distinct, approximate, ignoreNulls,
++        args, filterArg, collation, type, name);
+   }
+ 
+   @Deprecated // to be removed before 2.0
+@@ -365,8 +405,8 @@ public class AggregateCall {
+             && filterArg == this.filterArg
+             ? type
+             : null;
+-    return create(aggFunction, distinct, approximate, argList, filterArg,
+-        collation, newGroupKeyCount, input, newType, getName());
++    return create(aggFunction, distinct, approximate, ignoreNulls, argList,
++        filterArg, collation, newGroupKeyCount, input, newType, getName());
+   }
+ 
+   /** Creates a copy of this aggregate call, applying a mapping to its
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/Window.java b/core/src/main/java/org/apache/calcite/rel/core/Window.java
+index 013e7cc65..fb3f41b42 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/Window.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/Window.java
+@@ -316,7 +316,7 @@ public abstract class Window extends SingleRel {
+           final RexWinAggCall aggCall = aggCalls.get(index);
+           final SqlAggFunction op = (SqlAggFunction) aggCall.getOperator();
+           return AggregateCall.create(op, aggCall.distinct,
+-              false, getProjectOrdinals(aggCall.getOperands()), -1,
++              false, aggCall.ignoreNulls, getProjectOrdinals(aggCall.getOperands()), -1,
+               RelCollations.EMPTY,
+               aggCall.getType(), fieldNames.get(aggCall.ordinal));
+         }
+@@ -342,6 +342,22 @@ public abstract class Window extends SingleRel {
+    /** Whether to eliminate duplicates before applying aggregate function. */
+     public final boolean distinct;
+ 
++    /** Whether to ignore nulls. */
++    public final boolean ignoreNulls;
++
++    @Deprecated // to be removed before 2.0
++    public RexWinAggCall(
++        SqlAggFunction aggFun,
++        RelDataType type,
++        List<RexNode> operands,
++        int ordinal,
++        boolean distinct) {
++      super(type, aggFun, operands);
++      this.ordinal = ordinal;
++      this.distinct = distinct;
++      this.ignoreNulls = false;
++    }
++
+     /**
+      * Creates a RexWinAggCall.
+      *
+@@ -356,10 +372,12 @@ public abstract class Window extends SingleRel {
+         RelDataType type,
+         List<RexNode> operands,
+         int ordinal,
+-        boolean distinct) {
++        boolean distinct,
++        boolean ignoreNulls) {
+       super(type, aggFun, operands);
+       this.ordinal = ordinal;
+       this.distinct = distinct;
++      this.ignoreNulls = ignoreNulls;
+     }
+ 
+     /** {@inheritDoc}
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+index 92bdbda05..d013ac967 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+@@ -467,7 +467,7 @@ public class RelJson {
+           final boolean distinct = (Boolean) map.get("distinct");
+           return rexBuilder.makeOver(type, operator, rexOperands, partitionKeys,
+               ImmutableList.copyOf(orderKeys), lowerBound, upperBound, physical, true, false,
+-              distinct);
++              distinct, false);
+         } else {
+           final SqlOperator operator = toOp(relInput, op, map);
+           final RelDataType type;
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
+index 4309f960f..0403cc5a0 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
+@@ -283,7 +283,7 @@ public class RelJsonReader {
+     final Integer filterOperand = (Integer) jsonAggCall.get("filter");
+     final RelDataType type =
+         relJson.toType(cluster.getTypeFactory(), jsonAggCall.get("type"));
+-    return AggregateCall.create(aggregation, distinct, false, operands,
++    return AggregateCall.create(aggregation, distinct, false, false, operands,
+         filterOperand == null ? -1 : filterOperand,
+         RelCollations.EMPTY,
+         type, null);
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+index db5b85611..7f0db03a7 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+@@ -155,7 +155,8 @@ public final class LogicalWindow extends Window {
+                 over.getType(),
+                 toInputRefs(over.operands),
+                 aggMap.size(),
+-                over.isDistinct());
++                over.isDistinct(),
++                over.ignoreNulls());
+         aggCalls.add(aggCall);
+         aggMap.put(over, aggCall);
+       }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java
+index 7175a5f39..f16841649 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateExpandDistinctAggregatesRule.java
+@@ -296,7 +296,8 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+       if (!aggCall.isDistinct()) {
+         final AggregateCall newCall =
+             AggregateCall.create(aggCall.getAggregation(), false,
+-                aggCall.isApproximate(), aggCall.getArgList(), -1,
++                aggCall.isApproximate(), aggCall.ignoreNulls(),
++                aggCall.getArgList(), -1,
+                 aggCall.collation, bottomGroupSet.cardinality(),
+                 relBuilder.peek(), null, aggCall.name);
+         bottomAggregateCalls.add(newCall);
+@@ -323,6 +324,7 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+             AggregateCall.create(aggCall.getAggregation(),
+                 false,
+                 aggCall.isApproximate(),
++                aggCall.ignoreNulls(),
+                 newArgList,
+                 -1,
+                 aggCall.collation,
+@@ -338,13 +340,15 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+         if (aggCall.getAggregation().getKind() == SqlKind.COUNT) {
+           newCall =
+               AggregateCall.create(new SqlSumEmptyIsZeroAggFunction(), false,
+-                  aggCall.isApproximate(), newArgs, -1, aggCall.collation,
++                  aggCall.isApproximate(),
++                  aggCall.ignoreNulls(), newArgs, -1, aggCall.collation,
+                   originalGroupSet.cardinality(), relBuilder.peek(),
+                   aggCall.getType(), aggCall.getName());
+         } else {
+           newCall =
+               AggregateCall.create(aggCall.getAggregation(), false,
+-                  aggCall.isApproximate(), newArgs, -1, aggCall.collation,
++                  aggCall.isApproximate(),
++                  aggCall.ignoreNulls(), newArgs, -1, aggCall.collation,
+                   originalGroupSet.cardinality(),
+                   relBuilder.peek(), aggCall.getType(), aggCall.name);
+         }
+@@ -410,7 +414,7 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+     final int z = groupCount + distinctAggCalls.size();
+     distinctAggCalls.add(
+         AggregateCall.create(SqlStdOperatorTable.GROUPING, false, false,
+-            ImmutableIntList.copyOf(fullGroupSet), -1, RelCollations.EMPTY,
++            false, ImmutableIntList.copyOf(fullGroupSet), -1, RelCollations.EMPTY,
+             groupSets.size(), relBuilder.peek(), null, "$g"));
+     for (Ord<ImmutableBitSet> groupSet : Ord.zip(groupSets)) {
+       filters.put(groupSet.e, z + groupSet.i);
+@@ -456,7 +460,7 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+       }
+       final AggregateCall newCall =
+           AggregateCall.create(aggregation, false, aggCall.isApproximate(),
+-              newArgList, newFilterArg, aggCall.collation,
++              aggCall.ignoreNulls(), newArgList, newFilterArg, aggCall.collation,
+               aggregate.getGroupCount(), distinct, null, aggCall.name);
+       newCalls.add(newCall);
+     }
+@@ -666,7 +670,8 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+           aggCall.filterArg >= 0 ? sourceOf.get(aggCall.filterArg) : -1;
+       final AggregateCall newAggCall =
+           AggregateCall.create(aggCall.getAggregation(), false,
+-              aggCall.isApproximate(), newArgs, newFilterArg, aggCall.collation,
++              aggCall.isApproximate(), aggCall.ignoreNulls(), newArgs,
++              newFilterArg, aggCall.collation,
+               aggCall.getType(), aggCall.getName());
+       assert refs.get(i) == null;
+       if (n == 0) {
+@@ -755,7 +760,7 @@ public final class AggregateExpandDistinctAggregatesRule extends RelOptRule {
+       }
+       final AggregateCall newAggCall =
+           AggregateCall.create(aggCall.getAggregation(), false,
+-              aggCall.isApproximate(), newArgs, -1, aggCall.collation,
++              aggCall.isApproximate(), aggCall.ignoreNulls(), newArgs, -1, aggCall.collation,
+               aggCall.getType(), aggCall.getName());
+       newAggCalls.set(i, newAggCall);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateFilterTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateFilterTransposeRule.java
+index 9b54f0842..06a64e884 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateFilterTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateFilterTransposeRule.java
+@@ -144,7 +144,8 @@ public class AggregateFilterTransposeRule extends RelOptRule {
+         }
+         topAggCallList.add(
+             AggregateCall.create(rollup, aggregateCall.isDistinct(),
+-                aggregateCall.isApproximate(), ImmutableList.of(i++), -1,
++                aggregateCall.isApproximate(), aggregateCall.ignoreNulls(),
++                ImmutableList.of(i++), -1,
+                 aggregateCall.collation,
+                 aggregateCall.type, aggregateCall.name));
+       }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
+index 2c9c4e596..d3d19e528 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
+@@ -314,6 +314,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+     return AggregateCall.create(aggFunction,
+         oldCall.isDistinct(),
+         oldCall.isApproximate(),
++        oldCall.ignoreNulls(),
+         ImmutableIntList.of(argOrdinal),
+         filter,
+         oldCall.collation,
+@@ -338,6 +339,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.SUM,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             oldCall.getArgList(),
+             oldCall.filterArg,
+             oldCall.collation,
+@@ -349,6 +351,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.COUNT,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             oldCall.getArgList(),
+             oldCall.filterArg,
+             oldCall.collation,
+@@ -398,13 +401,15 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+ 
+     final AggregateCall sumZeroCall =
+         AggregateCall.create(SqlStdOperatorTable.SUM0, oldCall.isDistinct(),
+-            oldCall.isApproximate(), oldCall.getArgList(), oldCall.filterArg,
++            oldCall.isApproximate(),
++            oldCall.ignoreNulls(), oldCall.getArgList(), oldCall.filterArg,
+             oldCall.collation, oldAggRel.getGroupCount(), oldAggRel.getInput(),
+             null, oldCall.name);
+     final AggregateCall countCall =
+         AggregateCall.create(SqlStdOperatorTable.COUNT,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             oldCall.getArgList(),
+             oldCall.filterArg,
+             oldCall.collation,
+@@ -496,6 +501,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.SUM,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             ImmutableIntList.of(argOrdinal),
+             oldCall.filterArg,
+             oldCall.collation,
+@@ -520,6 +526,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.COUNT,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             oldCall.getArgList(),
+             oldCall.filterArg,
+             oldCall.collation,
+@@ -593,6 +600,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.SUM,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             ImmutableIntList.of(argOrdinal),
+             filterArg,
+             oldCall.collation,
+@@ -639,6 +647,7 @@ public class AggregateReduceFunctionsRule extends RelOptRule {
+         AggregateCall.create(SqlStdOperatorTable.REGR_COUNT,
+             oldCall.isDistinct(),
+             oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
+             argOrdinals,
+             filterArg,
+             oldCall.collation,
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateStarTableRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateStarTableRule.java
+index b9820c1d4..97998d165 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateStarTableRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateStarTableRule.java
+@@ -235,7 +235,9 @@ public class AggregateStarTableRule extends RelOptRule {
+         break tryRoll;
+       }
+       return AggregateCall.create(roll, false,
+-          aggregateCall.isApproximate(), ImmutableList.of(offset + i), -1,
++          aggregateCall.isApproximate(),
++          aggregateCall.ignoreNulls(),
++          ImmutableList.of(offset + i), -1,
+           aggregateCall.collation,
+           groupCount, relBuilder.peek(), null, aggregateCall.name);
+     }
+@@ -252,7 +254,8 @@ public class AggregateStarTableRule extends RelOptRule {
+         newArgs.add(z);
+       }
+       return AggregateCall.create(aggregation, false,
+-          aggregateCall.isApproximate(), newArgs, -1, aggregateCall.collation,
++          aggregateCall.isApproximate(),
++          aggregateCall.ignoreNulls(), newArgs, -1, aggregateCall.collation,
+           groupCount, relBuilder.peek(), null, aggregateCall.name);
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java
+index 05ba56578..1f21ba73e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateUnionTransposeRule.java
+@@ -175,6 +175,7 @@ public class AggregateUnionTransposeRule extends RelOptRule {
+       AggregateCall newCall =
+           AggregateCall.create(aggFun, origCall.isDistinct(),
+               origCall.isApproximate(),
++              origCall.ignoreNulls(),
+               ImmutableList.of(groupCount + ord.i), -1,
+               origCall.collation,
+               groupCount,
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectWindowTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectWindowTransposeRule.java
+index b7cc9f632..89acead82 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectWindowTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectWindowTransposeRule.java
+@@ -113,14 +113,16 @@ public class ProjectWindowTransposeRule extends RelOptRule {
+       @Override public RexNode visitCall(final RexCall call) {
+         if (call instanceof Window.RexWinAggCall) {
+           boolean[] update = {false};
++          Window.RexWinAggCall aggCall = (Window.RexWinAggCall) call;
+           final List<RexNode> clonedOperands = visitList(call.operands, update);
+           if (update[0]) {
+             return new Window.RexWinAggCall(
+                 (SqlAggFunction) call.getOperator(),
+                 call.getType(),
+                 clonedOperands,
+-                ((Window.RexWinAggCall) call).ordinal,
+-                ((Window.RexWinAggCall) call).distinct);
++                aggCall.ordinal,
++                aggCall.distinct,
++                aggCall.ignoreNulls);
+           } else {
+             return call;
+           }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index 641b49714..e0dc63a9c 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -327,6 +327,87 @@ public class RexBuilder {
+     return list;
+   }
+ 
++  @Deprecated // to be removed before 2.0
++  public RexNode makeOver(
++      RelDataType type,
++      SqlAggFunction operator,
++      List<RexNode> exprs,
++      List<RexNode> partitionKeys,
++      ImmutableList<RexFieldCollation> orderKeys,
++      RexWindowBound lowerBound,
++      RexWindowBound upperBound,
++      boolean physical,
++      boolean allowPartial,
++      boolean nullWhenCountZero,
++      boolean distinct) {
++    assert operator != null;
++    assert exprs != null;
++    assert partitionKeys != null;
++    assert orderKeys != null;
++    final RexWindow window =
++        makeWindow(
++            partitionKeys,
++            orderKeys,
++            lowerBound,
++            upperBound,
++            physical);
++    final RexOver over = new RexOver(type, operator, exprs, window,
++        distinct, false);
++    RexNode result = over;
++
++    // This should be correct but need time to go over test results.
++    // Also want to look at combing with section below.
++    if (nullWhenCountZero) {
++      final RelDataType bigintType = getTypeFactory().createSqlType(
++          SqlTypeName.BIGINT);
++      result = makeCall(
++          SqlStdOperatorTable.CASE,
++          makeCall(
++              SqlStdOperatorTable.GREATER_THAN,
++              new RexOver(
++                  bigintType,
++                  SqlStdOperatorTable.COUNT,
++                  exprs,
++                  window,
++                  distinct,
++                  false),
++              makeLiteral(
++                  BigDecimal.ZERO,
++                  bigintType,
++                  SqlTypeName.DECIMAL)),
++          ensureType(type, // SUM0 is non-nullable, thus need a cast
++              new RexOver(typeFactory.createTypeWithNullability(type, false),
++              operator, exprs, window, distinct, false),
++              false),
++          makeCast(type, constantNull()));
++    }
++    if (!allowPartial) {
++      Preconditions.checkArgument(physical, "DISALLOW PARTIAL over RANGE");
++      final RelDataType bigintType = getTypeFactory().createSqlType(
++          SqlTypeName.BIGINT);
++      // todo: read bound
++      result =
++          makeCall(
++              SqlStdOperatorTable.CASE,
++              makeCall(
++                  SqlStdOperatorTable.GREATER_THAN_OR_EQUAL,
++                  new RexOver(
++                      bigintType,
++                      SqlStdOperatorTable.COUNT,
++                      ImmutableList.of(),
++                      window,
++                      distinct,
++                      false),
++                  makeLiteral(
++                      BigDecimal.valueOf(2),
++                      bigintType,
++                      SqlTypeName.DECIMAL)),
++              result,
++              constantNull);
++    }
++    return result;
++  }
++
+   /**
+    * Creates a call to a windowed agg.
+    */
+@@ -341,7 +422,8 @@ public class RexBuilder {
+       boolean physical,
+       boolean allowPartial,
+       boolean nullWhenCountZero,
+-      boolean distinct) {
++      boolean distinct,
++      boolean ignoreNulls) {
+     assert operator != null;
+     assert exprs != null;
+     assert partitionKeys != null;
+@@ -353,7 +435,8 @@ public class RexBuilder {
+             lowerBound,
+             upperBound,
+             physical);
+-    final RexOver over = new RexOver(type, operator, exprs, window, distinct);
++    final RexOver over = new RexOver(type, operator, exprs, window,
++        distinct, ignoreNulls);
+     RexNode result = over;
+ 
+     // This should be correct but need time to go over test results.
+@@ -370,14 +453,15 @@ public class RexBuilder {
+                   SqlStdOperatorTable.COUNT,
+                   exprs,
+                   window,
+-                  distinct),
++                  distinct,
++                  ignoreNulls),
+               makeLiteral(
+                   BigDecimal.ZERO,
+                   bigintType,
+                   SqlTypeName.DECIMAL)),
+           ensureType(type, // SUM0 is non-nullable, thus need a cast
+               new RexOver(typeFactory.createTypeWithNullability(type, false),
+-              operator, exprs, window, distinct),
++                  operator, exprs, window, distinct, ignoreNulls),
+               false),
+           makeCast(type, constantNull()));
+     }
+@@ -396,7 +480,8 @@ public class RexBuilder {
+                       SqlStdOperatorTable.COUNT,
+                       ImmutableList.of(),
+                       window,
+-                      distinct),
++                      distinct,
++                      ignoreNulls),
+                   makeLiteral(
+                       BigDecimal.valueOf(2),
+                       bigintType,
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexOver.java b/core/src/main/java/org/apache/calcite/rex/RexOver.java
+index 806495e69..b13a4cfa7 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexOver.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexOver.java
+@@ -38,6 +38,8 @@ public class RexOver extends RexCall {
+ 
+   private final RexWindow window;
+   private final boolean distinct;
++  private final boolean ignoreNulls;
++
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -65,11 +67,13 @@ public class RexOver extends RexCall {
+       SqlAggFunction op,
+       List<RexNode> operands,
+       RexWindow window,
+-      boolean distinct) {
++      boolean distinct,
++      boolean ignoreNulls) {
+     super(type, op, operands);
+     Preconditions.checkArgument(op.isAggregator());
+     this.window = Objects.requireNonNull(window);
+     this.distinct = distinct;
++    this.ignoreNulls = ignoreNulls;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -89,6 +93,10 @@ public class RexOver extends RexCall {
+     return distinct;
+   }
+ 
++  public boolean ignoreNulls() {
++    return ignoreNulls;
++  }
++
+   @Override protected @Nonnull String computeDigest(boolean withType) {
+     final StringBuilder sb = new StringBuilder(op.getName());
+     sb.append("(");
+@@ -97,6 +105,9 @@ public class RexOver extends RexCall {
+     }
+     appendOperands(sb);
+     sb.append(")");
++    if (ignoreNulls) {
++      sb.append(" IGNORE NULLS");
++    }
+     if (withType) {
+       sb.append(":");
+       sb.append(type.getFullTypeString());
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexShuttle.java b/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
+index b1f15936b..eee8d5709 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
+@@ -49,7 +49,8 @@ public class RexShuttle implements RexVisitor<RexNode> {
+           over.getAggOperator(),
+           clonedOperands,
+           window,
+-          over.isDistinct());
++          over.isDistinct(),
++          over.ignoreNulls());
+     } else {
+       return over;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 53b2480b7..66244ee60 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -308,6 +308,9 @@ public interface CalciteResource {
+   @BaseMessage("Window ''{0}'' not found")
+   ExInst<SqlValidatorException> windowNotFound(String a0);
+ 
++  @BaseMessage("Cannot specify IGNORE NULLS or RESPECT NULLS following ''{0}''")
++  ExInst<SqlValidatorException> disallowsNullTreatment(String a0);
++
+   @BaseMessage("Expression ''{0}'' is not being grouped")
+   ExInst<SqlValidatorException> notGroupExpr(String a0);
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+index cca0ad04b..c61108760 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+@@ -182,6 +182,11 @@ public abstract class SqlAggFunction extends SqlFunction implements Context {
+   public boolean allowsFilter() {
+     return true;
+   }
++
++  /** Returns whether this aggregate function allows specifying null treatment. */
++  public boolean allowsNullTreatment() {
++    return false;
++  }
+ }
+ 
+ // End SqlAggFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 9f0a735e1..aad779d20 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -212,6 +212,11 @@ public enum SqlKind {
+    */
+   OVER,
+ 
++  /**
++   * NULL TREATMENT operator
++   */
++  NULL_TREATMENT,
++
+   /**
+    * FILTER operator
+    */
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNullTreatmentOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlNullTreatmentOperator.java
+new file mode 100644
+index 000000000..a7ee72c6f
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNullTreatmentOperator.java
+@@ -0,0 +1,58 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorScope;
++
++import static org.apache.calcite.util.Static.RESOURCE;
++
++/**
++ * An operator that decides how to handle null input.
++ */
++public class SqlNullTreatmentOperator extends SqlSpecialOperator {
++
++  public SqlNullTreatmentOperator(String name) {
++    super(name, SqlKind.NULL_TREATMENT, 20, true, ReturnTypes.ARG0,
++        null, OperandTypes.ANY);
++  }
++
++  @Override public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    assert call.operandCount() == 1;
++    call.operand(0).unparse(writer, getLeftPrec(), getRightPrec());
++    writer.keyword(getName());
++  }
++
++  public void validateCall(
++      SqlCall call,
++      SqlValidator validator,
++      SqlValidatorScope scope,
++      SqlValidatorScope operandScope) {
++    assert call.getOperator() == this;
++    assert call.operandCount() == 1;
++    SqlCall aggCall = call.operand(0);
++    if (!aggCall.getOperator().isAggregator() || !((SqlAggFunction) aggCall
++        .getOperator()).allowsNullTreatment()) {
++      throw validator.newValidationError(aggCall,
++          RESOURCE.disallowsNullTreatment(aggCall.getOperator().getName()));
++    }
++  }
++}
++
++// End SqlNullTreatmentOperator.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlOverOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlOverOperator.java
+index 23ebbc4bc..4eb87c0d8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlOverOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlOverOperator.java
+@@ -65,6 +65,10 @@ public class SqlOverOperator extends SqlBinaryOperator {
+     assert call.getOperator() == this;
+     assert call.operandCount() == 2;
+     SqlCall aggCall = call.operand(0);
++    if (aggCall.getKind() == SqlKind.NULL_TREATMENT) {
++      validator.validateCall(aggCall, scope);
++      aggCall = aggCall.operand(0);
++    }
+     if (!aggCall.getOperator().isAggregator()) {
+       throw validator.newValidationError(aggCall, RESOURCE.overNonAggregate());
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java
+index 652886f2f..da843f3a5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlSplittableAggFunction.java
+@@ -119,7 +119,7 @@ public interface SqlSplittableAggFunction {
+ 
+     public AggregateCall other(RelDataTypeFactory typeFactory, AggregateCall e) {
+       return AggregateCall.create(SqlStdOperatorTable.COUNT, false, false,
+-          ImmutableIntList.of(), -1, RelCollations.EMPTY,
++          false, ImmutableIntList.of(), -1, RelCollations.EMPTY,
+           typeFactory.createSqlType(SqlTypeName.BIGINT), null);
+     }
+ 
+@@ -148,7 +148,7 @@ public interface SqlSplittableAggFunction {
+       }
+       int ordinal = extra.register(node);
+       return AggregateCall.create(SqlStdOperatorTable.SUM0, false, false,
+-          ImmutableList.of(ordinal), -1, aggregateCall.collation,
++          false, ImmutableList.of(ordinal), -1, aggregateCall.collation,
+           aggregateCall.type, aggregateCall.name);
+     }
+ 
+@@ -232,6 +232,7 @@ public interface SqlSplittableAggFunction {
+ 
+     public AggregateCall other(RelDataTypeFactory typeFactory, AggregateCall e) {
+       return AggregateCall.create(SqlStdOperatorTable.COUNT, false, false,
++          false,
+           ImmutableIntList.of(), -1,
+           RelCollations.EMPTY,
+           typeFactory.createSqlType(SqlTypeName.BIGINT), null);
+@@ -264,7 +265,7 @@ public interface SqlSplittableAggFunction {
+       }
+       int ordinal = extra.register(node);
+       return AggregateCall.create(getMergeAggFunctionOfTopSplit(), false, false,
+-          ImmutableList.of(ordinal), -1, aggregateCall.collation,
++          false, ImmutableList.of(ordinal), -1, aggregateCall.collation,
+           aggregateCall.type, aggregateCall.name);
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlFirstLastValueAggFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlFirstLastValueAggFunction.java
+index 397acf8a3..e1ad03bee 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlFirstLastValueAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlFirstLastValueAggFunction.java
+@@ -74,6 +74,11 @@ public class SqlFirstLastValueAggFunction extends SqlAggFunction {
+     return typeFactory.createTypeWithNullability(
+         typeFactory.createSqlType(SqlTypeName.ANY), true);
+   }
++
++  /** Returns whether this aggregate function allows specifying null treatment. */
++  public boolean allowsNullTreatment() {
++    return true;
++  }
+ }
+ 
+ // End SqlFirstLastValueAggFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLeadLagAggFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLeadLagAggFunction.java
+index 55dc0cf9c..17aadff27 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLeadLagAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLeadLagAggFunction.java
+@@ -94,6 +94,11 @@ public class SqlLeadLagAggFunction extends SqlAggFunction {
+     return false;
+   }
+ 
++  /** Returns whether this aggregate function allows specifying null treatment. */
++  @Override public boolean allowsNullTreatment() {
++    return true;
++  }
++
+ }
+ 
+ // End SqlLeadLagAggFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 5e89b8818..d99a00f50 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlLateralOperator;
+ import org.apache.calcite.sql.SqlLiteral;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNullTreatmentOperator;
+ import org.apache.calcite.sql.SqlNumericLiteral;
+ import org.apache.calcite.sql.SqlOperandCountRange;
+ import org.apache.calcite.sql.SqlOperator;
+@@ -1170,6 +1171,14 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   //-------------------------------------------------------------
+   public static final SqlRowOperator ROW = new SqlRowOperator("ROW");
+ 
++  /** <code>IGNORE NULLS</code> operator. */
++  public static final SqlNullTreatmentOperator IGNORE_NULLS =
++      new SqlNullTreatmentOperator("IGNORE NULLS");
++
++  /** <code>RESPECT NULLS</code> operator. */
++  public static final SqlNullTreatmentOperator RESPECT_NULLS =
++      new SqlNullTreatmentOperator("RESPECT NULLS");
++
+   /**
+    * A special operator for the subtraction of two DATETIMEs. The format of
+    * DATETIME subtraction is:
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java b/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
+index 2962459e1..2c4695f5b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
+@@ -160,6 +160,10 @@ class AggChecker extends SqlBasicVisitor<Void> {
+       call.operand(0).accept(this);
+       return null;
+     }
++    if (call.getKind() == SqlKind.NULL_TREATMENT) {
++      call.operand(0).accept(this);
++      return null;
++    }
+     // Visit the operand in window function
+     if (call.getKind() == SqlKind.OVER) {
+       for (SqlNode operand : call.<SqlCall>operand(0).getOperandList()) {
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 95abb79b0..29564bc71 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -1121,10 +1121,10 @@ public class SqlToRelConverter {
+             LogicalAggregate.create(seek, ImmutableBitSet.of(), null,
+                 ImmutableList.of(
+                     AggregateCall.create(SqlStdOperatorTable.COUNT, false,
+-                        false, ImmutableList.of(), -1, RelCollations.EMPTY,
++                        false, false, ImmutableList.of(), -1, RelCollations.EMPTY,
+                         longType, null),
+                     AggregateCall.create(SqlStdOperatorTable.COUNT, false,
+-                        false, args, -1, RelCollations.EMPTY, longType, null)));
++                        false, false, args, -1, RelCollations.EMPTY, longType, null)));
+         LogicalJoin join =
+             LogicalJoin.create(bb.root, aggregate, rexBuilder.makeLiteral(true),
+                 ImmutableSet.of(), JoinRelType.INNER);
+@@ -1857,6 +1857,14 @@ public class SqlToRelConverter {
+   private RexNode convertOver(Blackboard bb, SqlNode node) {
+     SqlCall call = (SqlCall) node;
+     SqlCall aggCall = call.operand(0);
++    boolean ignoreNulls = false;
++    if (aggCall.getKind() == SqlKind.NULL_TREATMENT) {
++      if (aggCall.getOperator().equals(SqlStdOperatorTable.IGNORE_NULLS)) {
++        ignoreNulls = true;
++      }
++      aggCall = aggCall.operand(0);
++    }
++
+     SqlNode windowOrRef = call.operand(1);
+     final SqlWindow window =
+         validator.resolveWindow(windowOrRef, bb.scope, true);
+@@ -1919,7 +1927,8 @@ public class SqlToRelConverter {
+               RexWindowBound.create(window.getLowerBound(), lowerBound),
+               RexWindowBound.create(window.getUpperBound(), upperBound),
+               window,
+-              isDistinct);
++              isDistinct,
++              ignoreNulls);
+       RexNode overNode = rexAgg.accept(visitor);
+ 
+       return overNode;
+@@ -5003,22 +5012,26 @@ public class SqlToRelConverter {
+     }
+ 
+     private void translateAgg(SqlCall call) {
+-      translateAgg(call, null, null, call);
++      translateAgg(call, null, null, false, call);
+     }
+ 
+     private void translateAgg(SqlCall call, SqlNode filter,
+-        SqlNodeList orderList, SqlCall outerCall) {
++        SqlNodeList orderList, boolean ignoreNulls, SqlCall outerCall) {
+       assert bb.agg == this;
+       assert outerCall != null;
+       switch (call.getKind()) {
+       case FILTER:
+         assert filter == null;
+-        translateAgg(call.operand(0), call.operand(1), orderList, outerCall);
++        translateAgg(call.operand(0), call.operand(1), orderList, ignoreNulls, outerCall);
+         return;
+       case WITHIN_GROUP:
+         assert orderList == null;
+-        translateAgg(call.operand(0), filter, call.operand(1), outerCall);
++        translateAgg(call.operand(0), filter, call.operand(1), ignoreNulls, outerCall);
+         return;
++      case NULL_TREATMENT:
++        assert !ignoreNulls;
++        final boolean ignoreNulls0 = call.getOperator().equals(SqlStdOperatorTable.IGNORE_NULLS);
++        translateAgg(call.operand(0), filter, orderList, ignoreNulls0, outerCall);
+       }
+       final List<Integer> args = new ArrayList<>();
+       int filterArg = -1;
+@@ -5100,6 +5113,7 @@ public class SqlToRelConverter {
+               aggFunction,
+               distinct,
+               approximate,
++              ignoreNulls,
+               args,
+               filterArg,
+               collation,
+@@ -5253,19 +5267,22 @@ public class SqlToRelConverter {
+     private final RexWindowBound upperBound;
+     private final SqlWindow window;
+     private final boolean distinct;
++    private final boolean ignoreNulls;
+ 
+     HistogramShuttle(
+         List<RexNode> partitionKeys,
+         ImmutableList<RexFieldCollation> orderKeys,
+         RexWindowBound lowerBound, RexWindowBound upperBound,
+         SqlWindow window,
+-        boolean distinct) {
++        boolean distinct,
++        boolean ignoreNulls) {
+       this.partitionKeys = partitionKeys;
+       this.orderKeys = orderKeys;
+       this.lowerBound = lowerBound;
+       this.upperBound = upperBound;
+       this.window = window;
+       this.distinct = distinct;
++      this.ignoreNulls = ignoreNulls;
+     }
+ 
+     public RexNode visitCall(RexCall call) {
+@@ -5322,7 +5339,8 @@ public class SqlToRelConverter {
+                 window.isRows(),
+                 window.isAllowPartial(),
+                 false,
+-                distinct);
++                distinct,
++                ignoreNulls);
+ 
+         RexNode histogramCall =
+             rexBuilder.makeCall(
+@@ -5363,7 +5381,8 @@ public class SqlToRelConverter {
+             window.isRows(),
+             window.isAllowPartial(),
+             needSum0,
+-            distinct);
++            distinct,
++            ignoreNulls);
+       }
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 462d6cb7d..25c6c29a8 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -773,21 +773,21 @@ public class RelBuilder {
+   @Deprecated // to be removed before 2.0
+   public AggCall aggregateCall(SqlAggFunction aggFunction, boolean distinct,
+       RexNode filter, String alias, RexNode... operands) {
+-    return aggregateCall(aggFunction, distinct, false, filter,
++    return aggregateCall(aggFunction, distinct, false, false, filter,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+   @Deprecated // to be removed before 2.0
+   public AggCall aggregateCall(SqlAggFunction aggFunction, boolean distinct,
+       boolean approximate, RexNode filter, String alias, RexNode... operands) {
+-    return aggregateCall(aggFunction, distinct, approximate, filter,
++    return aggregateCall(aggFunction, distinct, approximate, false, filter,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+   @Deprecated // to be removed before 2.0
+   public AggCall aggregateCall(SqlAggFunction aggFunction, boolean distinct,
+       RexNode filter, String alias, Iterable<? extends RexNode> operands) {
+-    return aggregateCall(aggFunction, distinct, false, filter,
++    return aggregateCall(aggFunction, distinct, false, false, filter,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+@@ -795,7 +795,7 @@ public class RelBuilder {
+   public AggCall aggregateCall(SqlAggFunction aggFunction, boolean distinct,
+       boolean approximate, RexNode filter, String alias,
+       Iterable<? extends RexNode> operands) {
+-    return aggregateCall(aggFunction, distinct, approximate, filter,
++    return aggregateCall(aggFunction, distinct, approximate, false, filter,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+@@ -809,7 +809,7 @@ public class RelBuilder {
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlAggFunction aggFunction,
+       Iterable<? extends RexNode> operands) {
+-    return aggregateCall(aggFunction, false, false, null, ImmutableList.of(),
++    return aggregateCall(aggFunction, false, false, false, null, ImmutableList.of(),
+         null, ImmutableList.copyOf(operands));
+   }
+ 
+@@ -823,16 +823,16 @@ public class RelBuilder {
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlAggFunction aggFunction,
+       RexNode... operands) {
+-    return aggregateCall(aggFunction, false, false, null, ImmutableList.of(),
++    return aggregateCall(aggFunction, false, false, false, null, ImmutableList.of(),
+         null, ImmutableList.copyOf(operands));
+   }
+ 
+   /** Creates a call to an aggregate function with all applicable operands. */
+   protected AggCall aggregateCall(SqlAggFunction aggFunction, boolean distinct,
+-      boolean approximate, RexNode filter, ImmutableList<RexNode> orderKeys,
++      boolean approximate, boolean ignoreNulls, RexNode filter, ImmutableList<RexNode> orderKeys,
+       String alias, ImmutableList<RexNode> operands) {
+-    return new AggCallImpl(aggFunction, distinct, approximate, filter, alias,
+-        operands, orderKeys);
++    return new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls,
++        filter, alias, operands, orderKeys);
+   }
+ 
+   /** Creates a call to the {@code COUNT} aggregate function. */
+@@ -848,7 +848,7 @@ public class RelBuilder {
+   /** Creates a call to the {@code COUNT} aggregate function,
+    * optionally distinct and with an alias. */
+   public AggCall count(boolean distinct, String alias, RexNode... operands) {
+-    return aggregateCall(SqlStdOperatorTable.COUNT, distinct, false, null,
++    return aggregateCall(SqlStdOperatorTable.COUNT, distinct, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+@@ -856,7 +856,7 @@ public class RelBuilder {
+    * optionally distinct and with an alias. */
+   public AggCall count(boolean distinct, String alias,
+       Iterable<? extends RexNode> operands) {
+-    return aggregateCall(SqlStdOperatorTable.COUNT, distinct, false, null,
++    return aggregateCall(SqlStdOperatorTable.COUNT, distinct, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.copyOf(operands));
+   }
+ 
+@@ -873,7 +873,7 @@ public class RelBuilder {
+   /** Creates a call to the {@code SUM} aggregate function,
+    * optionally distinct and with an alias. */
+   public AggCall sum(boolean distinct, String alias, RexNode operand) {
+-    return aggregateCall(SqlStdOperatorTable.SUM, distinct, false, null,
++    return aggregateCall(SqlStdOperatorTable.SUM, distinct, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.of(operand));
+   }
+ 
+@@ -885,7 +885,7 @@ public class RelBuilder {
+   /** Creates a call to the {@code AVG} aggregate function,
+    * optionally distinct and with an alias. */
+   public AggCall avg(boolean distinct, String alias, RexNode operand) {
+-    return aggregateCall(SqlStdOperatorTable.AVG, distinct, false, null,
++    return aggregateCall(SqlStdOperatorTable.AVG, distinct, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.of(operand));
+   }
+ 
+@@ -897,7 +897,7 @@ public class RelBuilder {
+   /** Creates a call to the {@code MIN} aggregate function,
+    * optionally with an alias. */
+   public AggCall min(String alias, RexNode operand) {
+-    return aggregateCall(SqlStdOperatorTable.MIN, false, false, null,
++    return aggregateCall(SqlStdOperatorTable.MIN, false, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.of(operand));
+   }
+ 
+@@ -909,7 +909,7 @@ public class RelBuilder {
+ 
+   /** Creates a call to the {@code MAX} aggregate function. */
+   public AggCall max(String alias, RexNode operand) {
+-    return aggregateCall(SqlStdOperatorTable.MAX, false, false, null,
++    return aggregateCall(SqlStdOperatorTable.MAX, false, false, false, null,
+         ImmutableList.of(), alias, ImmutableList.of(operand));
+   }
+ 
+@@ -1495,7 +1495,8 @@ public class RelBuilder {
+                 .collect(Collectors.toList()));
+         aggregateCall =
+             AggregateCall.create(aggCall1.aggFunction, aggCall1.distinct,
+-                aggCall1.approximate, args, filterArg, collation,
++                aggCall1.approximate,
++                aggCall1.ignoreNulls, args, filterArg, collation,
+                 groupSet.cardinality(), r, null, aggCall1.alias);
+       } else {
+         aggregateCall = ((AggCallImpl2) aggCall).aggregateCall;
+@@ -2181,6 +2182,9 @@ public class RelBuilder {
+      * if {@code approximate} is true. */
+     AggCall approximate(boolean approximate);
+ 
++    /** Returns a copy of this AggCall that ignores nulls. */
++    AggCall ignoreNulls(boolean ignoreNulls);
++
+     /** Returns a copy of this AggCall with a given alias. */
+     AggCall as(String alias);
+ 
+@@ -2233,18 +2237,20 @@ public class RelBuilder {
+     private final SqlAggFunction aggFunction;
+     private final boolean distinct;
+     private final boolean approximate;
++    private final boolean ignoreNulls;
+     private final RexNode filter; // may be null
+     private final String alias; // may be null
+     private final ImmutableList<RexNode> operands; // may be empty, never null
+     private final ImmutableList<RexNode> orderKeys; // may be empty, never null
+ 
+     AggCallImpl(SqlAggFunction aggFunction, boolean distinct,
+-        boolean approximate, RexNode filter,
++        boolean approximate, boolean ignoreNulls, RexNode filter,
+         String alias, ImmutableList<RexNode> operands,
+         ImmutableList<RexNode> orderKeys) {
+       this.aggFunction = Objects.requireNonNull(aggFunction);
+       this.distinct = distinct;
+       this.approximate = approximate;
++      this.ignoreNulls = ignoreNulls;
+       this.alias = alias;
+       this.operands = Objects.requireNonNull(operands);
+       this.orderKeys = Objects.requireNonNull(orderKeys);
+@@ -2264,8 +2270,8 @@ public class RelBuilder {
+           ImmutableList.copyOf(orderKeys);
+       return orderKeyList.equals(this.orderKeys)
+           ? this
+-          : new AggCallImpl(aggFunction, distinct, approximate, filter,
+-              alias, operands, orderKeyList);
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls,
++              filter, alias, operands, orderKeyList);
+     }
+ 
+     public AggCall sort(RexNode... orderKeys) {
+@@ -2275,34 +2281,41 @@ public class RelBuilder {
+     public AggCall approximate(boolean approximate) {
+       return approximate == this.approximate
+           ? this
+-          : new AggCallImpl(aggFunction, distinct, approximate, filter,
+-              alias, operands, orderKeys);
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls,
++              filter, alias, operands, orderKeys);
+     }
+ 
+     public AggCall filter(RexNode condition) {
+       return Objects.equals(condition, this.filter)
+           ? this
+-          : new AggCallImpl(aggFunction, distinct, approximate, condition,
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls, condition,
+               alias, operands, orderKeys);
+     }
+ 
+     public AggCall as(String alias) {
+       return Objects.equals(alias, this.alias)
+           ? this
+-          : new AggCallImpl(aggFunction, distinct, approximate, filter,
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls, filter,
+               alias, operands, orderKeys);
+     }
+ 
+     public AggCall distinct(boolean distinct) {
+       return distinct == this.distinct
+           ? this
+-          : new AggCallImpl(aggFunction, distinct, approximate, filter,
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls, filter,
+               alias, operands, orderKeys);
+     }
+ 
+     public AggCall distinct() {
+       return distinct(true);
+     }
++
++    public AggCall ignoreNulls(boolean ignoreNulls) {
++      return ignoreNulls == this.ignoreNulls
++          ? this
++          : new AggCallImpl(aggFunction, distinct, approximate, ignoreNulls, filter,
++          alias, operands, orderKeys);
++    }
+   }
+ 
+   /** Implementation of {@link AggCall} that wraps an
+@@ -2341,6 +2354,10 @@ public class RelBuilder {
+     public AggCall distinct() {
+       throw new UnsupportedOperationException();
+     }
++
++    public AggCall ignoreNulls(boolean ignoreNulls) {
++      throw new UnsupportedOperationException();
++    }
+   }
+ 
+   /** Collects the extra expressions needed for {@link #aggregate}.
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index d92b76a53..2afd902f5 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -103,6 +103,7 @@ NaturalDisallowsOnOrUsing=Cannot specify NATURAL keyword with ON or USING clause
+ ColumnInUsingNotUnique=Column name ''{0}'' in USING clause is not unique on one side of join
+ NaturalOrUsingColumnNotCompatible=Column ''{0}'' matched using NATURAL keyword or USING clause has incompatible types: cannot compare ''{1}'' to ''{2}''
+ WindowNotFound=Window ''{0}'' not found
++DisallowsNullTreatment=Cannot specify IGNORE NULLS or RESPECT NULLS following ''{0}''
+ NotGroupExpr=Expression ''{0}'' is not being grouped
+ GroupingArgument=Argument to {0} operator must be a grouped expression
+ GroupingInAggregate={0} operator may only occur in an aggregate query
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+index 1cc182e91..415292f3e 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+@@ -325,10 +325,10 @@ public class RelWriterTest {
+               LogicalAggregate.create(filter, ImmutableBitSet.of(0), null,
+                   ImmutableList.of(
+                       AggregateCall.create(SqlStdOperatorTable.COUNT,
+-                          true, false, ImmutableList.of(1), -1,
++                          true, false, false, ImmutableList.of(1), -1,
+                           RelCollations.EMPTY, bigIntType, "c"),
+                       AggregateCall.create(SqlStdOperatorTable.COUNT,
+-                          false, false, ImmutableList.of(), -1,
++                          false, false, false, ImmutableList.of(), -1,
+                           RelCollations.EMPTY, bigIntType, "d")));
+           aggregate.explain(writer);
+           return writer.asString();
+@@ -368,7 +368,7 @@ public class RelWriterTest {
+                               SqlWindow.createUnboundedPreceding(SqlParserPos.ZERO), null),
+                           RexWindowBound.create(
+                               SqlWindow.createCurrentRow(SqlParserPos.ZERO), null),
+-                          true, true, false, false),
++                          true, true, false, false, false),
+                       rexBuilder.makeOver(bigIntType,
+                           SqlStdOperatorTable.SUM,
+                           ImmutableList.of(rexBuilder.makeInputRef(scan, 0)),
+@@ -382,7 +382,7 @@ public class RelWriterTest {
+                               rexBuilder.makeCall(
+                                   SqlWindow.FOLLOWING_OPERATOR,
+                                   rexBuilder.makeExactLiteral(BigDecimal.ONE))),
+-                          false, true, false, false)),
++                          false, true, false, false, false)),
+                   ImmutableList.of("field0", "field1", "field2"));
+           final RelJsonWriter writer = new RelJsonWriter();
+           project.explain(writer);
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java b/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
+index 11be2c203..6685d2d3c 100644
+--- a/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
+@@ -165,7 +165,7 @@ public class TraitPropagationTest {
+ 
+       // aggregate on s, count
+       AggregateCall aggCall = AggregateCall.create(SqlStdOperatorTable.COUNT,
+-          false, false, Collections.singletonList(1), -1, RelCollations.EMPTY,
++          false, false, false, Collections.singletonList(1), -1, RelCollations.EMPTY,
+           sqlBigInt, "cnt");
+       RelNode agg = new LogicalAggregate(cluster,
+           cluster.traitSetOf(Convention.NONE), project, false,
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index cfd34c90a..1fdadbd0f 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -3925,6 +3925,28 @@ public class JdbcTest {
+             "Cannot apply 'LAG' to arguments of type 'LAG(<INTEGER>, <DATE>, <INTEGER>)'");
+   }
+ 
++  /**
++   * Tests ignore nulls of LAG function.
++   */
++  @Test public void testLagIgnoreNulls() {
++    CalciteAssert.that()
++        .query("select lag(rn, expected, 42) ignore nulls over (w) l, lead(rn, expected) over (w),"
++            + "lead(rn, expected) over (order by expected) \n"
++            + "from (values"
++            + "(1,0,1),\n"
++            + "(2,0,1),\n"
++            + "(2,0,1),\n"
++            + "(3,1,2),\n"
++            + "(4,0,3),\n"
++            + "(cast(null as int),0,3),\n"
++            + "(5,0,3),\n"
++            + "(6,0,3),\n"
++            + "(7,1,4),\n"
++            + "(8,1,4))\n"
++            + " as t(rn,val,expected) window w as (order by rn)")
++        .throws_("Do not support ignore nulls now");
++  }
++
+   /**
+    * Tests NTILE(2).
+    */
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 2e0fef257..0d04bd2ac 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -1352,7 +1352,7 @@ public class RelMetadataTest extends SqlToRelTestBase {
+             ImmutableList.of(),
+             ImmutableList.of(
+                 AggregateCall.create(SqlStdOperatorTable.COUNT,
+-                    false, false, ImmutableIntList.of(),
++                    false, false, false, ImmutableIntList.of(),
+                     -1, RelCollations.EMPTY, 2, join, null, null)));
+     rowSize = mq.getAverageRowSize(aggregate);
+     columnSizes = mq.getAverageColumnSizes(aggregate);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index b5749b1a0..d256a4328 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -1775,6 +1775,28 @@ public class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql2).ok();
+   }
+ 
++  /**
++   * Tests that a window with specifying null treatment.
++   */
++  @Test public void testOverNullTreatmentWindow() {
++    final String sql = "select\n"
++        + "lead(deptno, 1) over w,\n "
++        + "lead(deptno, 2) ignore nulls over w,\n"
++        + "lead(deptno, 3) respect nulls over w,\n"
++        + "lead(deptno, 1) over w,\n"
++        + "lag(deptno, 2) ignore nulls over w,\n"
++        + "lag(deptno, 2) respect nulls over w,\n"
++        + "first_value(deptno) over w,\n"
++        + "first_value(deptno) ignore nulls over w,\n"
++        + "first_value(deptno) respect nulls over w,\n"
++        + "last_value(deptno) over w,\n"
++        + "last_value(deptno) ignore nulls over w,\n"
++        + "last_value(deptno) respect nulls over w\n"
++        + " from emp\n"
++        + "window w as (order by empno)";
++    sql(sql).ok();
++  }
++
+   /**
+    * Tests that a window with a FOLLOWING bound becomes BETWEEN CURRENT ROW
+    * AND FOLLOWING.
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 57776b202..ada67f1a8 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -4241,6 +4241,88 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+             "RANK or DENSE_RANK functions require ORDER BY clause in window specification");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-883">[CALCITE-883]
++   * Give error if the aggregate function don't support null treatment</a>. */
++  @Test public void testWindowFunctionsIgnoreNulls() {
++    winSql("select lead(sal, 4) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lead(sal, 4) IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lag(sal, 4) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lag(sal, 4) IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select first_value(sal) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select first_value(sal) IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select last_value(sal) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select last_value(sal) IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select ^sum(sal)^ IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'SUM'");
++
++    winSql("select ^count(sal)^ IGNORE NULLS over (w)\n"
++        + " from emp window w as (order by empno)").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'COUNT'");
++
++    winSql("select ^avg(sal)^ IGNORE NULLS \n"
++        + " from emp").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'AVG'");
++
++    winSql("select ^abs(sal)^ IGNORE NULLS \n"
++        + " from emp").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'ABS'");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-883">[CALCITE-883]
++   * Give error if the aggregate function don't support null treatment</a>. */
++  @Test public void testWindowFunctionsRespectNulls() {
++    winSql("select lead(sal, 4) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lead(sal, 4) RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lag(sal, 4) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select lag(sal, 4) RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select first_value(sal) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select first_value(sal) RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select last_value(sal) over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select last_value(sal) RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").ok();
++
++    winSql("select ^sum(sal)^ RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'SUM'");
++
++    winSql("select ^count(sal)^ RESPECT NULLS over (w)\n"
++        + " from emp window w as (order by empno)").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'COUNT'");
++
++    winSql("select ^avg(sal)^ RESPECT NULLS \n"
++        + " from emp").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'AVG'");
++
++    winSql("select ^abs(sal)^ RESPECT NULLS \n"
++        + " from emp").fails("Cannot specify IGNORE NULLS or RESPECT NULLS following 'ABS'");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1954">[CALCITE-1954]
+    * Column from outer join should be null, whether or not it is aliased</a>. */
+@@ -8833,7 +8915,9 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         + "=> -\n"
+         + "AS -\n"
+         + "DESC post\n"
++        + "IGNORE NULLS -\n"
+         + "OVER left\n"
++        + "RESPECT NULLS -\n"
+         + "TABLESAMPLE -\n"
+         + "\n"
+         + "INTERSECT left\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index dc4219c43..0c90ede48 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -1336,6 +1336,32 @@ from emp
+             <![CDATA[
+ LogicalProject(EXPR$0=[LAST_VALUE($7) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)])
+   LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testOverNullTreatmentWindow">
++        <Resource name="sql">
++            <![CDATA[select
++lead(deptno, 1) over w,
++ lead(deptno, 2) ignore nulls over w,
++lead(deptno, 3) respect nulls over w,
++lead(deptno, 1) over w,
++lag(deptno, 2) ignore nulls over w,
++lag(deptno, 2) respect nulls over w,
++first_value(deptno) over w,
++first_value(deptno) ignore nulls over w,
++first_value(deptno) respect nulls over w,
++last_value(deptno) over w,
++last_value(deptno) ignore nulls over w,
++last_value(deptno) respect nulls over w
++ from emp
++window w as (order by empno)
++]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(EXPR$0=[LEAD($7, 1) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$1=[LEAD($7, 2) IGNORE NULLS OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$2=[LEAD($7, 3) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$3=[LEAD($7, 1) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$4=[LAG($7, 2) IGNORE NULLS OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$5=[LAG($7, 2) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$6=[FIRST_VALUE($7) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$7=[FIRST_VALUE($7) IGNORE NULLS OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$8=[FIRST_VALUE($7) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$9=[LAST_VALUE($7) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$10=[LAST_VALUE($7) IGNORE NULLS OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], EXPR$11=[LAST_VALUE($7) OVER (ORDER BY $0 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)])
++  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index a322b4867..ae92ad1dd 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -531,6 +531,7 @@ HIERARCHY,
+ **HOLD**,
+ **HOUR**,
+ **IDENTITY**,
++IGNORE,
+ IMMEDIATE,
+ IMMEDIATELY,
+ IMPLEMENTATION,
+@@ -743,6 +744,7 @@ RELATIVE,
+ REPEATABLE,
+ REPLACE,
+ **RESET**,
++RESPECT,
+ RESTART,
+ RESTRICT,
+ **RESULT**,

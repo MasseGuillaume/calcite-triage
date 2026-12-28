@@ -1,0 +1,974 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java
+index 15679c63c..5dd957808 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdFunctionalDependency.java
+@@ -24,19 +24,25 @@ import org.apache.calcite.rel.core.Calc;
+ import org.apache.calcite.rel.core.Correlate;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.Join;
++import org.apache.calcite.rel.core.JoinInfo;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.core.TableScan;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.sql.SqlCollation;
+ import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.util.Arrow;
+ import org.apache.calcite.util.ArrowSet;
+ import org.apache.calcite.util.ImmutableBitSet;
++import org.apache.calcite.util.mapping.IntPair;
+ import org.apache.calcite.util.mapping.Mappings;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -272,7 +278,8 @@ public class RelMdFunctionalDependency
+         ImmutableBitSet bitSet = expr instanceof RexInputRef
+             ? ImmutableBitSet.of(((RexInputRef) expr).getIndex())
+             : inputBits[i];
+-        if (inputFdSet.implies(refIndex, bitSet)) {
++        if (typeSupportsGroupKeyInference(k.getType())
++            && inputFdSet.implies(refIndex, bitSet)) {
+           fdBuilder.addArrow(v, i);
+         }
+       });
+@@ -292,7 +299,7 @@ public class RelMdFunctionalDependency
+ 
+       // Map all determinant columns
+       ImmutableBitSet mappedDeterminants = mapAllCols(determinants, mapping);
+-      if (mappedDeterminants.isEmpty()) {
++      if (mappedDeterminants.isEmpty() && !determinants.isEmpty()) {
+         continue;
+       }
+ 
+@@ -339,33 +346,34 @@ public class RelMdFunctionalDependency
+ 
+   /**
+    * Returns functional dependencies for Aggregate.
++   *
++   * <p>Returns no dependencies for grouping sets, because rows from different
++   * grouping sets can share values for the grouped columns.
+    */
+   private ArrowSet getAggregateFD(Aggregate rel, RelMetadataQuery mq) {
++    if (!Aggregate.isSimple(rel)) {
++      return ArrowSet.EMPTY;
++    }
++
+     ArrowSet.Builder fdBuilder = new ArrowSet.Builder();
+     ArrowSet inputFdSet = mq.getFDs(rel.getInput());
+ 
+     ImmutableBitSet groupSet = rel.getGroupSet();
++    Mappings.TargetMapping inputToOutputMap =
++        Mappings.target(groupSet::indexOf,
++            rel.getInput().getRowType().getFieldCount(), rel.getGroupCount());
+ 
+     // Preserve input FDs that only involve group columns
+-    if (Aggregate.isSimple(rel)) {
+-      for (Arrow inputFd : inputFdSet.getArrows()) {
+-        ImmutableBitSet determinants = inputFd.getDeterminants();
+-        ImmutableBitSet dependents = inputFd.getDependents();
+-
+-        // Only preserve if both determinants and dependents are within group columns
+-        if (groupSet.contains(determinants) && groupSet.contains(dependents)) {
+-          fdBuilder.addArrow(determinants, dependents);
+-        }
+-      }
++    mapInputFDs(inputFdSet, inputToOutputMap, fdBuilder);
+ 
+-      // Add transitive dependencies within group columns
+-      for (int groupCol : groupSet) {
+-        ImmutableBitSet singleton = ImmutableBitSet.of(groupCol);
+-        ImmutableBitSet closure = inputFdSet.dependents(singleton);
+-        ImmutableBitSet groupDependents = closure.intersect(groupSet).except(singleton);
+-        if (!groupDependents.isEmpty()) {
+-          fdBuilder.addArrow(singleton, groupDependents);
+-        }
++    // Add transitive dependencies within group columns
++    for (int groupCol : groupSet) {
++      ImmutableBitSet singleton = ImmutableBitSet.of(groupCol);
++      ImmutableBitSet closure = inputFdSet.dependents(singleton);
++      ImmutableBitSet groupDependents = closure.intersect(groupSet).except(singleton);
++      if (!groupDependents.isEmpty()) {
++        fdBuilder.addArrow(mapAllCols(singleton, inputToOutputMap),
++            mapAllCols(groupDependents, inputToOutputMap));
+       }
+     }
+ 
+@@ -373,7 +381,7 @@ public class RelMdFunctionalDependency
+     if (!groupSet.isEmpty() && !rel.getAggCallList().isEmpty()) {
+       ImmutableBitSet aggCols =
+           ImmutableBitSet.range(rel.getGroupCount(), rel.getRowType().getFieldCount());
+-      fdBuilder.addArrow(groupSet, aggCols);
++      fdBuilder.addArrow(ImmutableBitSet.range(rel.getGroupCount()), aggCols);
+     }
+ 
+     return fdBuilder.build();
+@@ -387,7 +395,7 @@ public class RelMdFunctionalDependency
+     ArrowSet.Builder fdBuilder = new ArrowSet.Builder();
+ 
+     // Adds equality dependencies from filter conditions.
+-    addFDsFromEqualityCondition(rel.getCondition(), fdBuilder);
++    addBidirectionalFDsFromEqualityCondition(rel.getCondition(), fdBuilder);
+ 
+     return fdBuilder.build().union(inputSet);
+   }
+@@ -397,26 +405,63 @@ public class RelMdFunctionalDependency
+    * Preserves and combines dependencies based on join type.
+    */
+   private ArrowSet getJoinFD(Join rel, RelMetadataQuery mq) {
+-    ArrowSet leftFdSet = mq.getFDs(rel.getLeft());
+-    ArrowSet rightFdSet = mq.getFDs(rel.getRight());
+-
+-    int leftFieldCount = rel.getLeft().getRowType().getFieldCount();
+-    JoinRelType joinType = rel.getJoinType();
++    final int leftFieldCount = rel.getLeft().getRowType().getFieldCount();
++    final JoinRelType joinType = rel.getJoinType();
++    final ArrowSet.Builder joinFdBuilder = new ArrowSet.Builder();
+ 
+     switch (joinType) {
+     case INNER:
++      addBidirectionalFDsFromEqualityCondition(rel.getCondition(),
++          joinFdBuilder);
++      break;
+     case LEFT:
+     case RIGHT:
+-      ArrowSet.Builder joinFdBuilder = new ArrowSet.Builder()
+-          .addArrowSet(leftFdSet.union(shiftFdSet(rightFdSet, leftFieldCount)));
+-      addFDsFromEqualityCondition(rel.getCondition(), joinFdBuilder);
+-      return joinFdBuilder.build();
++      addOuterJoinFDs(rel, leftFieldCount, joinFdBuilder);
++      break;
+     case SEMI:
+     case ANTI:
+-      return leftFdSet.clone();
++      return mq.getFDs(rel.getLeft()).clone();
+     default:
+       return ArrowSet.EMPTY;
+     }
++
++    addJoinInputFDs(mq.getFDs(rel.getLeft()), rel.getLeft(), 0,
++        joinType.generatesNullsOnLeft(), joinFdBuilder);
++    addJoinInputFDs(mq.getFDs(rel.getRight()), rel.getRight(), leftFieldCount,
++        joinType.generatesNullsOnRight(), joinFdBuilder);
++    return joinFdBuilder.build();
++  }
++
++  /**
++   * Adds functional dependencies to a builder, translating their column
++   * ordinals from an input row type to a containing row type.
++   *
++   * <p>If {@code nullGenerated} is true, a dependency is kept only if every
++   * determinant ordinal is valid for the input row type and at least one
++   * determinant field is non-nullable. Such a determinant cannot have the same
++   * values as an all-NULL row.
++   *
++   * @param inputFdSet Functional dependencies expressed in input ordinals
++   * @param input Relational expression that defines the input row type
++   * @param offset Amount added to each input ordinal
++   * @param nullGenerated Whether the containing row may have an all-NULL value
++   *     for the input
++   * @param fdBuilder Builder that receives the translated dependencies
++   */
++  private static void addJoinInputFDs(ArrowSet inputFdSet, RelNode input,
++      int offset, boolean nullGenerated, ArrowSet.Builder fdBuilder) {
++    final List<RelDataTypeField> fields = input.getRowType().getFieldList();
++    for (Arrow inputFd : inputFdSet.getArrows()) {
++      final ImmutableBitSet determinants = inputFd.getDeterminants();
++      if (nullGenerated
++          && !(determinants.length() <= fields.size()
++              && determinants.stream()
++                  .anyMatch(i -> !fields.get(i).getType().isNullable()))) {
++        continue;
++      }
++      fdBuilder.addArrow(determinants.shift(offset),
++          inputFd.getDependents().shift(offset));
++    }
+   }
+ 
+   /**
+@@ -428,50 +473,103 @@ public class RelMdFunctionalDependency
+   }
+ 
+   /**
+-   * Shifts column indices in functional dependencies (for right table in Joins).
++   * Adds functional dependencies implied by a left or right outer join's
++   * condition to a builder.
+    *
+-   * @param fdSet Functional dependency set
+-   * @param offset Index offset
+-   * @return Shifted functional dependency set
++   * <p>An outer equijoin contributes a dependency from the preserved input's
++   * join keys to the null-generating input's join keys. The reverse dependency
++   * does not hold, because many preserved rows can share an all-NULL
++   * null-generated side.
++   *
++   * @param rel Left or right outer join whose condition is analyzed
++   * @param leftFieldCount Number of fields in the left input, and therefore
++   *     the offset of right-input fields in the join output
++   * @param fdBuilder Builder that receives the inferred dependencies
+    */
+-  private ArrowSet shiftFdSet(ArrowSet fdSet, int offset) {
+-    ArrowSet.Builder shiftedFdSetBuilder = new ArrowSet.Builder();
+-    for (Arrow fd : fdSet.getArrows()) {
+-      ImmutableBitSet shiftedDeterminants = fd.getDeterminants().shift(offset);
+-      ImmutableBitSet shiftedDependents = fd.getDependents().shift(offset);
+-      shiftedFdSetBuilder.addArrow(shiftedDeterminants, shiftedDependents);
++  private static void addOuterJoinFDs(Join rel, int leftFieldCount,
++      ArrowSet.Builder fdBuilder) {
++    final JoinInfo joinInfo = rel.analyzeCondition();
++    if (!joinInfo.isEqui() || joinInfo.leftKeys.isEmpty()) {
++      return;
++    }
++
++    final List<RelDataTypeField> leftFields = rel.getLeft().getRowType().getFieldList();
++    final List<RelDataTypeField> rightFields = rel.getRight().getRowType().getFieldList();
++    final ImmutableBitSet.Builder leftKeysBuilder = ImmutableBitSet.builder();
++    final ImmutableBitSet.Builder rightKeysBuilder = ImmutableBitSet.builder();
++    for (IntPair pair : joinInfo.pairs()) {
++      if (!typeSupportsGroupKeyInference(leftFields.get(pair.source).getType())
++          || !typeSupportsGroupKeyInference(rightFields.get(pair.target).getType())) {
++        return;
++      }
++      leftKeysBuilder.set(pair.source);
++      rightKeysBuilder.set(pair.target + leftFieldCount);
++    }
++
++    final ImmutableBitSet leftKeys = leftKeysBuilder.build();
++    final ImmutableBitSet rightKeys = rightKeysBuilder.build();
++    if (rel.getJoinType() == JoinRelType.LEFT) {
++      fdBuilder.addArrow(leftKeys, rightKeys);
++    } else {
++      fdBuilder.addArrow(rightKeys, leftKeys);
+     }
+-    return shiftedFdSetBuilder.build();
+   }
+ 
+   /**
+-   * Extracts functional dependencies from equality and AND conditions.
+-   * Handles col1 = col2, col1 IS NOT DISTINCT FROM col2, and AND conditions.
++   * Adds bidirectional functional dependencies for supported input-reference
++   * equalities in a condition.
++   *
++   * <p>The caller must ensure that the condition holds for every row produced
++   * by the relational expression to which the dependencies will apply. This
++   * requirement is satisfied by filter outputs and inner-join outputs.
++   *
++   * @param condition Condition from which to infer dependencies
++   * @param fdBuilder Builder that receives the inferred dependencies
+    */
+-  private static void addFDsFromEqualityCondition(RexNode condition, ArrowSet.Builder builder) {
+-    if (!(condition instanceof RexCall)) {
+-      return;
+-    }
++  private static void addBidirectionalFDsFromEqualityCondition(
++      RexNode condition, ArrowSet.Builder fdBuilder) {
++    for (RexNode conjunct : RelOptUtil.conjunctions(condition)) {
++      if (!(conjunct instanceof RexCall)) {
++        continue;
++      }
+ 
+-    RexCall call = (RexCall) condition;
+-    if (call.getOperator().getKind() == SqlKind.EQUALS
+-        || call.getOperator().getKind() == SqlKind.IS_NOT_DISTINCT_FROM) {
++      RexCall call = (RexCall) conjunct;
++      if (call.getOperator().getKind() != SqlKind.EQUALS
++          && call.getOperator().getKind() != SqlKind.IS_NOT_DISTINCT_FROM) {
++        continue;
++      }
+       List<RexNode> operands = call.getOperands();
+       if (operands.size() == 2) {
+         RexNode left = operands.get(0);
+         RexNode right = operands.get(1);
+ 
+-        if (left instanceof RexInputRef && right instanceof RexInputRef) {
++        if (left instanceof RexInputRef && right instanceof RexInputRef
++            && typeSupportsGroupKeyInference(left.getType())
++            && typeSupportsGroupKeyInference(right.getType())) {
+           int leftRef = ((RexInputRef) left).getIndex();
+           int rightRef = ((RexInputRef) right).getIndex();
+ 
+-          builder.addBidirectionalArrow(leftRef, rightRef);
++          fdBuilder.addBidirectionalArrow(leftRef, rightRef);
+         }
+       }
+-    } else if (call.getOperator().getKind() == SqlKind.AND) {
+-      for (RexNode operand : call.getOperands()) {
+-        addFDsFromEqualityCondition(operand, builder);
+-      }
+     }
+   }
++
++  /**
++   * Returns whether a type can safely be used to infer that one grouping key
++   * determines another.
++   *
++   * <p>Inference is unsafe if SQL equality can consider two values equal that
++   * grouping or a downstream expression can distinguish: approximate numerics
++   * ({@code 0.0 = -0.0}) and character types whose collation has a
++   * {@link java.text.Collator} ({@code 'a' = 'A'} under a case-insensitive
++   * collation), including when nested in rows, collections, or maps.
++   */
++  private static boolean typeSupportsGroupKeyInference(RelDataType type) {
++    return !SqlTypeUtil.containsMatchingType(type, t -> {
++      final SqlCollation collation = t.getCollation();
++      return SqlTypeUtil.isApproximateNumeric(t)
++          || (collation != null && collation.getCollator() != null);
++    });
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+index c62fd5804..3c12f3836 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+@@ -62,6 +62,7 @@ import java.util.Collection;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.function.Function;
++import java.util.function.Predicate;
+ import java.util.stream.Collectors;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+@@ -405,6 +406,37 @@ public abstract class SqlTypeUtil {
+     return false;
+   }
+ 
++  /**
++   * Returns whether a type or any type nested within its fields, collection
++   * component, map key, or map value matches a predicate.
++   */
++  public static boolean containsMatchingType(RelDataType type,
++      Predicate<? super RelDataType> predicate) {
++    requireNonNull(type, "type");
++    requireNonNull(predicate, "predicate");
++    if (predicate.test(type)) {
++      return true;
++    }
++    if (type.isStruct()) {
++      for (RelDataTypeField field : type.getFieldList()) {
++        if (containsMatchingType(field.getType(), predicate)) {
++          return true;
++        }
++      }
++    }
++    final RelDataType componentType = type.getComponentType();
++    if (componentType != null
++        && containsMatchingType(componentType, predicate)) {
++      return true;
++    }
++    final RelDataType keyType = type.getKeyType();
++    if (keyType != null && containsMatchingType(keyType, predicate)) {
++      return true;
++    }
++    final RelDataType valueType = type.getValueType();
++    return valueType != null && containsMatchingType(valueType, predicate);
++  }
++
+   /**
+    * Creates a RelDataType having the same type of the sourceRelDataType,
+    * and the same nullability as the targetRelDataType.
+diff --git a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
+index 1f08bd232..c7e66cde6 100644
+--- a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
+@@ -122,6 +122,38 @@ class SqlTypeUtilTest {
+     return builder.build();
+   }
+ 
++  @Test void testContainsMatchingType() {
++    assertThat(
++        SqlTypeUtil.containsMatchingType(f.sqlInt,
++        SqlTypeUtil::isApproximateNumeric), is(false));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(f.sqlFloat,
++        SqlTypeUtil::isApproximateNumeric), is(true));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(struct(f.sqlInt, f.arrayFloat),
++        SqlTypeUtil::isApproximateNumeric), is(true));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(f.arrayOfArrayFloat,
++        SqlTypeUtil::isApproximateNumeric), is(true));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(f.multisetFloat,
++        SqlTypeUtil::isApproximateNumeric), is(true));
++
++    final RelDataType floatKeyMap =
++        f.typeFactory.createMapType(f.sqlFloat, f.sqlInt);
++    final RelDataType floatValueMap =
++        f.typeFactory.createMapType(f.sqlInt, f.sqlFloat);
++    assertThat(
++        SqlTypeUtil.containsMatchingType(floatKeyMap,
++        SqlTypeUtil::isApproximateNumeric), is(true));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(floatValueMap,
++        SqlTypeUtil::isApproximateNumeric), is(true));
++    assertThat(
++        SqlTypeUtil.containsMatchingType(struct(f.arrayBigInt, f.mapOfInt),
++        SqlTypeUtil::isApproximateNumeric), is(false));
++  }
++
+   @Test void testModifyTypeCoercionMappings() {
+     SqlTypeMappingRules.Builder builder = SqlTypeMappingRules.builder();
+     final SqlTypeCoercionRule defaultRules = SqlTypeCoercionRule.instance();
+diff --git a/core/src/test/java/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.java b/core/src/test/java/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.java
+index 3f65724a6..f5c6ed01d 100644
+--- a/core/src/test/java/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.java
++++ b/core/src/test/java/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.java
+@@ -16,12 +16,23 @@
+  */
+ package org.apache.calcite.test;
+ 
++import org.apache.calcite.jdbc.JavaCollation;
++import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.rules.AggregateRemoveDuplicateKeysRule;
+ import org.apache.calcite.rel.rules.CoreRules;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.sql.SqlCollation;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.util.Util;
+ 
+ import org.junit.jupiter.api.AfterAll;
+ import org.junit.jupiter.api.Test;
+ 
++import java.text.Collator;
++import java.util.Locale;
++
+ /**
+  * Tests for {@link AggregateRemoveDuplicateKeysRule}.
+  *
+@@ -72,6 +83,161 @@ class AggregateRemoveDuplicateKeysRuleTest {
+         .check();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that a null-generating join key does
++   * not determine a preserved-side key. */
++  @Test void testKeepsGroupKeyFromPreservedSideOfLeftJoin() {
++    final String sql = "select d.deptno, e.deptno, count(*) as c\n"
++        + "from emp e\n"
++        + "left join dept d on e.deptno = d.deptno\n"
++        + "group by d.deptno, e.deptno";
++
++    sql(sql).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>.
++   *
++   * <p>The right Project has the functional dependency {@code r.a -> r.y},
++   * where {@code r.y = COALESCE(r.a, 1)}. LEFT JOIN null padding adds
++   * {@code (r.a, r.y) = (NULL, NULL)} alongside the matched
++   * {@code (NULL, 1)} row, so the join must not preserve that dependency. */
++  @Test void testKeepsFdFromNullGeneratingInputOfLeftJoin() {
++    final String sql = "select r.a, r.y, count(*) as c\n"
++        + "from (values (1), (2)) as l(z)\n"
++        + "left join (\n"
++        + "  select z, a, coalesce(a, 1) as y\n"
++        + "  from (values (1, cast(null as integer))) as v(z, a)\n"
++        + ") as r on l.z = r.z\n"
++        + "group by r.a, r.y";
++
++    sql(sql).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that functional-dependency ordinals
++   * from an Aggregate input are mapped to Aggregate output ordinals. */
++  @Test void testMapsAggregateInputFdOrdinalsToOutputOrdinals() {
++    final String sql = "select a, b, c, count(*) as n\n"
++        + "from (values (0, 1, 1, 10), (0, 1, 1, 20))\n"
++        + "  as t(z, a, b, c)\n"
++        + "where a = b\n"
++        + "group by a, b, c";
++
++    sql(sql).withPreRule(CoreRules.AGGREGATE_PROJECT_MERGE)
++        .withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .check();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that equality between approximate
++   * numeric values does not create a grouping-key dependency. */
++  @Test void testKeepsDoubleGroupKeyInferredFromEquality() {
++    // SQL equality considers 0.0 and -0.0 equal, but Enumerable grouping
++    // distinguishes their Double keys. Therefore x = y does not prove that
++    // x determines y for the purpose of removing y from the GROUP BY.
++    final String sql = "select x, y, count(*) as c\n"
++        + "from (values\n"
++        + "  (cast(0 as double), cast(0 as double)),\n"
++        + "  (cast(0 as double), -cast(0 as double))) as t(x, y)\n"
++        + "where x = y\n"
++        + "group by x, y";
++
++    sql(sql).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that a nested approximate numeric
++   * type prevents expression-derived grouping-key inference. */
++  @Test void testArrayOfApproxNumericIsUnchanged() {
++    final String sql = "select x, x[1] as y, count(*) as c\n"
++        + "from (values (array[cast(0 as double)]),\n"
++        + "  (array[cast(1 as double)])) as t(x)\n"
++        + "group by x, x[1]";
++
++    sql(sql).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that equality under a collation
++   * that equates distinct strings does not create a grouping-key
++   * dependency. */
++  @Test void testKeepsCollatedGroupKeyInferredFromEquality() {
++    // The primary-strength collation considers "abc" and "ABC" equal, so
++    // x = y does not prove that x determines y.
++    fixture().relFn(b -> {
++      final RelDataTypeFactory typeFactory = b.getTypeFactory();
++      final JavaCollation collation =
++          new JavaCollation(SqlCollation.Coercibility.IMPLICIT, Locale.US,
++              Util.getDefaultCharset(), Collator.PRIMARY);
++      final RelDataType varchar =
++          typeFactory.createTypeWithCharsetAndCollation(
++              typeFactory.createSqlType(SqlTypeName.VARCHAR),
++              typeFactory.getDefaultCharset(), collation);
++      final RelDataType rowType =
++          typeFactory.builder()
++              .add("X", varchar)
++              .add("Y", varchar)
++              .build();
++      return b.values(rowType, "abc", "abc", "abc", "ABC")
++          .filter(b.equals(b.field("X"), b.field("Y")))
++          .aggregate(b.groupKey("X", "Y"), b.countStar("C"))
++          .build();
++    }).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that a collated join equality does
++   * not let a key determine an expression that distinguishes collation-equal
++   * values. */
++  @Test void testKeepsExpressionOverCollatedJoinKey() {
++    // With a primary-strength collation, a = 'A' matches both b = 'A' and
++    // b = 'a', but ASCII(b) returns 65 and 97 respectively. Thus a = b does
++    // not establish a -> ASCII(b).
++    fixture().relFn(b -> {
++      final RelDataTypeFactory typeFactory = b.getTypeFactory();
++      final JavaCollation collation =
++          new JavaCollation(SqlCollation.Coercibility.IMPLICIT, Locale.US,
++              Util.getDefaultCharset(), Collator.PRIMARY);
++      final RelDataType varchar =
++          typeFactory.createTypeWithCharsetAndCollation(
++              typeFactory.createSqlType(SqlTypeName.VARCHAR),
++              typeFactory.getDefaultCharset(), collation);
++      final RelDataType leftType =
++          typeFactory.builder().add("A", varchar).build();
++      final RelDataType rightType =
++          typeFactory.builder().add("B", varchar).build();
++      return b.values(leftType, "A")
++          .values(rightType, "A", "a")
++          .join(JoinRelType.INNER,
++              b.equals(b.field(2, 0, "A"), b.field(2, 1, "B")))
++          .project(b.field("A"),
++              b.alias(b.call(SqlStdOperatorTable.ASCII, b.field("B")), "C"))
++          .aggregate(b.groupKey("A", "C"), b.countStar("N"))
++          .build();
++    }).withRule(CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS)
++        .checkUnchanged();
++  }
++
+   @Test void testKeepsNonRedundantGroupKeys() {
+     final String sql = "select deptno, job, count(*) as c\n"
+         + "from emp\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index abb934457..a85eedbeb 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -375,6 +375,23 @@ public class RelMetadataTest {
+     assertThat(mq.determines(relNode, sumSal, count), is(Boolean.FALSE));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that a grouping-set aggregate does
++   * not publish a dependency from its group key to its aggregate calls. */
++  @Test void testFunctionalDependencyRollupAggregate() {
++    final String sql = "select deptno, count(*) as \"count\""
++        + " from emp group by rollup(deptno)";
++
++    final RelNode relNode = sql(sql).toRel();
++    final RelMetadataQuery mq = relNode.getCluster().getMetadataQuery();
++
++    // A detail row for a NULL key and the grand-total row can have the same
++    // output key but different aggregate values.
++    assertThat(mq.determines(relNode, 0, 1), is(Boolean.FALSE));
++  }
++
+   @Test void testFunctionalDependencyWithIdenticalExpressions() {
+     final String sql = "select deptno, deptno as deptno2, deptno + 1 as deptno3 from emp";
+ 
+@@ -710,6 +727,72 @@ public class RelMetadataTest {
+     assertThat(mq.determines(relNode, empNo, dname), is(Boolean.FALSE));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies the direction in which an outer
++   * join's equality condition creates functional dependencies. */
++  @Test void testFunctionalDependencyOuterJoinEqualityDirection() {
++    final RelNode leftJoin = sql("SELECT d.deptno AS null_generated_key,"
++        + " e.deptno AS preserved_key\n"
++        + "FROM emp e\n"
++        + "LEFT JOIN dept d ON e.deptno = d.deptno").toRel();
++    final RelMetadataQuery leftMq = leftJoin.getCluster().getMetadataQuery();
++
++    // For a pure LEFT equijoin, the preserved key determines the
++    // null-generated key, but the reverse does not hold for unmatched rows.
++    assertThat(leftMq.determines(leftJoin, 0, 1), is(Boolean.FALSE));
++    assertThat(leftMq.determines(leftJoin, 1, 0), is(Boolean.TRUE));
++
++    final RelNode rightJoin = sql("SELECT d.deptno AS null_generated_key,"
++        + " e.deptno AS preserved_key\n"
++        + "FROM dept d\n"
++        + "RIGHT JOIN emp e ON e.deptno = d.deptno").toRel();
++    final RelMetadataQuery rightMq = rightJoin.getCluster().getMetadataQuery();
++
++    // RIGHT JOIN applies the same rule symmetrically.
++    assertThat(rightMq.determines(rightJoin, 0, 1), is(Boolean.FALSE));
++    assertThat(rightMq.determines(rightJoin, 1, 0), is(Boolean.TRUE));
++
++    final RelNode residualJoin = sql("SELECT d.deptno AS null_generated_key,"
++        + " e.deptno AS preserved_key\n"
++        + "FROM emp e\n"
++        + "LEFT JOIN dept d ON e.deptno = d.deptno"
++        + " AND e.empno > d.deptno").toRel();
++    final RelMetadataQuery residualMq = residualJoin.getCluster().getMetadataQuery();
++
++    // With a residual predicate, the equality key alone does not determine
++    // whether a row is matched or padded.
++    assertThat(residualMq.determines(residualJoin, 1, 0), is(Boolean.FALSE));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7757">[CALCITE-7757]
++   * RelMdFunctionalDependency can infer unsound dependencies and cause
++   * incorrect query results</a>. Verifies that null generation can invalidate
++   * a functional dependency inherited from an outer-join input. */
++  @Test void testFunctionalDependencyFromNullGeneratingInput() {
++    final String nullableProject = "(SELECT z, a, COALESCE(a, 1) AS y\n"
++        + " FROM (VALUES (1, CAST(NULL AS INTEGER))) AS v(z, a))";
++
++    final RelNode leftJoin = sql("SELECT r.a, r.y\n"
++        + "FROM (VALUES (1), (2)) AS l(z)\n"
++        + "LEFT JOIN " + nullableProject + " AS r ON l.z = r.z").toRel();
++    final RelMetadataQuery leftMq = leftJoin.getCluster().getMetadataQuery();
++
++    // The right Project has a -> COALESCE(a, 1), but LEFT JOIN padding adds
++    // a second a = NULL row whose y is NULL.
++    assertThat(leftMq.determines(leftJoin, 0, 1), is(Boolean.FALSE));
++
++    final RelNode rightJoin = sql("SELECT l.a, l.y\n"
++        + "FROM " + nullableProject + " AS l\n"
++        + "RIGHT JOIN (VALUES (1), (2)) AS r(z) ON l.z = r.z").toRel();
++    final RelMetadataQuery rightMq = rightJoin.getCluster().getMetadataQuery();
++
++    // RIGHT JOIN invalidates the corresponding dependency symmetrically.
++    assertThat(rightMq.determines(rightJoin, 0, 1), is(Boolean.FALSE));
++  }
++
+   @Test void testFunctionalDependencySort() {
+     final String sql = "select empno, ename, deptno, sal"
+         + " from emp order by empno, deptno";
+diff --git a/core/src/test/resources/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.xml b/core/src/test/resources/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.xml
+index f01bb8e67..239ec92ed 100644
+--- a/core/src/test/resources/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/AggregateRemoveDuplicateKeysRuleTest.xml
+@@ -16,6 +16,105 @@
+   ~ limitations under the License.
+   -->
+ <Root>
++  <TestCase name="testArrayOfApproxNumericIsUnchanged">
++    <Resource name="sql">
++      <![CDATA[select x, x[1] as y, count(*) as c
++from (values (array[cast(0 as double)]),
++  (array[cast(1 as double)])) as t(x)
++group by x, x[1]]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++  LogicalProject(X=[$0], Y=[ITEM($0, 1)])
++    LogicalUnion(all=[true])
++      LogicalProject(EXPR$0=[ARRAY(0.0E0:DOUBLE)])
++        LogicalValues(tuples=[[{ 0 }]])
++      LogicalProject(EXPR$0=[ARRAY(1.0E0:DOUBLE)])
++        LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testKeepsCollatedGroupKeyInferredFromEquality">
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++  LogicalFilter(condition=[=($0, $1)])
++    LogicalValues(tuples=[[{ 'abc', 'abc' }, { 'abc', 'ABC' }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testKeepsDoubleGroupKeyInferredFromEquality">
++    <Resource name="sql">
++      <![CDATA[select x, y, count(*) as c
++from (values
++  (cast(0 as double), cast(0 as double)),
++  (cast(0 as double), -cast(0 as double))) as t(x, y)
++where x = y
++group by x, y]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++  LogicalFilter(condition=[=($0, $1)])
++    LogicalProject(X=[$0], Y=[$1])
++      LogicalUnion(all=[true])
++        LogicalValues(tuples=[[{ 0.0E0, 0.0E0 }]])
++        LogicalProject(EXPR$0=[0.0E0:DOUBLE], EXPR$1=[-(0.0E0:DOUBLE)])
++          LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testKeepsExpressionOverCollatedJoinKey">
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0, 1}], N=[COUNT()])
++  LogicalProject(A=[$0], C=[ASCII($1)])
++    LogicalJoin(condition=[=($0, $1)], joinType=[inner])
++      LogicalValues(tuples=[[{ 'A' }]])
++      LogicalValues(tuples=[[{ 'A' }, { 'a' }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testKeepsFdFromNullGeneratingInputOfLeftJoin">
++    <Resource name="sql">
++      <![CDATA[select r.a, r.y, count(*) as c
++from (values (1), (2)) as l(z)
++left join (
++  select z, a, coalesce(a, 1) as y
++  from (values (1, cast(null as integer))) as v(z, a)
++) as r on l.z = r.z
++group by r.a, r.y]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++  LogicalProject(A=[$2], Y=[$3])
++    LogicalJoin(condition=[=($0, $1)], joinType=[left])
++      LogicalValues(tuples=[[{ 1 }, { 2 }]])
++      LogicalProject(Z=[$0], A=[$1], Y=[CASE(IS NOT NULL($1), CAST($1):INTEGER NOT NULL, 1)])
++        LogicalValues(tuples=[[{ 1, null }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testKeepsGroupKeyFromPreservedSideOfLeftJoin">
++    <Resource name="sql">
++      <![CDATA[select d.deptno, e.deptno, count(*) as c
++from emp e
++left join dept d on e.deptno = d.deptno
++group by d.deptno, e.deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], DEPTNO0=[$1], C=[$2])
++  LogicalAggregate(group=[{0, 1}], C=[COUNT()])
++    LogicalProject(DEPTNO=[$9], $f1=[$7])
++      LogicalJoin(condition=[=($7, $9)], joinType=[left])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
+   <TestCase name="testKeepsNonRedundantGroupKeys">
+     <Resource name="sql">
+       <![CDATA[select deptno, job, count(*) as c
+@@ -27,6 +126,30 @@ group by deptno, job]]>
+ LogicalAggregate(group=[{0, 1}], C=[COUNT()])
+   LogicalProject(DEPTNO=[$7], JOB=[$2])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testMapsAggregateInputFdOrdinalsToOutputOrdinals">
++    <Resource name="sql">
++      <![CDATA[select a, b, c, count(*) as n
++from (values (0, 1, 1, 10), (0, 1, 1, 20))
++  as t(z, a, b, c)
++where a = b
++group by a, b, c]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{1, 2, 3}], N=[COUNT()])
++  LogicalFilter(condition=[=($1, $2)])
++    LogicalValues(tuples=[[{ 0, 1, 1, 10 }, { 0, 1, 1, 20 }]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(A=[$0], B=[$2], C=[$1], N=[$3])
++  LogicalAggregate(group=[{1, 3}], B=[ANY_VALUE($2)], N=[COUNT()])
++    LogicalFilter(condition=[=($1, $2)])
++      LogicalValues(tuples=[[{ 0, 1, 1, 10 }, { 0, 1, 1, 20 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/aggregate-remove-duplicate-keys.iq b/core/src/test/resources/sql/aggregate-remove-duplicate-keys.iq
+new file mode 100644
+index 000000000..2bb64a393
+--- /dev/null
++++ b/core/src/test/resources/sql/aggregate-remove-duplicate-keys.iq
+@@ -0,0 +1,119 @@
++# aggregate-remove-duplicate-keys.iq - Tests for removing redundant aggregate group keys
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to you under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++!use post
++!set outputformat mysql
++
++# [CALCITE-7757] RelMdFunctionalDependency can infer unsound dependencies
++# and cause incorrect query results.
++#
++# The result sets in this file were cross-validated with PostgreSQL 18.6.
++
++!set hep-rules "
+++CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS"
++
++# A LEFT JOIN equality implies left_key -> right_key, but not the reverse.
++# If the rule used the invalid reverse dependency, it would group only by
++# right_key and collapse the two unmatched rows into one row with N = 2.
++with l(k) as (values (1), (2), (3)),
++    r(k) as (values (1))
++select r.k as right_key, l.k as left_key, count(*) as n
++from l
++left join r on l.k = r.k
++group by r.k, l.k
++order by left_key;
+++-----------+----------+---+
++| RIGHT_KEY | LEFT_KEY | N |
+++-----------+----------+---+
++|         1 |        1 | 1 |
++|           |        2 | 1 |
++|           |        3 | 1 |
+++-----------+----------+---+
++(3 rows)
++
++!ok
++EnumerableSort(sort0=[$1], dir0=[ASC])
++  EnumerableAggregate(group=[{0, 1}], N=[COUNT()])
++    EnumerableCalc(expr#0..1=[{inputs}], RIGHT_KEY=[$t1], LEFT_KEY=[$t0])
++      EnumerableMergeJoin(condition=[=($0, $1)], joinType=[left])
++        EnumerableValues(tuples=[[{ 1 }, { 2 }, { 3 }]])
++        EnumerableValues(tuples=[[{ 1 }]])
++!plan
++
++# The right Project implies a -> y before the LEFT JOIN. Null padding creates
++# both (a, y) = (NULL, NULL) and (NULL, 1), invalidating that dependency. If
++# the rule preserved it, the two groups would be collapsed into one row.
++with l(z) as (values (1), (2)),
++    r(z, a, y) as (
++      select z, a, coalesce(a, 1)
++      from (values (1, cast(null as integer))) as v(z, a))
++select r.a, r.y, count(*) as n
++from l
++left join r on l.z = r.z
++group by r.a, r.y
++order by r.y nulls first;
+++---+---+---+
++| A | Y | N |
+++---+---+---+
++|   |   | 1 |
++|   | 1 | 1 |
+++---+---+---+
++(2 rows)
++
++!ok
++EnumerableSort(sort0=[$1], dir0=[ASC-nulls-first])
++  EnumerableAggregate(group=[{0, 1}], N=[COUNT()])
++    EnumerableCalc(expr#0..3=[{inputs}], A=[$t2], Y=[$t3])
++      EnumerableHashJoin(condition=[=($0, $1)], joinType=[left])
++        EnumerableValues(tuples=[[{ 1 }, { 2 }]])
++        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[IS NOT NULL($t1)], expr#3=[CAST($t1):INTEGER NOT NULL], expr#4=[1], expr#5=[CASE($t2, $t3, $t4)], proj#0..1=[{exprs}], EXPR$2=[$t5])
++          EnumerableValues(tuples=[[{ 1, null }]])
++!plan
++
++!set hep-rules original
++!set hep-rules "
+++CoreRules.AGGREGATE_PROJECT_MERGE,
+++CoreRules.AGGREGATE_REMOVE_DUPLICATE_KEYS"
++
++# AggregateProjectMergeRule makes input ordinals 1, 2, and 3 the group keys.
++# The a -> b dependency must be mapped from input ordinals 1 -> 2 to aggregate
++# output ordinals 0 -> 1. Mapping it incorrectly could remove c and collapse
++# the two rows below into one row with N = 2.
++select a, b, c, count(*) as n
++from (values (0, 1, 1, 10), (0, 1, 1, 20)) as t(z, a, b, c)
++where a = b
++group by a, b, c
++order by c;
+++---+---+----+---+
++| A | B | C  | N |
+++---+---+----+---+
++| 1 | 1 | 10 | 1 |
++| 1 | 1 | 20 | 1 |
+++---+---+----+---+
++(2 rows)
++
++!ok
++EnumerableSort(sort0=[$2], dir0=[ASC])
++  EnumerableCalc(expr#0..3=[{inputs}], A=[$t0], B=[$t2], C=[$t1], N=[$t3])
++    EnumerableAggregate(group=[{1, 3}], B=[ANY_VALUE($2)], N=[COUNT()])
++      EnumerableCalc(expr#0..3=[{inputs}], expr#4=[=($t1, $t2)], proj#0..3=[{exprs}], $condition=[$t4])
++        EnumerableValues(tuples=[[{ 0, 1, 1, 10 }, { 0, 1, 1, 20 }]])
++!plan
++
++!set hep-rules original
++
++# End aggregate-remove-duplicate-keys.iq

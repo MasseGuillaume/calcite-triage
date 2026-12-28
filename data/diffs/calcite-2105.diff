@@ -1,0 +1,3860 @@
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
+index e7bca05bb..ccbb2e97b 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
+@@ -413,6 +413,10 @@ public class CalciteMetaImpl extends MetaImpl {
+     final CalciteConnectionImpl conn = (CalciteConnectionImpl) connection;
+     final RelDataTypeSystem typeSystem = conn.typeFactory.getTypeSystem();
+     for (SqlTypeName sqlTypeName : SqlTypeName.values()) {
++      if (sqlTypeName.isSpecial()) {
++        // Skip internal types (NULL, ANY, SYMBOL, SARG).
++        continue;
++      }
+       allTypeList.add(
+           new MetaTypeInfo(sqlTypeName.getName(),
+               sqlTypeName.getJdbcOrdinal(),
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptPredicateList.java b/core/src/main/java/org/apache/calcite/plan/RelOptPredicateList.java
+index ab20971c4..b38b1352e 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptPredicateList.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptPredicateList.java
+@@ -17,12 +17,16 @@
+ package org.apache.calcite.plan;
+ 
+ import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexCall;
++import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.sql.SqlKind;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ 
++import java.util.Collection;
+ import java.util.Objects;
+ 
+ /**
+@@ -148,6 +152,25 @@ public class RelOptPredicateList {
+         leftInferredPredicateList, rightInferredPredicatesList, constantMap);
+   }
+ 
++  @Override public String toString() {
++    final StringBuilder b = new StringBuilder("{");
++    append(b, "pulled", pulledUpPredicates);
++    append(b, "left", leftInferredPredicates);
++    append(b, "right", rightInferredPredicates);
++    append(b, "constants", constantMap.entrySet());
++    return b.append("}").toString();
++  }
++
++  private static void append(StringBuilder b, String key, Collection<?> value) {
++    if (!value.isEmpty()) {
++      if (b.length() > 1) {
++        b.append(", ");
++      }
++      b.append(key);
++      b.append(value);
++    }
++  }
++
+   public RelOptPredicateList union(RexBuilder rexBuilder,
+       RelOptPredicateList list) {
+     if (this == EMPTY) {
+@@ -180,4 +203,27 @@ public class RelOptPredicateList {
+         RexUtil.shift(leftInferredPredicates, offset),
+         RexUtil.shift(rightInferredPredicates, offset));
+   }
++
++  /** Returns whether an expression is effectively NOT NULL due to an
++   * {@code e IS NOT NULL} condition in this predicate list. */
++  public boolean isEffectivelyNotNull(RexNode e) {
++    if (!e.getType().isNullable()) {
++      return true;
++    }
++    for (RexNode p : pulledUpPredicates) {
++      if (p.getKind() == SqlKind.IS_NOT_NULL
++          && ((RexCall) p).getOperands().get(0).equals(e)) {
++        return true;
++      }
++    }
++    if (SqlKind.COMPARISON.contains(e.getKind())) {
++      // A comparison with a literal, such as 'ref < 10', is not null if 'ref'
++      // is not null.
++      RexCall call = (RexCall) e;
++      if (call.getOperands().get(1) instanceof RexLiteral) {
++        return isEffectivelyNotNull(call.getOperands().get(0));
++      }
++    }
++    return false;
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraint.java b/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraint.java
+index 504f20f95..6dc3c14e2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraint.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraint.java
+@@ -27,10 +27,13 @@ import java.util.List;
+ public interface RelReferentialConstraint {
+   //~ Methods ----------------------------------------------------------------
+ 
+-  /**
+-   * Returns the number of columns in the keys.
+-   */
+-  int getNumColumns();
++  /** Returns the number of columns in the keys.
++   *
++   * @deprecated Use {@code getColumnPairs().size()} */
++  @Deprecated // to be removed before 2.0
++  default int getNumColumns() {
++    return getColumnPairs().size();
++  }
+ 
+   /**The qualified name of the referencing table, e.g. DEPT. */
+   List<String> getSourceQualifiedName();
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraintImpl.java b/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraintImpl.java
+index 0a62d1247..ea25617b1 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraintImpl.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelReferentialConstraintImpl.java
+@@ -48,10 +48,6 @@ public class RelReferentialConstraintImpl implements RelReferentialConstraint {
+     return columnPairs;
+   }
+ 
+-  @Override public int getNumColumns() {
+-    return columnPairs.size();
+-  }
+-
+   public static RelReferentialConstraintImpl of(List<String> sourceQualifiedName,
+       List<String> targetQualifiedName, List<IntPair> columnPairs) {
+     return new RelReferentialConstraintImpl(
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+index 2649dcea7..ce0a00bab 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+@@ -503,7 +503,7 @@ public class RelFactories {
+   public interface TableFunctionScanFactory {
+     /** Creates a {@link TableFunctionScan}. */
+     RelNode createTableFunctionScan(RelOptCluster cluster,
+-        List<RelNode> inputs, RexNode rexCall, Type elementType,
++        List<RelNode> inputs, RexCall call, Type elementType,
+         Set<RelColumnMapping> columnMappings);
+   }
+ 
+@@ -515,9 +515,8 @@ public class RelFactories {
+   private static class TableFunctionScanFactoryImpl
+       implements TableFunctionScanFactory {
+     @Override public RelNode createTableFunctionScan(RelOptCluster cluster,
+-        List<RelNode> inputs, RexNode rexCall, Type elementType,
++        List<RelNode> inputs, RexCall call, Type elementType,
+         Set<RelColumnMapping> columnMappings) {
+-      final RexCall call = (RexCall) rexCall;
+       final SqlOperatorBinding callBinding =
+           new RexCallBinding(cluster.getTypeFactory(), call.getOperator(),
+               call.operands, ImmutableList.of());
+@@ -525,7 +524,7 @@ public class RelFactories {
+       final SqlReturnTypeInference rowTypeInference =
+           operator.getRowTypeInference();
+       final RelDataType rowType = rowTypeInference.inferReturnType(callBinding);
+-      return LogicalTableFunctionScan.create(cluster, inputs, rexCall,
++      return LogicalTableFunctionScan.create(cluster, inputs, call,
+           elementType, rowType, columnMappings);
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+index b625dd0d0..df14cad74 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+@@ -640,10 +640,10 @@ public class RelToSqlConverter extends SqlImplementor
+         // In case of empty values, we need to build:
+         // select * from VALUES(NULL, NULL ...) as T (C1, C2 ...)
+         // where 1=0.
+-        List<SqlNode> nulls = IntStream.range(0, fieldNames.size())
+-            .mapToObj(i ->
+-                SqlLiteral.createNull(POS)).collect(Collectors.toList());
+-        selects.add(ANONYMOUS_ROW.createCall(new SqlNodeList(nulls, POS)));
++        SqlNodeList nulls = IntStream.range(0, fieldNames.size())
++            .mapToObj(i -> SqlLiteral.createNull(POS))
++            .collect(SqlNode.toList());
++        selects.add(ANONYMOUS_ROW.createCall(nulls));
+       } else {
+         for (List<RexLiteral> tuple : e.getTuples()) {
+           selects.add(ANONYMOUS_ROW.createCall(exprList(context, tuple)));
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 1ec9ee039..f3ea0ec37 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -30,6 +30,8 @@ import org.apache.calcite.rel.core.Window;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
++import org.apache.calcite.rel.type.RelDataTypeSystemImpl;
++import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexDynamicParam;
+@@ -70,11 +72,14 @@ import org.apache.calcite.sql.fun.SqlCountAggFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.fun.SqlSumEmptyIsZeroAggFunction;
+ import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
+ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.util.DateString;
+ import org.apache.calcite.util.Pair;
++import org.apache.calcite.util.RangeSets;
++import org.apache.calcite.util.Sarg;
+ import org.apache.calcite.util.TimeString;
+ import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+@@ -84,6 +89,7 @@ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
++import com.google.common.collect.Range;
+ 
+ import java.math.BigDecimal;
+ import java.util.AbstractList;
+@@ -102,6 +108,7 @@ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.function.Function;
+ import java.util.function.IntFunction;
+ import javax.annotation.Nonnull;
+ import javax.annotation.Nullable;
+@@ -650,6 +657,7 @@ public abstract class SqlImplementor {
+     public SqlNode toSql(RexProgram program, RexNode rex) {
+       final RexSubQuery subQuery;
+       final SqlNode sqlSubQuery;
++      final RexLiteral literal;
+       switch (rex.getKind()) {
+       case LOCAL_REF:
+         final int index = ((RexLocalRef) rex).getIndex();
+@@ -702,10 +710,23 @@ public abstract class SqlImplementor {
+         }
+ 
+       case LITERAL:
+-        final RexLiteral literal = (RexLiteral) rex;
+-        if (literal.getTypeName() == SqlTypeName.SYMBOL) {
++        literal = (RexLiteral) rex;
++        switch (literal.getTypeName()) {
++        case SYMBOL:
+           final Enum symbol = (Enum) literal.getValue();
+           return SqlLiteral.createSymbol(symbol, POS);
++
++        case ROW:
++          //noinspection unchecked
++          final List<RexLiteral> list = literal.getValueAs(List.class);
++          return SqlStdOperatorTable.ROW.createCall(POS,
++              list.stream().map(e -> toSql(program, e))
++                  .collect(Util.toImmutableList()));
++
++        case SARG:
++          final Sarg arg = literal.getValueAs(Sarg.class);
++          throw new AssertionError("sargs [" + arg
++              + "] should be handled as part of predicates, not as literals");
+         }
+         switch (literal.getTypeName().getFamily()) {
+         case CHARACTER:
+@@ -780,25 +801,24 @@ public abstract class SqlImplementor {
+         return new SqlDynamicParam(caseParam.getIndex(), POS);
+ 
+       case IN:
+-        if (rex instanceof RexSubQuery) {
+-          subQuery = (RexSubQuery) rex;
+-          sqlSubQuery =
+-              implementor().visitRoot(subQuery.rel).asQueryOrValues();
+-          final List<RexNode> operands = subQuery.operands;
+-          SqlNode op0;
+-          if (operands.size() == 1) {
+-            op0 = toSql(program, operands.get(0));
+-          } else {
+-            final List<SqlNode> cols = toSql(program, operands);
+-            op0 = new SqlNodeList(cols, POS);
+-          }
+-          return subQuery.getOperator().createCall(POS, op0, sqlSubQuery);
++        subQuery = (RexSubQuery) rex;
++        sqlSubQuery = implementor().visitRoot(subQuery.rel).asQueryOrValues();
++        final List<RexNode> operands = subQuery.operands;
++        SqlNode op0;
++        if (operands.size() == 1) {
++          op0 = toSql(program, operands.get(0));
+         } else {
+-          final RexCall call = (RexCall) rex;
+-          final List<SqlNode> cols = toSql(program, call.operands);
+-          return call.getOperator().createCall(POS, cols.get(0),
+-              new SqlNodeList(cols.subList(1, cols.size()), POS));
++          final List<SqlNode> cols = toSql(program, operands);
++          op0 = new SqlNodeList(cols, POS);
+         }
++        return subQuery.getOperator().createCall(POS, op0, sqlSubQuery);
++
++      case SEARCH:
++        final RexCall search = (RexCall) rex;
++        literal = (RexLiteral) search.operands.get(1);
++        final Sarg sarg = literal.getValueAs(Sarg.class);
++        //noinspection unchecked
++        return toSql(program, search.operands.get(0), literal.getType(), sarg);
+ 
+       case EXISTS:
+       case SCALAR_QUERY:
+@@ -812,6 +832,8 @@ public abstract class SqlImplementor {
+         final SqlNode node = toSql(program, operand);
+         switch (operand.getKind()) {
+         case IN:
++          assert operand instanceof RexSubQuery
++              : "scalar IN is no longer allowed in RexCall: " + rex;
+           return SqlStdOperatorTable.NOT_IN
+               .createCall(POS, ((SqlCall) node).getOperandList());
+         case LIKE:
+@@ -869,6 +891,50 @@ public abstract class SqlImplementor {
+       }
+     }
+ 
++    /** Converts a sarg to SQL, generating "operand IN (c1, c2, ...)" if the
++     * ranges are all points. */
++    @SuppressWarnings("UnstableApiUsage")
++    private <C extends Comparable<C>> SqlNode toSql(RexProgram program,
++        RexNode operand, RelDataType type, Sarg<C> sarg) {
++      final List<SqlNode> orList = new ArrayList<>();
++      final RexBuilder rexBuilder =
++          new RexBuilder(
++              new SqlTypeFactoryImpl(RelDataTypeSystemImpl.DEFAULT));
++      final SqlNode operandSql = toSql(program, operand);
++      if (sarg.containsNull) {
++        orList.add(SqlStdOperatorTable.IS_NULL.createCall(POS, operandSql));
++      }
++      if (sarg.rangeSet.asRanges().stream().allMatch(RangeSets::isPoint)) {
++        final SqlNodeList list = sarg.rangeSet.asRanges().stream()
++            .map(range ->
++                toSql(program,
++                    rexBuilder.makeLiteral(range.lowerEndpoint(), type, false)))
++            .collect(SqlNode.toList());
++        switch (list.size()) {
++        case 1:
++          orList.add(
++              SqlStdOperatorTable.EQUALS.createCall(POS, operandSql,
++                  list.get(0)));
++          break;
++        default:
++          orList.add(SqlStdOperatorTable.IN.createCall(POS, operandSql, list));
++        }
++      } else {
++        final RangeSets.Consumer<C> consumer =
++            new RangeToSql<>(operandSql, orList, v ->
++                toSql(program, rexBuilder.makeLiteral(v, type, false)));
++        RangeSets.forEach(sarg.rangeSet, consumer);
++      }
++      switch (orList.size()) {
++      case 0:
++        return SqlLiteral.createBoolean(false, POS);
++      case 1:
++        return orList.get(0);
++      default:
++        return SqlStdOperatorTable.OR.createCall(POS, orList);
++      }
++    }
++
+     /** Converts an expression from {@link RexWindowBound} to {@link SqlNode}
+      * format.
+      *
+@@ -1201,6 +1267,75 @@ public abstract class SqlImplementor {
+     public SqlImplementor implementor() {
+       throw new UnsupportedOperationException();
+     }
++
++    /** Converts a {@link Range} to a SQL expression.
++     *
++     * @param <C> Value type */
++    private static class RangeToSql<C extends Comparable<C>>
++        implements RangeSets.Consumer<C> {
++      private final List<SqlNode> list;
++      private final Function<C, SqlNode> literalFactory;
++      private final SqlNode arg;
++
++      RangeToSql(SqlNode arg, List<SqlNode> list,
++          Function<C, SqlNode> literalFactory) {
++        this.arg = arg;
++        this.list = list;
++        this.literalFactory = literalFactory;
++      }
++
++      private void addAnd(SqlNode... nodes) {
++        list.add(SqlStdOperatorTable.AND.createCall(POS, nodes));
++      }
++
++      private SqlNode op(SqlOperator op, C value) {
++        return op.createCall(POS, arg, literalFactory.apply(value));
++      }
++
++      @Override public void all() {
++        list.add(SqlLiteral.createBoolean(true, POS));
++      }
++
++      @Override public void atLeast(C lower) {
++        list.add(op(SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, lower));
++      }
++
++      @Override public void atMost(C upper) {
++        list.add(op(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, upper));
++      }
++
++      @Override public void greaterThan(C lower) {
++        list.add(op(SqlStdOperatorTable.GREATER_THAN, lower));
++      }
++
++      @Override public void lessThan(C upper) {
++        list.add(op(SqlStdOperatorTable.LESS_THAN, upper));
++      }
++
++      @Override public void singleton(C value) {
++        list.add(op(SqlStdOperatorTable.EQUALS, value));
++      }
++
++      @Override public void closed(C lower, C upper) {
++        addAnd(op(SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, lower),
++            op(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, upper));
++      }
++
++      @Override public void closedOpen(C lower, C upper) {
++        addAnd(op(SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, lower),
++            op(SqlStdOperatorTable.LESS_THAN, upper));
++      }
++
++      @Override public void openClosed(C lower, C upper) {
++        addAnd(op(SqlStdOperatorTable.GREATER_THAN, lower),
++            op(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, upper));
++      }
++
++      @Override public void open(C lower, C upper) {
++        addAnd(op(SqlStdOperatorTable.GREATER_THAN, lower),
++            op(SqlStdOperatorTable.LESS_THAN, upper));
++      }
++    }
+   }
+ 
+   /** Simple implementation of {@link Context} that cannot handle sub-queries
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+index 8ff7e4328..cabd894f7 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+@@ -34,6 +34,7 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexExecutor;
+@@ -53,6 +54,7 @@ import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.graph.DefaultDirectedGraph;
+ import org.apache.calcite.util.graph.DefaultEdge;
+ import org.apache.calcite.util.graph.DirectedGraph;
++import org.apache.calcite.util.mapping.IntPair;
+ import org.apache.calcite.util.mapping.Mapping;
+ 
+ import com.google.common.collect.ArrayListMultimap;
+@@ -719,17 +721,21 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+             tableVNameToTableRefs.get(constraint.getTargetQualifiedName());
+         for (RelTableRef parentTRef : parentTableRefs) {
+           boolean canBeRewritten = true;
+-          Multimap<RexTableInputRef, RexTableInputRef> equiColumns =
+-                  ArrayListMultimap.create();
+-          for (int pos = 0; pos < constraint.getNumColumns(); pos++) {
+-            int foreignKeyPos = constraint.getColumnPairs().get(pos).source;
+-            RelDataType foreignKeyColumnType =
+-                tRef.getTable().getRowType().getFieldList().get(foreignKeyPos).getType();
+-            RexTableInputRef foreignKeyColumnRef =
+-                RexTableInputRef.of(tRef, foreignKeyPos, foreignKeyColumnType);
+-            int uniqueKeyPos = constraint.getColumnPairs().get(pos).target;
+-            RexTableInputRef uniqueKeyColumnRef = RexTableInputRef.of(parentTRef, uniqueKeyPos,
+-                parentTRef.getTable().getRowType().getFieldList().get(uniqueKeyPos).getType());
++          final Multimap<RexTableInputRef, RexTableInputRef> equiColumns =
++              ArrayListMultimap.create();
++          final List<RelDataTypeField> foreignFields =
++              tRef.getTable().getRowType().getFieldList();
++          final List<RelDataTypeField> uniqueFields =
++              parentTRef.getTable().getRowType().getFieldList();
++          for (IntPair pair : constraint.getColumnPairs()) {
++            final RelDataType foreignKeyColumnType =
++                foreignFields.get(pair.source).getType();
++            final RexTableInputRef foreignKeyColumnRef =
++                RexTableInputRef.of(tRef, pair.source, foreignKeyColumnType);
++            final RelDataType uniqueKeyColumnType =
++                uniqueFields.get(pair.target).getType();
++            final RexTableInputRef uniqueKeyColumnRef =
++                RexTableInputRef.of(parentTRef, pair.target, uniqueKeyColumnType);
+             if (!foreignKeyColumnType.isNullable()
+                 && sourceEC.getEquivalenceClassesMap().containsKey(uniqueKeyColumnRef)
+                 && sourceEC.getEquivalenceClassesMap().get(uniqueKeyColumnRef)
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index 760c1b590..f8e86ee07 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -45,13 +45,16 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.util.DateString;
+ import org.apache.calcite.util.NlsString;
+ import org.apache.calcite.util.Pair;
++import org.apache.calcite.util.Sarg;
+ import org.apache.calcite.util.TimeString;
+ import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.Lists;
++import com.google.common.collect.Range;
+ 
+ import java.math.BigDecimal;
+ import java.math.MathContext;
+@@ -1054,6 +1057,13 @@ public class RexBuilder {
+     return makeLiteral(bd, type, SqlTypeName.DOUBLE);
+   }
+ 
++  /**
++   * Creates a search argument literal.
++   */
++  public RexLiteral makeSearchArgumentLiteral(Sarg s, RelDataType type) {
++    return makeLiteral(Objects.requireNonNull(s), type, SqlTypeName.SARG);
++  }
++
+   /**
+    * Creates a character string literal.
+    */
+@@ -1288,6 +1298,108 @@ public class RexBuilder {
+     return makeNullLiteral(typeFactory.createSqlType(typeName));
+   }
+ 
++  /** Creates a {@link RexNode} representation a SQL "arg IN (point, ...)"
++   * expression.
++   *
++   * <p>If all of the expressions are literals, creates a call {@link Sarg}
++   * literal, "SEARCH(arg, SARG([point0..point0], [point1..point1], ...)";
++   * otherwise creates a disjunction, "arg = point0 OR arg = point1 OR ...". */
++  public RexNode makeIn(RexNode arg, List<? extends RexNode> ranges) {
++    if (areAssignable(arg, ranges)) {
++      final Sarg sarg = toSarg(Comparable.class, ranges, false);
++      if (sarg != null) {
++        final RexNode range0 = ranges.get(0);
++        return makeCall(SqlStdOperatorTable.SEARCH,
++            arg,
++            makeSearchArgumentLiteral(sarg, range0.getType()));
++      }
++    }
++    return RexUtil.composeDisjunction(this, ranges.stream()
++        .map(r -> makeCall(SqlStdOperatorTable.EQUALS, arg, r))
++        .collect(Util.toImmutableList()));
++  }
++
++  /** Returns whether and argument and bounds are have types that are
++   * sufficiently compatible to be converted to a {@link Sarg}. */
++  private boolean areAssignable(RexNode arg, List<? extends RexNode> bounds) {
++    for (RexNode bound : bounds) {
++      if (!SqlTypeUtil.inSameFamily(arg.getType(), bound.getType())
++          && !(arg.getType().isStruct() && bound.getType().isStruct())) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  /** Creates a {@link RexNode} representation a SQL
++   * "arg BETWEEN lower AND upper" expression.
++   *
++   * <p>If the expressions are all literals of compatible type, creates a call
++   * to {@link Sarg} literal, {@code SEARCH(arg, SARG([lower..upper])};
++   * otherwise creates a disjunction, {@code arg >= lower AND arg <= upper}. */
++  public RexNode makeBetween(RexNode arg, RexNode lower, RexNode upper) {
++    final Comparable lowerValue = toComparable(Comparable.class, lower);
++    final Comparable upperValue = toComparable(Comparable.class, upper);
++    if (lowerValue != null
++        && upperValue != null
++        && areAssignable(arg, Arrays.asList(lower, upper))) {
++      final Sarg sarg =
++          Sarg.of(false,
++              ImmutableRangeSet.<Comparable>of(
++                  Range.closed(lowerValue, upperValue)));
++      return makeCall(SqlStdOperatorTable.SEARCH, arg,
++          makeSearchArgumentLiteral(sarg, lower.getType()));
++    }
++    return makeCall(SqlStdOperatorTable.AND,
++        makeCall(SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, arg, lower),
++        makeCall(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, arg, upper));
++  }
++
++  /** Converts a list of expressions to a search argument, or returns null if
++   * not possible. */
++  private static <C extends Comparable<C>> Sarg<C> toSarg(Class<C> clazz,
++      List<? extends RexNode> ranges, boolean containsNull) {
++    if (ranges.isEmpty()) {
++      // Cannot convert an empty list to a Sarg (by this interface, at least)
++      // because we use the type of the first element.
++      return null;
++    }
++    final ImmutableRangeSet.Builder<C> b = ImmutableRangeSet.builder();
++    for (RexNode range : ranges) {
++      final C value = toComparable(clazz, range);
++      if (value == null) {
++        return null;
++      }
++      b.add(Range.singleton(value));
++    }
++    return Sarg.of(containsNull, b.build());
++  }
++
++  private static <C extends Comparable<C>> C toComparable(Class<C> clazz,
++      RexNode point) {
++    switch (point.getKind()) {
++    case LITERAL:
++      final RexLiteral literal = (RexLiteral) point;
++      return literal.getValueAs(clazz);
++
++    case ROW:
++      final RexCall call = (RexCall) point;
++      final ImmutableList.Builder<Comparable> b = ImmutableList.builder();
++      for (RexNode operand : call.operands) {
++        //noinspection unchecked
++        final Comparable value = toComparable(Comparable.class, operand);
++        if (value == null) {
++          return null; // not a constant value
++        }
++        b.add(value);
++      }
++      return clazz.cast(FlatLists.ofComparable(b.build()));
++
++    default:
++      return null; // not a constant value
++    }
++  }
++
+   /**
+    * Creates a copy of an expression, which may have been created using a
+    * different RexBuilder and/or {@link RelDataTypeFactory}, using this
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexCall.java b/core/src/main/java/org/apache/calcite/rex/RexCall.java
+index 107d6e2a1..8d21072fe 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexCall.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexCall.java
+@@ -80,6 +80,7 @@ public class RexCall extends RexNode {
+     this.nodeCount = RexUtil.nodeCount(1, this.operands);
+     assert op.getKind() != null : op;
+     assert op.validRexOperands(operands.size(), Litmus.THROW) : this;
++    assert op.kind != SqlKind.IN || this instanceof RexSubQuery;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+index 4195966ae..a1df8ab99 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.util.ConversionUtil;
+ import org.apache.calcite.util.DateString;
+ import org.apache.calcite.util.Litmus;
+ import org.apache.calcite.util.NlsString;
++import org.apache.calcite.util.Sarg;
+ import org.apache.calcite.util.TimeString;
+ import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+@@ -355,6 +356,8 @@ public class RexLiteral extends RexNode {
+       return (value instanceof NlsString)
+           && (((NlsString) value).getCharset() != null)
+           && (((NlsString) value).getCollation() != null);
++    case SARG:
++      return value instanceof Sarg;
+     case SYMBOL:
+       return value instanceof Enum;
+     case ROW:
+@@ -624,6 +627,10 @@ public class RexLiteral extends RexNode {
+         assert value == null;
+         destination.append("null");
+         break;
++      case SARG:
++        assert value instanceof Sarg;
++        destination.append(value.toString());
++        break;
+       case SYMBOL:
+         assert value instanceof Enum;
+         destination.append("FLAG(");
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+index 5f94eb1a8..28b674bc4 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+@@ -32,15 +32,19 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.util.Bug;
+ import org.apache.calcite.util.Pair;
++import org.apache.calcite.util.RangeSets;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ArrayListMultimap;
+ import com.google.common.collect.BoundType;
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Multimap;
+ import com.google.common.collect.Range;
++import com.google.common.collect.RangeSet;
+ import com.google.common.collect.Sets;
++import com.google.common.collect.TreeRangeSet;
+ 
+ import java.util.ArrayList;
+ import java.util.Collection;
+@@ -291,6 +295,8 @@ public class RexSimplify {
+     case LESS_THAN_OR_EQUAL:
+     case NOT_EQUALS:
+       return simplifyComparison((RexCall) e, unknownAs);
++    case LIKE:
++      return simplifyLike((RexCall) e);
+     case MINUS_PREFIX:
+       return simplifyUnaryMinus((RexCall) e, unknownAs);
+     case PLUS_PREFIX:
+@@ -316,6 +322,16 @@ public class RexSimplify {
+     return rexBuilder.makeCall(e.getType(), e.getOperator(), operands);
+   }
+ 
++  private RexNode simplifyLike(RexCall e) {
++    if (e.operands.get(1) instanceof RexLiteral) {
++      final RexLiteral literal = (RexLiteral) e.operands.get(1);
++      if (literal.getValueAs(String.class).equals("%")) {
++        return rexBuilder.makeLiteral(true);
++      }
++    }
++    return simplifyGenericNode(e);
++  }
++
+   // e must be a comparison (=, >, >=, <, <=, !=)
+   private RexNode simplifyComparison(RexCall e, RexUnknownAs unknownAs) {
+     //noinspection unchecked
+@@ -512,7 +528,7 @@ public class RexSimplify {
+     RexSimplify simplify = this;
+     for (int i = 0; i < terms.size(); i++) {
+       final RexNode t = terms.get(i);
+-      if (!allowedAsPredicateDuringOrSimplification(t)) {
++      if (!simplify.allowedAsPredicateDuringOrSimplification(t)) {
+         continue;
+       }
+       final RexNode t2 = simplify.simplify(t, unknownAs);
+@@ -539,14 +555,7 @@ public class RexSimplify {
+    */
+   private boolean allowedAsPredicateDuringOrSimplification(final RexNode t) {
+     Predicate predicate = Predicate.of(t);
+-    if (predicate == null) {
+-      return false;
+-    }
+-    SqlKind kind = t.getKind();
+-    if (SqlKind.COMPARISON.contains(kind) && t.getType().isNullable()) {
+-      return false;
+-    }
+-    return true;
++    return predicate != null && predicate.allowedInOr(predicates);
+   }
+ 
+   private RexNode simplifyNot(RexCall call, RexUnknownAs unknownAs) {
+@@ -710,7 +719,7 @@ public class RexSimplify {
+     case IS_NOT_FALSE:
+       // x IS TRUE ==> x (if x is not nullable)
+       // x IS NOT FALSE ==> x (if x is not nullable)
+-      if (!a.getType().isNullable()) {
++      if (predicates.isEffectivelyNotNull(a)) {
+         return simplify(a, unknownAs);
+       } else {
+         RexNode newSub =
+@@ -724,7 +733,7 @@ public class RexSimplify {
+     case IS_NOT_TRUE:
+       // x IS NOT TRUE ==> NOT x (if x is not nullable)
+       // x IS FALSE ==> NOT x (if x is not nullable)
+-      if (!a.getType().isNullable()) {
++      if (predicates.isEffectivelyNotNull(a)) {
+         return simplify(rexBuilder.makeCall(SqlStdOperatorTable.NOT, a), unknownAs);
+       }
+       break;
+@@ -1100,7 +1109,7 @@ public class RexSimplify {
+       safeOps.add(SqlKind.IS_DISTINCT_FROM);
+       safeOps.add(SqlKind.IS_NOT_DISTINCT_FROM);
+       safeOps.add(SqlKind.IN);
+-      safeOps.add(SqlKind.NOT_IN);
++      safeOps.add(SqlKind.SEARCH);
+       safeOps.add(SqlKind.OR);
+       safeOps.add(SqlKind.AND);
+       safeOps.add(SqlKind.NOT);
+@@ -1577,48 +1586,12 @@ public class RexSimplify {
+     return RexUtil.composeConjunction(rexBuilder, terms);
+   }
+ 
+-  private RexNode simplifyNotEqual(RexNode e) {
+-    final Comparison comparison = Comparison.of(e);
+-    if (comparison == null) {
+-      return e;
+-    }
+-
+-    for (RexNode node: predicates.pulledUpPredicates) {
+-      final Comparison predicate = Comparison.of(node);
+-      if (predicate == null
+-          || predicate.kind != SqlKind.EQUALS
+-          || !predicate.ref.equals(comparison.ref)) {
+-        continue;
+-      }
+-
+-      // Given x=5, x!=5 can be simplified to 'null and x is null' and x!=3 can
+-      // be simplified to 'null or x is not null'.
+-      RexNode simplified;
+-      if (predicate.literal.equals(comparison.literal)) {
+-        simplified = rexBuilder.makeCall(SqlStdOperatorTable.AND,
+-            rexBuilder.makeNullLiteral(e.getType()),
+-            rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, comparison.ref));
+-      } else {
+-        simplified = rexBuilder.makeCall(SqlStdOperatorTable.OR,
+-            rexBuilder.makeNullLiteral(e.getType()),
+-            rexBuilder.makeCall(SqlStdOperatorTable.IS_NOT_NULL, comparison.ref));
+-      }
+-      return simplify(simplified);
+-    }
+-
+-    return e;
+-  }
+-
+   private <C extends Comparable<C>> RexNode simplifyUsingPredicates(RexNode e,
+       Class<C> clazz) {
+     if (predicates.pulledUpPredicates.isEmpty()) {
+       return e;
+     }
+ 
+-    if (e.getKind() == SqlKind.NOT_EQUALS) {
+-      return simplifyNotEqual(e);
+-    }
+-
+     final Comparison comparison = Comparison.of(e);
+     // Check for comparison with null values
+     if (comparison == null
+@@ -1627,32 +1600,31 @@ public class RexSimplify {
+     }
+ 
+     final C v0 = comparison.literal.getValueAs(clazz);
+-    final Range<C> range = range(comparison.kind, v0);
+-    final Range<C> range2 =
+-        residue(comparison.ref, range, predicates.pulledUpPredicates,
++    final RangeSet<C> rangeSet = rangeSet(comparison.kind, v0);
++    final RangeSet<C> rangeSet2 =
++        residue(comparison.ref, rangeSet, predicates.pulledUpPredicates,
+             clazz);
+-    if (range2 == null) {
++    if (rangeSet2.isEmpty()) {
+       // Term is impossible to satisfy given these predicates
+       return rexBuilder.makeLiteral(false);
+-    } else if (range2.equals(range)) {
++    } else if (rangeSet2.equals(rangeSet)) {
+       // no change
+       return e;
+-    } else if (range2.equals(Range.all())) {
++    } else if (rangeSet2.equals(RangeSets.rangeSetAll())) {
+       // Range is always satisfied given these predicates; but nullability might
+       // be problematic
+       return simplify(
+           rexBuilder.makeCall(SqlStdOperatorTable.IS_NOT_NULL, comparison.ref),
+           RexUnknownAs.UNKNOWN);
+-    } else if (range2.lowerEndpoint().equals(range2.upperEndpoint())) {
+-      if (range2.lowerBoundType() == BoundType.OPEN
+-          || range2.upperBoundType() == BoundType.OPEN) {
+-        // range is a point, but does not include its endpoint, therefore is
+-        // effectively empty
+-        return rexBuilder.makeLiteral(false);
+-      }
++    } else if (rangeSet2.asRanges().size() == 1
++        && Iterables.getOnlyElement(rangeSet2.asRanges()).hasLowerBound()
++        && Iterables.getOnlyElement(rangeSet2.asRanges()).hasUpperBound()
++        && Iterables.getOnlyElement(rangeSet2.asRanges()).lowerEndpoint()
++        .equals(Iterables.getOnlyElement(rangeSet2.asRanges()).upperEndpoint())) {
++      final Range<C> r = Iterables.getOnlyElement(rangeSet2.asRanges());
+       // range is now a point; it's worth simplifying
+       return rexBuilder.makeCall(SqlStdOperatorTable.EQUALS, comparison.ref,
+-          rexBuilder.makeLiteral(range2.lowerEndpoint(),
++          rexBuilder.makeLiteral(r.lowerEndpoint(),
+               comparison.literal.getType(), comparison.literal.getTypeName()));
+     } else {
+       // range has been reduced but it's not worth simplifying
+@@ -1673,12 +1645,13 @@ public class RexSimplify {
+    * <li>{@code residue($0 < 10, [$0 < 20, $0 > 0])} returns {@code $0 < 10}
+    * </ul>
+    */
+-  private <C extends Comparable<C>> Range<C> residue(RexNode ref, Range<C> r0,
+-      List<RexNode> predicates, Class<C> clazz) {
+-    Range<C> result = r0;
++  private <C extends Comparable<C>> RangeSet<C> residue(RexNode ref,
++      RangeSet<C> r0, List<RexNode> predicates, Class<C> clazz) {
++    RangeSet<C> result = r0;
+     for (RexNode predicate : predicates) {
+       switch (predicate.getKind()) {
+       case EQUALS:
++      case NOT_EQUALS:
+       case LESS_THAN:
+       case LESS_THAN_OR_EQUAL:
+       case GREATER_THAN:
+@@ -1688,25 +1661,83 @@ public class RexSimplify {
+             && call.operands.get(1) instanceof RexLiteral) {
+           final RexLiteral literal = (RexLiteral) call.operands.get(1);
+           final C c1 = literal.getValueAs(clazz);
+-          final Range<C> r1 = range(predicate.getKind(), c1);
+-          if (result.encloses(r1)) {
+-            // Given these predicates, term is always satisfied.
+-            // e.g. r0 is "$0 < 10", r1 is "$0 < 5"
+-            result = Range.all();
+-            continue;
++          switch (predicate.getKind()) {
++          case NOT_EQUALS:
++            // We want to intersect result with the range set of everything but
++            // c1. We subtract the point c1 from result, which is equivalent.
++            final Range<C> pointRange = range(SqlKind.EQUALS, c1);
++            final RangeSet<C> notEqualsRangeSet =
++                ImmutableRangeSet.of(pointRange).complement();
++            if (result.enclosesAll(notEqualsRangeSet)) {
++              result = RangeSets.rangeSetAll();
++              continue;
++            }
++            result = RangeSets.minus(result, pointRange);
++            break;
++          default:
++            final Range<C> r1 = range(predicate.getKind(), c1);
++            if (result.encloses(r1)) {
++              // Given these predicates, term is always satisfied.
++              // e.g. r0 is "$0 < 10", r1 is "$0 < 5"
++              result = RangeSets.rangeSetAll();
++              continue;
++            }
++            result = result.subRangeSet(r1);
+           }
+-          if (result.isConnected(r1)) {
+-            result = result.intersection(r1);
+-            continue;
++          if (result.isEmpty()) {
++            break; // short-cut
+           }
+-          // Ranges do not intersect. Return null meaning the empty range.
+-          return null;
+         }
+       }
+     }
+     return result;
+   }
+ 
++  /** Subtracts a range from a range set. */
++  public static <C extends Comparable<C>> RangeSet<C> minus(RangeSet<C> rangeSet,
++      Range<C> range) {
++    final TreeRangeSet<C> mutableRangeSet = TreeRangeSet.create(rangeSet);
++    mutableRangeSet.remove(range);
++    return mutableRangeSet.equals(rangeSet) ? rangeSet
++        : ImmutableRangeSet.copyOf(mutableRangeSet);
++  }
++
++  // TODO
++  public static <C extends Comparable<C>> RangeSet<C> minus0(RangeSet<C> rangeSet,
++      Range<C> range) {
++    ImmutableRangeSet<C> x = ImmutableRangeSet.of(range).complement();
++    final ImmutableRangeSet.Builder<C> builder = ImmutableRangeSet.<C>builder();
++    for (Range<C> r : x.asRanges()) {
++      builder.addAll(rangeSet.subRangeSet(r));
++    }
++    return builder.build();
++  }
++
++  /** Returns the intersection of two range sets.
++   *
++   * <p>For example:
++   * <ul>
++   *   <li>empty intersect empty &rarr; empty
++   *   <li>{1, [3, 5], (9, &inf;)} intersect {1, 3, 5, 7, 9, 11}} &rarr;
++   *   {1, 3, 5, 11}
++   *   <li>all intersect {[3, 5)} &rarr; {[3, 5)}
++   * </ul>
++   *
++   * @param s0 First range set
++   * @param s1 Second range set
++   * @param <C> Value type
++   * @return Intersection of range sets
++   */
++  // TODO
++  private static <C extends Comparable<C>> RangeSet<C> intersect(RangeSet<C> s0,
++      RangeSet<C> s1) {
++    RangeSet<C> s = s0;
++    for (Range<C> range : s1.asRanges()) {
++      s = s.subRangeSet(range);
++    }
++    return s;
++  }
++
+   /** Simplifies OR(x, x) into x, and similar.
+    * The simplified expression returns UNKNOWN values as is (not as FALSE). */
+   @Deprecated // to be removed before 2.0
+@@ -1717,10 +1748,13 @@ public class RexSimplify {
+ 
+   private RexNode simplifyOr(RexCall call, RexUnknownAs unknownAs) {
+     assert call.getKind() == SqlKind.OR;
+-    final List<RexNode> terms = RelOptUtil.disjunctions(call);
++    final List<RexNode> terms0 = RelOptUtil.disjunctions(call);
++    final List<RexNode> terms;
+     if (predicateElimination) {
++      terms = Util.moveToHead(terms0, e -> e.getKind() == SqlKind.IS_NULL);
+       simplifyOrTerms(terms, unknownAs);
+     } else {
++      terms = terms0;
+       simplifyList(terms, unknownAs);
+     }
+     return simplifyOrs(terms, unknownAs);
+@@ -2274,6 +2308,25 @@ public class RexSimplify {
+     }
+   }
+ 
++  private static <C extends Comparable<C>> RangeSet<C> rangeSet(SqlKind comparison,
++      C c) {
++    switch (comparison) {
++    case EQUALS:
++    case LESS_THAN:
++    case LESS_THAN_OR_EQUAL:
++    case GREATER_THAN:
++    case GREATER_THAN_OR_EQUAL:
++      return ImmutableRangeSet.of(range(comparison, c));
++    case NOT_EQUALS:
++      return ImmutableRangeSet.<C>builder()
++          .add(range(SqlKind.LESS_THAN, c))
++          .add(range(SqlKind.GREATER_THAN, c))
++          .build();
++    default:
++      throw new AssertionError();
++    }
++  }
++
+   /** Marker interface for predicates (expressions that evaluate to BOOLEAN). */
+   private interface Predicate {
+     /** Wraps an expression in a Predicate or returns null. */
+@@ -2284,6 +2337,12 @@ public class RexSimplify {
+       }
+       return IsPredicate.of(t);
+     }
++
++    /** Returns whether this predicate can be used while simplifying other OR
++     * operands. */
++    default boolean allowedInOr(RelOptPredicateList predicates) {
++      return true;
++    }
+   }
+ 
+   /** Represents a simple Comparison.
+@@ -2335,6 +2394,11 @@ public class RexSimplify {
+       }
+       return null;
+     }
++
++    @Override public boolean allowedInOr(RelOptPredicateList predicates) {
++      return !ref.getType().isNullable()
++          || predicates.isEffectivelyNotNull(ref);
++    }
+   }
+ 
+   /** Represents an IS Predicate. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index caaa6badf..959bf0a95 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -274,6 +274,12 @@ public enum SqlKind {
+    */
+   NOT_IN("NOT IN"),
+ 
++  /** Variant of {@code IN} for the Druid adapter. */
++  DRUID_IN,
++
++  /** Variant of {@code NOT_IN} for the Druid adapter. */
++  DRUID_NOT_IN,
++
+   /** Less-than operator, "&lt;". */
+   LESS_THAN("<"),
+ 
+@@ -301,6 +307,10 @@ public enum SqlKind {
+   /** {@code IS NOT DISTINCT FROM} operator. */
+   IS_NOT_DISTINCT_FROM,
+ 
++  /** {@code SEARCH} operator. (Analogous to scalar {@code IN}, used only in
++   * RexNode, not SqlNode.) */
++  SEARCH,
++
+   /** Logical "OR" operator. */
+   OR,
+ 
+@@ -349,6 +359,9 @@ public enum SqlKind {
+   /** {@code BETWEEN} operator. */
+   BETWEEN,
+ 
++  /** Variant of {@code BETWEEN} for the Druid adapter. */
++  DRUID_BETWEEN,
++
+   /** {@code CASE} expression. */
+   CASE,
+ 
+@@ -1200,7 +1213,7 @@ public enum SqlKind {
+   /**
+    * Simple binary operators are those operators which expects operands from the same Domain.
+    *
+-   * <p>Example: simple comparisions ({@code =}, {@code <}).
++   * <p>Example: simple comparisons ({@code =}, {@code <}).
+    *
+    * <p>Note: it does not contain {@code IN} because that is defined on D x D^n.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNode.java b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+index 82bad7167..3b2bc0ee8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNode.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+@@ -28,11 +28,13 @@ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ import org.apache.calcite.util.Litmus;
+ import org.apache.calcite.util.Util;
+ 
++import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Set;
+ import java.util.function.UnaryOperator;
++import java.util.stream.Collector;
+ import javax.annotation.Nonnull;
+ 
+ /**
+@@ -350,4 +352,19 @@ public abstract class SqlNode implements Cloneable {
+     }
+     return litmus.succeed();
+   }
++
++  /**
++   * Returns a {@code Collector} that accumulates the input elements into a
++   * {@link SqlNodeList}.
++   *
++   * @param <T> Type of the input elements
++   *
++   * @return a {@code Collector} that collects all the input elements into a
++   * {@link SqlNodeList}, in encounter order
++   */
++  public static <T extends SqlNode> Collector<T, ArrayList<T>, SqlNodeList>
++      toList() {
++    return Collector.of(ArrayList::new, ArrayList::add, Util::combine,
++        list -> new SqlNodeList(list, SqlParserPos.ZERO));
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNodeList.java b/core/src/main/java/org/apache/calcite/sql/SqlNodeList.java
+index f773b61f0..937945d5f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNodeList.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNodeList.java
+@@ -32,6 +32,8 @@ import java.util.List;
+ /**
+  * A <code>SqlNodeList</code> is a list of {@link SqlNode}s. It is also a
+  * {@link SqlNode}, so may appear in a parse tree.
++ *
++ * @see SqlNode#toList()
+  */
+ public class SqlNodeList extends SqlNode implements Iterable<SqlNode> {
+   //~ Static fields/initializers ---------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
+index 859bcf622..2da2a54d8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
+@@ -34,6 +34,7 @@ import org.apache.calcite.sql.type.InferTypes;
+ import org.apache.calcite.sql.type.ReturnTypes;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.util.SqlBasicVisitor;
++import org.apache.calcite.util.Litmus;
+ import org.apache.calcite.util.Util;
+ 
+ import static org.apache.calcite.util.Static.RESOURCE;
+@@ -46,7 +47,7 @@ import static org.apache.calcite.util.Static.RESOURCE;
+  * <blockquote><code>X [NOT] BETWEEN [ASYMMETRIC | SYMMETRIC] Y AND
+  * Z</code></blockquote>
+  *
+- * <p>If the asymmetric/symmeteric keywords are left out ASYMMETRIC is default.
++ * <p>If the asymmetric/symmetric keywords are left out ASYMMETRIC is default.
+  *
+  * <p>This operator is always expanded (into something like <code>Y &lt;= X AND
+  * X &lt;= Z</code>) before being converted into Rex nodes.
+@@ -110,6 +111,10 @@ public class SqlBetweenOperator extends SqlInfixOperator {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean validRexOperands(int count, Litmus litmus) {
++    return litmus.fail("not a rex operator");
++  }
++
+   public boolean isNegated() {
+     return negated;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
+index 0c894f69e..3851a14e5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
+@@ -60,7 +60,8 @@ public class SqlInOperator extends SqlBinaryOperator {
+    */
+   SqlInOperator(SqlKind kind) {
+     this(kind.sql, kind);
+-    assert kind == SqlKind.IN || kind == SqlKind.NOT_IN;
++    assert kind == SqlKind.IN || kind == SqlKind.NOT_IN
++        || kind == SqlKind.DRUID_IN || kind == SqlKind.DRUID_NOT_IN;
+   }
+ 
+   protected SqlInOperator(String name, SqlKind kind) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java
+new file mode 100644
+index 000000000..234783866
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java
+@@ -0,0 +1,59 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.rex.RexCall;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperatorTable;
++import org.apache.calcite.util.Litmus;
++
++/**
++ * Contains internal operators.
++ *
++ * <p>These operators are always created directly, not by looking up a function
++ * or operator by name or syntax, and therefore this class does not implement
++ * interface {@link SqlOperatorTable}.
++ */
++public abstract class SqlInternalOperators {
++  private SqlInternalOperators() {
++  }
++
++  /** An IN operator for Druid.
++   *
++   * <p>Unlike the regular
++   * {@link SqlStdOperatorTable#IN} operator it may
++   * be used in {@link RexCall}. It does not require that
++   * its operands have consistent types. */
++  public static final SqlInOperator DRUID_IN =
++      new SqlInOperator(SqlKind.DRUID_IN);
++
++  /** A NOT IN operator for Druid, analogous to {@link #DRUID_IN}. */
++  public static final SqlInOperator DRUID_NOT_IN =
++      new SqlInOperator(SqlKind.DRUID_NOT_IN);
++
++  /** A BETWEEN operator for Druid, analogous to {@link #DRUID_IN}. */
++  public static final SqlBetweenOperator DRUID_BETWEEN =
++      new SqlBetweenOperator(SqlBetweenOperator.Flag.SYMMETRIC, false) {
++        @Override public SqlKind getKind() {
++          return SqlKind.DRUID_BETWEEN;
++        }
++
++        @Override public boolean validRexOperands(int count, Litmus litmus) {
++          return litmus.succeed();
++        }
++      };
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlSearchOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlSearchOperator.java
+new file mode 100644
+index 000000000..70be808cb
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlSearchOperator.java
+@@ -0,0 +1,28 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlInternalOperator;
++import org.apache.calcite.sql.SqlKind;
++
++/** Operator that tests whether its left operand is included in the range of
++ * values covered by search arguments. */
++class SqlSearchOperator extends SqlInternalOperator {
++  SqlSearchOperator() {
++    super("SEARCH", SqlKind.SEARCH);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 77cff5013..c178607b7 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -402,6 +402,11 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   public static final SqlBinaryOperator NOT_IN =
+       new SqlInOperator(SqlKind.NOT_IN);
+ 
++  /** Operator that tests whether its left operand is included in the range of
++   * values covered by search arguments. */
++  public static final SqlInternalOperator SEARCH =
++      new SqlSearchOperator();
++
+   /**
+    * The <code>&lt; SOME</code> operator (synonymous with
+    * <code>&lt; ANY</code>).
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+index f1df3628b..e3c29d39c 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+@@ -120,7 +120,10 @@ public enum SqlTypeName {
+       SqlTypeFamily.COLUMN_LIST),
+   DYNAMIC_STAR(PrecScale.NO_NO | PrecScale.YES_NO | PrecScale.YES_YES, true,
+       Types.JAVA_OBJECT, SqlTypeFamily.ANY),
+-  GEOMETRY(PrecScale.NO_NO, true, ExtraSqlTypes.GEOMETRY, SqlTypeFamily.GEO);
++  /** Spatial type. Though not standard, it is common to several DBs, so we
++   * do not flag it 'special' (internal). */
++  GEOMETRY(PrecScale.NO_NO, false, ExtraSqlTypes.GEOMETRY, SqlTypeFamily.GEO),
++  SARG(PrecScale.NO_NO, true, Types.OTHER, SqlTypeFamily.ANY);
+ 
+   public static final int MAX_DATETIME_PRECISION = 3;
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+index 312683a85..4018b2299 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+@@ -195,8 +195,8 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+    *   <li>For EQUALS(=) operator: 1. If operands are BOOLEAN and NUMERIC, evaluate
+    *   `1=true` and `0=false` all to be true; 2. If operands are datetime and string,
+    *   do nothing because the SqlToRelConverter already makes the type coercion;</li>
+-   *   <li>For binary comparision [=, &gt;, &gt;=, &lt;, &lt;=]: try to find the common type,
+-   *   i.e. "1 &gt; '1'" will be converted to "1 &gt; 1";</li>
++   *   <li>For binary comparison [=, &gt;, &gt;=, &lt;, &lt;=]: try to find the
++   *   common type, i.e. "1 &gt; '1'" will be converted to "1 &gt; 1";</li>
+    *   <li>For BETWEEN operator, find the common comparison data type of all the operands,
+    *   the common type is deduced from left to right, i.e. for expression "A between B and C",
+    *   finds common comparison type D between A and B
+@@ -220,7 +220,7 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+         // BOOLEAN and literal
+         coerced = booleanEquality(binding, type1, type2) || coerced;
+       }
+-      // Binary comparision operator like: = > >= < <=
++      // Binary comparison operator like: = > >= < <=
+       if (kind.belongsTo(SqlKind.BINARY_COMPARISON)) {
+         final RelDataType commonType = commonTypeForBinaryComparison(type1, type2);
+         if (null != commonType) {
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 96442537e..6ea73e32d 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -581,10 +581,16 @@ public class RelBuilder {
+   }
+ 
+   /** Creates a call to a scalar operator. */
+-  private @Nonnull RexNode call(SqlOperator operator, List<RexNode> operandList) {
++  private @Nonnull RexCall call(SqlOperator operator, List<RexNode> operandList) {
++    switch (operator.getKind()) {
++    case BETWEEN:
++      assert operandList.size() == 3;
++      return (RexCall) between(operandList.get(0), operandList.get(1),
++          operandList.get(2));
++    }
+     final RexBuilder builder = cluster.getRexBuilder();
+     final RelDataType type = builder.deriveReturnType(operator, operandList);
+-    return builder.makeCall(type, operator, operandList);
++    return (RexCall) builder.makeCall(type, operator, operandList);
+   }
+ 
+   /** Creates a call to a scalar operator. */
+@@ -593,6 +599,16 @@ public class RelBuilder {
+     return call(operator, ImmutableList.copyOf(operands));
+   }
+ 
++  /** Creates an IN. */
++  public RexNode in(RexNode arg, RexNode... ranges) {
++    return in(arg, ImmutableList.copyOf(ranges));
++  }
++
++  /** Creates an IN. */
++  public RexNode in(RexNode arg, Iterable<? extends RexNode> ranges) {
++    return getRexBuilder().makeIn(arg, ImmutableList.copyOf(ranges));
++  }
++
+   /** Creates an AND. */
+   public RexNode and(RexNode... operands) {
+     return and(ImmutableList.copyOf(operands));
+@@ -632,6 +648,11 @@ public class RelBuilder {
+     return call(SqlStdOperatorTable.NOT_EQUALS, operand0, operand1);
+   }
+ 
++  /** Creates a {@code BETWEEN}. */
++  public RexNode between(RexNode arg, RexNode lower, RexNode upper) {
++    return getRexBuilder().makeBetween(arg, lower, upper);
++  }
++
+   /** Creates a IS NULL. */
+   public RexNode isNull(RexNode operand) {
+     return call(SqlStdOperatorTable.IS_NULL, operand);
+@@ -1148,7 +1169,7 @@ public class RelBuilder {
+       inputs.add(0, build());
+     }
+ 
+-    final RexNode call = call(operator, ImmutableList.copyOf(operands));
++    final RexCall call = call(operator, ImmutableList.copyOf(operands));
+     final RelNode functionScan =
+         struct.tableFunctionScanFactory.createTableFunctionScan(cluster,
+             inputs, call, null, getColumnMappings(operator));
+diff --git a/core/src/main/java/org/apache/calcite/util/RangeSets.java b/core/src/main/java/org/apache/calcite/util/RangeSets.java
+new file mode 100644
+index 000000000..a65ba998c
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/util/RangeSets.java
+@@ -0,0 +1,348 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.util;
++
++import com.google.common.collect.BoundType;
++import com.google.common.collect.ImmutableRangeSet;
++import com.google.common.collect.Range;
++import com.google.common.collect.RangeSet;
++import com.google.common.collect.TreeRangeSet;
++
++import java.util.Iterator;
++import java.util.function.Function;
++
++/** Utilities for Guava {@link com.google.common.collect.RangeSet}. */
++@SuppressWarnings({"UnstableApiUsage"})
++public class RangeSets {
++  private RangeSets() {}
++
++  @SuppressWarnings("rawtypes")
++  private static final ImmutableRangeSet ALL =
++      ImmutableRangeSet.of().complement();
++
++  /** Subtracts a range from a range set. */
++  public static <C extends Comparable<C>> RangeSet<C> minus(RangeSet<C> rangeSet,
++      Range<C> range) {
++    final TreeRangeSet<C> mutableRangeSet = TreeRangeSet.create(rangeSet);
++    mutableRangeSet.remove(range);
++    return mutableRangeSet.equals(rangeSet) ? rangeSet
++        : ImmutableRangeSet.copyOf(mutableRangeSet);
++  }
++
++  /** Returns the unrestricted range set. */
++  @SuppressWarnings({"rawtypes", "unchecked"})
++  public static <C extends Comparable<C>> RangeSet<C> rangeSetAll() {
++    return (RangeSet) ALL;
++  }
++
++  /** Compares two range sets. */
++  public static <C extends Comparable<C>> int compare(RangeSet<C> s0,
++      RangeSet<C> s1) {
++    final Iterator<Range<C>> i0 = s0.asRanges().iterator();
++    final Iterator<Range<C>> i1 = s1.asRanges().iterator();
++    for (;;) {
++      final boolean h0 = i0.hasNext();
++      final boolean h1 = i1.hasNext();
++      if (!h0 || !h1) {
++        return Boolean.compare(h0, h1);
++      }
++      final Range<C> r0 = i0.next();
++      final Range<C> r1 = i1.next();
++      int c = compare(r0, r1);
++      if (c != 0) {
++        return c;
++      }
++    }
++  }
++
++  /** Compares two ranges. */
++  public static <C extends Comparable<C>> int compare(Range<C> r0,
++      Range<C> r1) {
++    int c = Boolean.compare(r0.hasLowerBound(), r1.hasLowerBound());
++    if (c != 0) {
++      return c;
++    }
++    if (r0.hasLowerBound()) {
++      c = r0.lowerEndpoint().compareTo(r1.lowerEndpoint());
++      if (c != 0) {
++        return c;
++      }
++      c = r0.lowerBoundType().compareTo(r1.lowerBoundType());
++      if (c != 0) {
++        return c;
++      }
++    }
++    c = Boolean.compare(r0.hasUpperBound(), r1.hasUpperBound());
++    if (c != 0) {
++      return -c;
++    }
++    if (r0.hasUpperBound()) {
++      c = r0.upperEndpoint().compareTo(r1.upperEndpoint());
++      if (c != 0) {
++        return c;
++      }
++      c = r0.upperBoundType().compareTo(r1.upperBoundType());
++      if (c != 0) {
++        return c;
++      }
++    }
++    return 0;
++  }
++
++  /** Computes a hash code for a range set.
++   *
++   * <p>This method does not compute the same result as
++   * {@link RangeSet#hashCode}. That is a poor hash code because it is based
++   * upon {@link java.util.Set#hashCode}).
++   *
++   * <p>The algorithm is based on {@link java.util.List#hashCode()},
++   * which is well-defined because {@link RangeSet#asRanges()} is sorted. */
++  public static <C extends Comparable<C>> int hashCode(RangeSet<C> rangeSet) {
++    int h = 1;
++    for (Range<C> r : rangeSet.asRanges()) {
++      h = 31 * h + r.hashCode();
++    }
++    return h;
++  }
++
++  /** Returns whether a range is a point. */
++  public static <C extends Comparable<C>> boolean isPoint(Range<C> range) {
++    return range.hasLowerBound()
++        && range.hasUpperBound()
++        && range.lowerEndpoint().equals(range.upperEndpoint())
++        && !range.isEmpty();
++  }
++
++  /** Returns the number of ranges in a range set that are points.
++   *
++   * <p>If every range in a range set is a point then it can be converted to a
++   * SQL IN list. */
++  public static <C extends Comparable<C>> int countPoints(RangeSet<C> rangeSet) {
++    int n = 0;
++    for (Range<C> range : rangeSet.asRanges()) {
++      if (isPoint(range)) {
++        ++n;
++      }
++    }
++    return n;
++  }
++
++  /** Calls the appropriate handler method for each range in a range set,
++   * creating a new range set from the results. */
++  public static <C extends Comparable<C>, C2 extends Comparable<C2>>
++      RangeSet<C2> map(RangeSet<C> rangeSet, Handler<C, Range<C2>> handler) {
++    final ImmutableRangeSet.Builder<C2> builder = ImmutableRangeSet.builder();
++    rangeSet.asRanges().forEach(range -> builder.add(map(range, handler)));
++    return builder.build();
++  }
++
++  /** Calls the appropriate handler method for the type of range. */
++  public static <C extends Comparable<C>, R> R map(Range<C> range,
++      Handler<C, R> handler) {
++    if (range.hasLowerBound() && range.hasUpperBound()) {
++      final C lower = range.lowerEndpoint();
++      final C upper = range.upperEndpoint();
++      if (range.lowerBoundType() == BoundType.OPEN) {
++        if (range.upperBoundType() == BoundType.OPEN) {
++          return handler.open(lower, upper);
++        } else {
++          return handler.openClosed(lower, upper);
++        }
++      } else {
++        if (range.upperBoundType() == BoundType.OPEN) {
++          return handler.closedOpen(lower, upper);
++        } else {
++          if (lower.equals(upper)) {
++            return handler.singleton(lower);
++          } else {
++            return handler.closed(lower, upper);
++          }
++        }
++      }
++    } else if (range.hasLowerBound()) {
++      final C lower = range.lowerEndpoint();
++      if (range.lowerBoundType() == BoundType.OPEN) {
++        return handler.greaterThan(lower);
++      } else {
++        return handler.atLeast(lower);
++      }
++    } else if (range.hasUpperBound()) {
++      final C upper = range.upperEndpoint();
++      if (range.upperBoundType() == BoundType.OPEN) {
++        return handler.lessThan(upper);
++      } else {
++        return handler.atMost(upper);
++      }
++    } else {
++      return handler.all();
++    }
++  }
++
++  /** Copies a range set. */
++  public static <C extends Comparable<C>, C2 extends Comparable<C2>>
++      RangeSet<C2> copy(RangeSet<C> rangeSet, Function<C, C2> map) {
++    return map(rangeSet, new CopyingHandler<C, C2>() {
++      @Override C2 convert(C c) {
++        return map.apply(c);
++      }
++    });
++  }
++
++  /** Copies a range. */
++  public static <C extends Comparable<C>, C2 extends Comparable<C2>>
++      Range<C2> copy(Range<C> range, Function<C, C2> map) {
++    return map(range, new CopyingHandler<C, C2>() {
++      @Override C2 convert(C c) {
++        return map.apply(c);
++      }
++    });
++  }
++
++  public static <C extends Comparable<C>> void forEach(RangeSet<C> rangeSet,
++      Consumer<C> consumer) {
++    rangeSet.asRanges().forEach(range -> forEach(range, consumer));
++  }
++
++  public static <C extends Comparable<C>> void forEach(Range<C> range,
++      Consumer<C> consumer) {
++    if (range.hasLowerBound() && range.hasUpperBound()) {
++      final C lower = range.lowerEndpoint();
++      final C upper = range.upperEndpoint();
++      if (range.lowerBoundType() == BoundType.OPEN) {
++        if (range.upperBoundType() == BoundType.OPEN) {
++          consumer.open(lower, upper);
++        } else {
++          consumer.openClosed(lower, upper);
++        }
++      } else {
++        if (range.upperBoundType() == BoundType.OPEN) {
++          consumer.closedOpen(lower, upper);
++        } else {
++          if (lower.equals(upper)) {
++            consumer.singleton(lower);
++          } else {
++            consumer.closed(lower, upper);
++          }
++        }
++      }
++    } else if (range.hasLowerBound()) {
++      final C lower = range.lowerEndpoint();
++      if (range.lowerBoundType() == BoundType.OPEN) {
++        consumer.greaterThan(lower);
++      } else {
++        consumer.atLeast(lower);
++      }
++    } else if (range.hasUpperBound()) {
++      final C upper = range.upperEndpoint();
++      if (range.upperBoundType() == BoundType.OPEN) {
++        consumer.lessThan(upper);
++      } else {
++        consumer.atMost(upper);
++      }
++    } else {
++      consumer.all();
++    }
++  }
++
++  /** Deconstructor for {@link Range} values.
++   *
++   * @param <C> Value type
++   * @param <R> Return type
++   *
++   * @see Consumer */
++  public interface Handler<C extends Comparable<C>, R> {
++    R all();
++    R atLeast(C lower);
++    R atMost(C upper);
++    R greaterThan(C lower);
++    R lessThan(C upper);
++    R singleton(C value);
++    R closed(C lower, C upper);
++    R closedOpen(C lower, C upper);
++    R openClosed(C lower, C upper);
++    R open(C lower, C upper);
++  }
++
++  /** Consumer of {@link Range} values.
++   *
++   * @param <C> Value type
++   *
++   * @see Handler */
++  public interface Consumer<C extends Comparable<C>> {
++    void all();
++    void atLeast(C lower);
++    void atMost(C upper);
++    void greaterThan(C lower);
++    void lessThan(C upper);
++    void singleton(C value);
++    void closed(C lower, C upper);
++    void closedOpen(C lower, C upper);
++    void openClosed(C lower, C upper);
++    void open(C lower, C upper);
++  }
++
++  /** Handler that converts a Range into another Range of the same type,
++   * applying a mapping function to the range's bound(s).
++   *
++   * @param <C> Value type
++   * @param <C2> Output value type */
++  private abstract static
++      class CopyingHandler<C extends Comparable<C>, C2 extends Comparable<C2>>
++      implements RangeSets.Handler<C, Range<C2>> {
++    abstract C2 convert(C c);
++
++    @Override public Range<C2> all() {
++      return Range.all();
++    }
++
++    @Override public Range<C2> atLeast(C lower) {
++      return Range.atLeast(convert(lower));
++    }
++
++    @Override public Range<C2> atMost(C upper) {
++      return Range.atMost(convert(upper));
++    }
++
++    @Override public Range<C2> greaterThan(C lower) {
++      return Range.greaterThan(convert(lower));
++    }
++
++    @Override public Range<C2> lessThan(C upper) {
++      return Range.lessThan(convert(upper));
++    }
++
++    @Override public Range<C2> singleton(C value) {
++      return Range.singleton(convert(value));
++    }
++
++    @Override public Range<C2> closed(C lower, C upper) {
++      return Range.closed(convert(lower), convert(upper));
++    }
++
++    @Override public Range<C2> closedOpen(C lower, C upper) {
++      return Range.closedOpen(convert(lower), convert(upper));
++    }
++
++    @Override public Range<C2> openClosed(C lower, C upper) {
++      return Range.openClosed(convert(lower), convert(upper));
++    }
++
++    @Override public Range<C2> open(C lower, C upper) {
++      return Range.open(convert(lower), convert(upper));
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/util/Sarg.java b/core/src/main/java/org/apache/calcite/util/Sarg.java
+new file mode 100644
+index 000000000..eab42a8d6
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/util/Sarg.java
+@@ -0,0 +1,71 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.util;
++
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++
++import com.google.common.collect.ImmutableRangeSet;
++import com.google.common.collect.RangeSet;
++
++/** Set of values (or ranges) that are the target of a search.
++ *
++ * <p>The name is derived from <b>S</b>earch <b>arg</b>ument, an ancient
++ * concept in database implementation; see Access Path Selection in a Relational
++ * Database Management System &mdash; Selinger et al. 1979 or the
++ * "<a href="https://blog.acolyer.org/2016/01/04/access-path-selection/">morning
++ * paper summary</a>.
++ *
++ * @param <C> Value type
++ *
++ * @see SqlStdOperatorTable#SEARCH
++ */
++public class Sarg<C extends Comparable<C>> implements Comparable<Sarg<C>> {
++  public final RangeSet<C> rangeSet;
++  public final boolean containsNull;
++  public final int pointCount;
++
++  private Sarg(ImmutableRangeSet<C> rangeSet, boolean containsNull) {
++    this.rangeSet = rangeSet;
++    this.containsNull = containsNull;
++    this.pointCount = RangeSets.countPoints(rangeSet);
++  }
++
++  /** Creates a search argument. */
++  public static <C extends Comparable<C>> Sarg<C> of(boolean containsNull,
++      RangeSet<C> rangeSet) {
++    return new Sarg<>(ImmutableRangeSet.copyOf(rangeSet), containsNull);
++  }
++
++  @Override public String toString() {
++    return "Sarg(" + rangeSet + (containsNull ? ", null" : "") + ")";
++  }
++
++  @Override public int compareTo(Sarg<C> o) {
++    return RangeSets.compare(rangeSet, o.rangeSet);
++  }
++
++  @Override public int hashCode() {
++    return RangeSets.hashCode(rangeSet) * 31 + (containsNull ? 2 : 3);
++  }
++
++  @Override public boolean equals(Object o) {
++    return o == this
++        || o instanceof Sarg
++        && rangeSet.equals(((Sarg) o).rangeSet)
++        && containsNull == ((Sarg) o).containsNull;
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/util/Util.java b/core/src/main/java/org/apache/calcite/util/Util.java
+index 191934179..5db1e5ea0 100644
+--- a/core/src/main/java/org/apache/calcite/util/Util.java
++++ b/core/src/main/java/org/apache/calcite/util/Util.java
+@@ -2397,14 +2397,24 @@ public class Util {
+    */
+   public static <T> Collector<T, ImmutableList.Builder<T>, ImmutableList<T>>
+       toImmutableList() {
+-    return Collector.of(ImmutableList::builder, ImmutableList.Builder::add,
+-        (t, u) -> {
+-          t.addAll(u.build());
+-          return t;
+-        },
++    return Collector.of(ImmutableList::builder, ImmutableList.Builder::add, Util::combine,
+         ImmutableList.Builder::build);
+   }
+ 
++  /** Combines a second immutable list builder into a first. */
++  public static <E> ImmutableList.Builder<E> combine(
++      ImmutableList.Builder<E> b0, ImmutableList.Builder<E> b1) {
++    b0.addAll(b1.build());
++    return b0;
++  }
++
++  /** Combines a second array list into a first. */
++  public static <E> ArrayList<E> combine(ArrayList<E> list0,
++      ArrayList<E> list1) {
++    list0.addAll(list1);
++    return list0;
++  }
++
+   /** Returns an operator that applies {@code op1} and then {@code op2}.
+    *
+    * <p>As {@link Function#andThen(Function)} but for {@link UnaryOperator}. */
+@@ -2435,6 +2445,45 @@ public class Util {
+     return new FilteringIterator<>(iterator, predicate);
+   }
+ 
++  /** Returns a list with any elements for which the predicate is true moved to
++   * the head of the list. The algorithm does not modify the list, is stable,
++   * and is idempotent. */
++  public static <E> List<E> moveToHead(List<E> terms, Predicate<E> predicate) {
++    if (alreadyAtFront(terms, predicate)) {
++      return terms;
++    }
++    final List<E> newTerms = new ArrayList<>(terms.size());
++    for (E term : terms) {
++      if (predicate.test(term)) {
++        newTerms.add(term);
++      }
++    }
++    for (E term : terms) {
++      if (!predicate.test(term)) {
++        newTerms.add(term);
++      }
++    }
++    return newTerms;
++  }
++
++  /** Returns whether of the elements of a list for which predicate is true
++   * occur before all elements where the predicate is false. (Returns true in
++   * corner cases such as empty list, all true, or all false. */
++  private static <E> boolean alreadyAtFront(List<E> list,
++      Predicate<E> predicate) {
++    boolean prev = true;
++    for (E e : list) {
++      final boolean pass = predicate.test(e);
++      if (pass && !prev) {
++        return false;
++      }
++      prev = pass;
++    }
++    return true;
++  }
++
++
++
+   /** Returns a view of a list, picking the elements of a list with the given
+    * set of ordinals. */
+   public static <E> List<E> select(List<E> list, List<Integer> ordinals) {
+diff --git a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+index 6bba33816..a618b56cf 100644
+--- a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
++++ b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+@@ -268,10 +268,11 @@ class CalciteRemoteDriverTest {
+         .returns(CalciteAssert.checkResultContains("COLUMN_NAME=EMPNO"));
+   }
+ 
+-  @Test void testRemoteTypeInfo() throws Exception {
++  @Test void testRemoteTypeInfo() {
++    // TypeInfo does not include internal types (NULL, SYMBOL, ANY, etc.)
+     CalciteAssert.hr().with(REMOTE_CONNECTION_FACTORY)
+         .metaData(GET_TYPEINFO)
+-        .returns(CalciteAssert.checkResultCount(is(45)));
++        .returns(CalciteAssert.checkResultCount(is(41)));
+   }
+ 
+   @Test void testRemoteTableTypes() throws Exception {
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 8d07aee14..42efc0356 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -1447,22 +1447,18 @@ class RelToSqlConverterTest {
+   @Test void testUnparseIn1() {
+     final Function<RelBuilder, RelNode> relFn = b ->
+         b.scan("EMP")
+-            .filter(
+-                b.call(SqlStdOperatorTable.IN, b.field("DEPTNO"),
+-                    b.literal(21)))
++            .filter(b.in(b.field("DEPTNO"), b.literal(21)))
+             .build();
+     final String expectedSql = "SELECT *\n"
+         + "FROM \"scott\".\"EMP\"\n"
+-        + "WHERE \"DEPTNO\" IN (21)";
++        + "WHERE \"DEPTNO\" = 21";
+     relFn(relFn).ok(expectedSql);
+   }
+ 
+   @Test void testUnparseIn2() {
+     final Function<RelBuilder, RelNode> relFn = b -> b
+         .scan("EMP")
+-        .filter(
+-            b.call(SqlStdOperatorTable.IN, b.field("DEPTNO"),
+-                b.literal(20), b.literal(21)))
++        .filter(b.in(b.field("DEPTNO"), b.literal(20), b.literal(21)))
+         .build();
+     final String expectedSql = "SELECT *\n"
+         + "FROM \"scott\".\"EMP\"\n"
+@@ -1474,7 +1470,7 @@ class RelToSqlConverterTest {
+     final Function<RelBuilder, RelNode> relFn = b ->
+         b.scan("EMP")
+             .filter(
+-                b.call(SqlStdOperatorTable.IN,
++                b.in(
+                     b.call(SqlStdOperatorTable.ROW,
+                         b.field("DEPTNO"), b.field("JOB")),
+                     b.call(SqlStdOperatorTable.ROW, b.literal(1),
+@@ -1482,7 +1478,7 @@ class RelToSqlConverterTest {
+             .build();
+     final String expectedSql = "SELECT *\n"
+         + "FROM \"scott\".\"EMP\"\n"
+-        + "WHERE ROW(\"DEPTNO\", \"JOB\") IN (ROW(1, 'PRESIDENT'))";
++        + "WHERE ROW(\"DEPTNO\", \"JOB\") = ROW(1, 'PRESIDENT')";
+     relFn(relFn).ok(expectedSql);
+   }
+ 
+@@ -1490,11 +1486,11 @@ class RelToSqlConverterTest {
+     final Function<RelBuilder, RelNode> relFn = b ->
+         b.scan("EMP")
+             .filter(
+-                b.call(SqlStdOperatorTable.IN,
++                b.in(
+                     b.call(SqlStdOperatorTable.ROW,
+                         b.field("DEPTNO"), b.field("JOB")),
+                     b.call(SqlStdOperatorTable.ROW, b.literal(1),
+-                b.literal("PRESIDENT")),
++                        b.literal("PRESIDENT")),
+                     b.call(SqlStdOperatorTable.ROW, b.literal(2),
+                         b.literal("PRESIDENT"))))
+             .build();
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexProgramBuilderBase.java b/core/src/test/java/org/apache/calcite/rex/RexProgramBuilderBase.java
+index 11484149f..603554492 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexProgramBuilderBase.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexProgramBuilderBase.java
+@@ -306,6 +306,14 @@ public abstract class RexProgramBuilderBase {
+     return rexBuilder.makeCall(SqlStdOperatorTable.GREATER_THAN, n1, n2);
+   }
+ 
++  protected RexNode like(RexNode ref, RexNode pattern) {
++    return rexBuilder.makeCall(SqlStdOperatorTable.LIKE, ref, pattern);
++  }
++
++  protected RexNode like(RexNode ref, RexNode pattern, RexNode escape) {
++    return rexBuilder.makeCall(SqlStdOperatorTable.LIKE, ref, pattern, escape);
++  }
++
+   protected RexNode plus(RexNode n1, RexNode n2) {
+     return rexBuilder.makeCall(SqlStdOperatorTable.PLUS, n1, n2);
+   }
+@@ -343,14 +351,15 @@ public abstract class RexProgramBuilderBase {
+   }
+ 
+   /**
+-   * Generates {@code x IN (y, z)} expression when called as {@code in(x, y, z)}.
++   * Generates {@code x IN (y, z)} expression when called as
++   * {@code in(x, y, z)}.
++   *
+    * @param node left side of the IN expression
+    * @param nodes nodes in the right side of IN expression
+    * @return IN expression
+    */
+   protected RexNode in(RexNode node, RexNode... nodes) {
+-    return rexBuilder.makeCall(SqlStdOperatorTable.IN,
+-        ImmutableList.<RexNode>builder().add(node).add(nodes).build());
++    return rexBuilder.makeIn(node, ImmutableList.copyOf(nodes));
+   }
+ 
+   // Types
+@@ -463,41 +472,42 @@ public abstract class RexProgramBuilderBase {
+     return rexBuilder.makeNullLiteral(nullable(type));
+   }
+ 
+-  protected RexNode literal(boolean value) {
+-    return rexBuilder.makeLiteral(value, nonNullableBool, false);
++  protected RexLiteral literal(boolean value) {
++    return (RexLiteral) rexBuilder.makeLiteral(value, nonNullableBool, false);
+   }
+ 
+-  protected RexNode literal(Boolean value) {
++  protected RexLiteral literal(Boolean value) {
+     if (value == null) {
+       return rexBuilder.makeNullLiteral(nullableBool);
+     }
+     return literal(value.booleanValue());
+   }
+ 
+-  protected RexNode literal(int value) {
+-    return rexBuilder.makeLiteral(value, nonNullableInt, false);
++  protected RexLiteral literal(int value) {
++    return (RexLiteral) rexBuilder.makeLiteral(value, nonNullableInt, false);
+   }
+ 
+-  protected RexNode literal(BigDecimal value) {
++  protected RexLiteral literal(BigDecimal value) {
+     return rexBuilder.makeExactLiteral(value);
+   }
+ 
+-  protected RexNode literal(BigDecimal value, RelDataType type) {
++  protected RexLiteral literal(BigDecimal value, RelDataType type) {
+     return rexBuilder.makeExactLiteral(value, type);
+   }
+ 
+-  protected RexNode literal(Integer value) {
++  protected RexLiteral literal(Integer value) {
+     if (value == null) {
+       return rexBuilder.makeNullLiteral(nullableInt);
+     }
+     return literal(value.intValue());
+   }
+ 
+-  protected RexNode literal(String value) {
++  protected RexLiteral literal(String value) {
+     if (value == null) {
+       return rexBuilder.makeNullLiteral(nullableVarchar);
+     }
+-    return rexBuilder.makeLiteral(value, nonNullableVarchar, false);
++    return (RexLiteral) rexBuilder.makeLiteral(value, nonNullableVarchar,
++        false);
+   }
+ 
+   // Variables
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+index 5307ac0c7..f7dfee700 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+@@ -36,6 +36,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.DateString;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.NlsString;
++import org.apache.calcite.util.RangeSets;
+ import org.apache.calcite.util.TestUtil;
+ import org.apache.calcite.util.TimeString;
+ import org.apache.calcite.util.TimestampString;
+@@ -44,8 +45,11 @@ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.LinkedHashMultimap;
+ import com.google.common.collect.Multimap;
++import com.google.common.collect.Range;
++import com.google.common.collect.RangeSet;
+ 
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
+@@ -224,21 +228,14 @@ class RexProgramTest extends RexProgramTestBase {
+     // $t2 = $t0 + 1 (i.e. x + 1)
+     final RexNode i0 = rexBuilder.makeInputRef(
+         types.get(0), 0);
+-    final RexLiteral c1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-    final RexLiteral c5 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(5L));
+     RexLocalRef t2 =
+         builder.addExpr(
+             rexBuilder.makeCall(
+                 SqlStdOperatorTable.PLUS,
+-                i0,
+-                c1));
++                i0, literal(1)));
+     // $t3 = 77 (not used)
+-    final RexLiteral c77 =
+-        rexBuilder.makeExactLiteral(
+-            BigDecimal.valueOf(77));
+     RexLocalRef t3 =
+-        builder.addExpr(
+-            c77);
++        builder.addExpr(literal(77));
+     Util.discard(t3);
+     // $t4 = $t0 + $t1 (i.e. x + y)
+     final RexNode i1 = rexBuilder.makeInputRef(
+@@ -270,8 +267,7 @@ class RexProgramTest extends RexProgramTestBase {
+           builder.addExpr(
+               rexBuilder.makeCall(
+                   SqlStdOperatorTable.PLUS,
+-                  i0,
+-                  c1));
++                  i0, literal(1)));
+       // $t5 = $t0 + $tx (i.e. x + (x + 1))
+       t5 =
+           builder.addExpr(
+@@ -314,7 +310,7 @@ class RexProgramTest extends RexProgramTestBase {
+     case 3:
+     case 4:
+       // $t7 = 5
+-      t7 = builder.addExpr(c5);
++      t7 = builder.addExpr(literal(5));
+       // $t8 = $t2 > $t7 (i.e. (x + 1) > 5)
+       t8 = builder.addExpr(gt(t2, t7));
+       // $t9 = true
+@@ -555,9 +551,7 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode gRef = rexBuilder.makeFieldAccess(range, 6);
+     final RexNode hRef = rexBuilder.makeFieldAccess(range, 7);
+ 
+-    final RexLiteral sevenLiteral =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(7));
+-    final RexNode hEqSeven = eq(hRef, sevenLiteral);
++    final RexNode hEqSeven = eq(hRef, literal(7));
+ 
+     checkCnf(aRef, "?0.a");
+     checkCnf(trueLiteral, "true");
+@@ -624,24 +618,17 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode aRef = rexBuilder.makeFieldAccess(range, 3);
+     final RexNode bRef = rexBuilder.makeFieldAccess(range, 4);
+ 
+-    final RexLiteral literal1 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(1));
+-    final RexLiteral literal2 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(2));
+-    final RexLiteral literal3 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(3));
+-
+     checkCnf(
+         or(
+-            and(eq(xRef, literal1),
+-                eq(yRef, literal1),
+-                eq(zRef, literal1)),
+-            and(eq(xRef, literal2),
+-                eq(yRef, literal2),
+-                eq(aRef, literal2)),
+-            and(eq(xRef, literal3),
+-                eq(aRef, literal3),
+-                eq(bRef, literal3))),
++            and(eq(xRef, literal(1)),
++                eq(yRef, literal(1)),
++                eq(zRef, literal(1))),
++            and(eq(xRef, literal(2)),
++                eq(yRef, literal(2)),
++                eq(aRef, literal(2))),
++            and(eq(xRef, literal(3)),
++                eq(aRef, literal(3)),
++                eq(bRef, literal(3)))),
+         "AND("
+             + "OR(=(?0.x, 1), =(?0.x, 2), =(?0.x, 3)), "
+             + "OR(=(?0.x, 1), =(?0.x, 2), =(?0.a, 3)), "
+@@ -686,22 +673,14 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode xRef = rexBuilder.makeFieldAccess(range, 0);
+     final RexNode yRef = rexBuilder.makeFieldAccess(range, 1);
+ 
+-    final RexLiteral literal1 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(1));
+-    final RexLiteral literal2 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(2));
+-    final RexLiteral literal3 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(3));
+-    final RexLiteral literal4 =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(4));
+-
+     // Expression
+     //   OR(=(?0.x, 1), AND(=(?0.x, 2), =(?0.y, 3)))
+     // transformation creates 7 nodes
+     //   AND(OR(=(?0.x, 1), =(?0.x, 2)), OR(=(?0.x, 1), =(?0.y, 3)))
+     // Thus, it is triggered.
+     checkThresholdCnf(
+-        or(eq(xRef, literal1), and(eq(xRef, literal2), eq(yRef, literal3))),
++        or(eq(xRef, literal(1)),
++            and(eq(xRef, literal(2)), eq(yRef, literal(3)))),
+         8, "AND(OR(=(?0.x, 1), =(?0.x, 2)), OR(=(?0.x, 1), =(?0.y, 3)))");
+ 
+     // Expression
+@@ -711,8 +690,8 @@ class RexProgramTest extends RexProgramTestBase {
+     //       OR(=(?0.x, 1), =(?0.x, 2), =(?0.y, 8)))
+     // Thus, it is NOT triggered.
+     checkThresholdCnf(
+-        or(eq(xRef, literal1), eq(xRef, literal2),
+-            and(eq(xRef, literal3), eq(yRef, literal4))),
++        or(eq(xRef, literal(1)), eq(xRef, literal(2)),
++            and(eq(xRef, literal(3)), eq(yRef, literal(4)))),
+                 8, "OR(=(?0.x, 1), =(?0.x, 2), AND(=(?0.x, 3), =(?0.y, 4)))");
+   }
+ 
+@@ -780,9 +759,7 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode gRef = rexBuilder.makeFieldAccess(range, 6);
+     final RexNode hRef = rexBuilder.makeFieldAccess(range, 7);
+ 
+-    final RexLiteral sevenLiteral =
+-        rexBuilder.makeExactLiteral(BigDecimal.valueOf(7));
+-    final RexNode hEqSeven = eq(hRef, sevenLiteral);
++    final RexNode hEqSeven = eq(hRef, literal(7));
+ 
+     // Most of the expressions in testCnf are unaffected by pullFactors.
+     checkPullFactors(
+@@ -855,7 +832,6 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode iRef = rexBuilder.makeFieldAccess(range, 8);
+     final RexNode jRef = rexBuilder.makeFieldAccess(range, 9);
+     final RexNode kRef = rexBuilder.makeFieldAccess(range, 10);
+-    final RexLiteral literal1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+ 
+     // and: remove duplicates
+     checkSimplify(and(aRef, bRef, aRef), "AND(?0.a, ?0.b)");
+@@ -912,7 +888,8 @@ class RexProgramTest extends RexProgramTestBase {
+ 
+     // case: always same value
+     checkSimplify(
+-        case_(aRef, literal1, bRef, literal1, cRef, literal1, dRef, literal1, literal1), "1");
++        case_(aRef, literal(1), bRef, literal(1), cRef, literal(1), dRef,
++            literal(1), literal(1)), "1");
+ 
+     // case: trailing false and null, no simplification
+     checkSimplify3(
+@@ -951,69 +928,69 @@ class RexProgramTest extends RexProgramTestBase {
+         "true");
+ 
+     // condition, and the inverse - nothing to do due to null values
+-    checkSimplify2(and(le(hRef, literal1), gt(hRef, literal1)),
++    checkSimplify2(and(le(hRef, literal(1)), gt(hRef, literal(1))),
+         "AND(<=(?0.h, 1), >(?0.h, 1))",
+         "false");
+ 
+-    checkSimplify2(and(le(hRef, literal1), ge(hRef, literal1)),
++    checkSimplify2(and(le(hRef, literal(1)), ge(hRef, literal(1))),
+         "AND(<=(?0.h, 1), >=(?0.h, 1))",
+         "=(?0.h, 1)");
+ 
+-    checkSimplify2(and(lt(hRef, literal1), eq(hRef, literal1), ge(hRef, literal1)),
++    checkSimplify2(and(lt(hRef, literal(1)), eq(hRef, literal(1)), ge(hRef, literal(1))),
+         "AND(<(?0.h, 1), =(?0.h, 1), >=(?0.h, 1))",
+         "false");
+ 
+-    checkSimplify(and(lt(hRef, literal1), or(falseLiteral, falseLiteral)),
++    checkSimplify(and(lt(hRef, literal(1)), or(falseLiteral, falseLiteral)),
+         "false");
+-    checkSimplify(and(lt(hRef, literal1), or(falseLiteral, gt(jRef, kRef))),
++    checkSimplify(and(lt(hRef, literal(1)), or(falseLiteral, gt(jRef, kRef))),
+         "AND(<(?0.h, 1), >(?0.j, ?0.k))");
+-    checkSimplify(or(lt(hRef, literal1), and(trueLiteral, trueLiteral)),
++    checkSimplify(or(lt(hRef, literal(1)), and(trueLiteral, trueLiteral)),
+         "true");
+     checkSimplify(
+-        or(lt(hRef, literal1),
++        or(lt(hRef, literal(1)),
+             and(trueLiteral, or(trueLiteral, falseLiteral))),
+         "true");
+     checkSimplify(
+-        or(lt(hRef, literal1),
++        or(lt(hRef, literal(1)),
+             and(trueLiteral, and(trueLiteral, falseLiteral))),
+         "<(?0.h, 1)");
+     checkSimplify(
+-        or(lt(hRef, literal1),
++        or(lt(hRef, literal(1)),
+             and(trueLiteral, or(falseLiteral, falseLiteral))),
+         "<(?0.h, 1)");
+ 
+     // "x = x" simplifies to "x is not null"
+-    checkSimplify(eq(literal1, literal1), "true");
++    checkSimplify(eq(literal(1), literal(1)), "true");
+     checkSimplify(eq(hRef, hRef), "true");
+     checkSimplify3(eq(iRef, iRef), "OR(null, IS NOT NULL(?0.i))", "IS NOT NULL(?0.i)", "true");
+     checkSimplifyUnchanged(eq(iRef, hRef));
+ 
+     // "x <= x" simplifies to "x is not null"
+-    checkSimplify(le(literal1, literal1), "true");
++    checkSimplify(le(literal(1), literal(1)), "true");
+     checkSimplify(le(hRef, hRef), "true");
+     checkSimplify3(le(iRef, iRef), "OR(null, IS NOT NULL(?0.i))", "IS NOT NULL(?0.i)", "true");
+     checkSimplifyUnchanged(le(iRef, hRef));
+ 
+     // "x >= x" simplifies to "x is not null"
+-    checkSimplify(ge(literal1, literal1), "true");
++    checkSimplify(ge(literal(1), literal(1)), "true");
+     checkSimplify(ge(hRef, hRef), "true");
+     checkSimplify3(ge(iRef, iRef), "OR(null, IS NOT NULL(?0.i))", "IS NOT NULL(?0.i)", "true");
+     checkSimplifyUnchanged(ge(iRef, hRef));
+ 
+-    // "x != x" simplifies to "false"
+-    checkSimplify(ne(literal1, literal1), "false");
++    // "x <> x" simplifies to "false"
++    checkSimplify(ne(literal(1), literal(1)), "false");
+     checkSimplify(ne(hRef, hRef), "false");
+     checkSimplify3(ne(iRef, iRef), "AND(null, IS NULL(?0.i))", "false", "IS NULL(?0.i)");
+     checkSimplifyUnchanged(ne(iRef, hRef));
+ 
+     // "x < x" simplifies to "false"
+-    checkSimplify(lt(literal1, literal1), "false");
++    checkSimplify(lt(literal(1), literal(1)), "false");
+     checkSimplify(lt(hRef, hRef), "false");
+     checkSimplify3(lt(iRef, iRef), "AND(null, IS NULL(?0.i))", "false", "IS NULL(?0.i)");
+     checkSimplifyUnchanged(lt(iRef, hRef));
+ 
+     // "x > x" simplifies to "false"
+-    checkSimplify(gt(literal1, literal1), "false");
++    checkSimplify(gt(literal(1), literal(1)), "false");
+     checkSimplify(gt(hRef, hRef), "false");
+     checkSimplify3(gt(iRef, iRef), "AND(null, IS NULL(?0.i))", "false", "IS NULL(?0.i)");
+     checkSimplifyUnchanged(gt(iRef, hRef));
+@@ -1085,24 +1062,22 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode dRef = rexBuilder.makeFieldAccess(range, 3);
+     final RexNode eRef = rexBuilder.makeFieldAccess(range, 4);
+     final RexNode fRef = rexBuilder.makeFieldAccess(range, 5);
+-    final RexLiteral literal1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-    final RexLiteral literal5 = rexBuilder.makeExactLiteral(new BigDecimal(5));
+-    final RexLiteral literal10 = rexBuilder.makeExactLiteral(BigDecimal.TEN);
+ 
+     // condition, and the inverse
+-    checkSimplifyFilter(and(le(aRef, literal1), gt(aRef, literal1)),
++    checkSimplifyFilter(and(le(aRef, literal(1)), gt(aRef, literal(1))),
+         "false");
+ 
+-    checkSimplifyFilter(and(le(aRef, literal1), ge(aRef, literal1)),
++    checkSimplifyFilter(and(le(aRef, literal(1)), ge(aRef, literal(1))),
+         "=(?0.a, 1)");
+ 
+-    checkSimplifyFilter(and(lt(aRef, literal1), eq(aRef, literal1), ge(aRef, literal1)),
++    checkSimplifyFilter(
++        and(lt(aRef, literal(1)), eq(aRef, literal(1)), ge(aRef, literal(1))),
+         "false");
+ 
+     // simplify equals boolean
+     final ImmutableList<RexNode> args =
+-        ImmutableList.of(eq(eq(aRef, literal1), trueLiteral),
+-            eq(bRef, literal1));
++        ImmutableList.of(eq(eq(aRef, literal(1)), trueLiteral),
++            eq(bRef, literal(1)));
+     checkSimplifyFilter(and(args),
+         "AND(=(?0.a, 1), =(?0.b, 1))");
+ 
+@@ -1114,7 +1089,7 @@ class RexProgramTest extends RexProgramTestBase {
+ 
+     // "a = 1 and a = 10" is always false
+     final ImmutableList<RexNode> args2 =
+-        ImmutableList.of(eq(aRef, literal1), eq(aRef, literal10));
++        ImmutableList.of(eq(aRef, literal(1)), eq(aRef, literal(10)));
+     checkSimplifyFilter(and(args2), "false");
+ 
+     assertThat(simplify
+@@ -1122,20 +1097,20 @@ class RexProgramTest extends RexProgramTestBase {
+         nullValue());
+ 
+     // equality on constants, can remove the equality on the variables
+-    checkSimplifyFilter(and(eq(aRef, literal1), eq(bRef, literal1), eq(aRef, bRef)),
++    checkSimplifyFilter(and(eq(aRef, literal(1)), eq(bRef, literal(1)), eq(aRef, bRef)),
+         "AND(=(?0.a, 1), =(?0.b, 1))");
+ 
+     // condition not satisfiable
+-    checkSimplifyFilter(and(eq(aRef, literal1), eq(bRef, literal10), eq(aRef, bRef)),
++    checkSimplifyFilter(and(eq(aRef, literal(1)), eq(bRef, literal(10)), eq(aRef, bRef)),
+         "false");
+ 
+     // condition not satisfiable
+-    checkSimplifyFilter(and(gt(aRef, literal10), ge(bRef, literal1), lt(aRef, literal10)),
++    checkSimplifyFilter(and(gt(aRef, literal(10)), ge(bRef, literal(1)), lt(aRef, literal(10))),
+         "false");
+ 
+     // one "and" containing three "or"s
+     checkSimplifyFilter(
+-        or(gt(aRef, literal10), gt(bRef, literal1), gt(aRef, literal10)),
++        or(gt(aRef, literal(10)), gt(bRef, literal(1)), gt(aRef, literal(10))),
+         "OR(>(?0.a, 10), >(?0.b, 1))");
+ 
+     // case: trailing false and null, remove
+@@ -1145,36 +1120,36 @@ class RexProgramTest extends RexProgramTestBase {
+         "OR(?0.c, ?0.d)");
+ 
+     // condition with null value for range
+-    checkSimplifyFilter(and(gt(aRef, nullBool), ge(bRef, literal1)), "false");
++    checkSimplifyFilter(and(gt(aRef, nullBool), ge(bRef, literal(1))), "false");
+ 
+     // condition "1 < a && 5 < x" yields "5 < x"
+     checkSimplifyFilter(
+-        and(lt(literal1, aRef), lt(literal5, aRef)),
++        and(lt(literal(1), aRef), lt(literal(5), aRef)),
+         RelOptPredicateList.EMPTY,
+         "<(5, ?0.a)");
+ 
+     // condition "1 < a && a < 5" is unchanged
+     checkSimplifyFilter(
+-        and(lt(literal1, aRef), lt(aRef, literal5)),
++        and(lt(literal(1), aRef), lt(aRef, literal(5))),
+         RelOptPredicateList.EMPTY,
+         "AND(<(1, ?0.a), <(?0.a, 5))");
+ 
+     // condition "1 > a && 5 > x" yields "1 > a"
+     checkSimplifyFilter(
+-        and(gt(literal1, aRef), gt(literal5, aRef)),
++        and(gt(literal(1), aRef), gt(literal(5), aRef)),
+         RelOptPredicateList.EMPTY,
+         ">(1, ?0.a)");
+ 
+     // condition "1 > a && a > 5" yields false
+     checkSimplifyFilter(
+-        and(gt(literal1, aRef), gt(aRef, literal5)),
++        and(gt(literal(1), aRef), gt(aRef, literal(5))),
+         RelOptPredicateList.EMPTY,
+         "false");
+ 
+     // range with no predicates;
+     // condition "a > 1 && a < 10 && a < 5" yields "a < 1 && a < 5"
+     checkSimplifyFilter(
+-        and(gt(aRef, literal1), lt(aRef, literal10), lt(aRef, literal5)),
++        and(gt(aRef, literal(1)), lt(aRef, literal(10)), lt(aRef, literal(5))),
+         RelOptPredicateList.EMPTY,
+         "AND(>(?0.a, 1), <(?0.a, 5))");
+ 
+@@ -1182,9 +1157,9 @@ class RexProgramTest extends RexProgramTestBase {
+     // with pre-condition "a > 5"
+     // yields "false"
+     checkSimplifyFilter(
+-        and(gt(aRef, literal1), lt(aRef, literal10), lt(aRef, literal5)),
++        and(gt(aRef, literal(1)), lt(aRef, literal(10)), lt(aRef, literal(5))),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(gt(aRef, literal5))),
++            ImmutableList.of(gt(aRef, literal(5)))),
+         "false");
+ 
+     // condition "a > 1 && a < 10 && a <= 5"
+@@ -1192,66 +1167,66 @@ class RexProgramTest extends RexProgramTestBase {
+     // yields "a = 5"
+     // "a <= 5" would also be correct, just a little less concise.
+     checkSimplifyFilter(
+-        and(gt(aRef, literal1), lt(aRef, literal10), le(aRef, literal5)),
++        and(gt(aRef, literal(1)), lt(aRef, literal(10)), le(aRef, literal(5))),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(ge(aRef, literal5))),
++            ImmutableList.of(ge(aRef, literal(5)))),
+         "=(?0.a, 5)");
+ 
+     // condition "a > 1 && a < 10 && a < 5"
+     // with pre-condition "b < 10 && a > 5"
+     // yields "a > 1 and a < 5"
+     checkSimplifyFilter(
+-        and(gt(aRef, literal1), lt(aRef, literal10), lt(aRef, literal5)),
++        and(gt(aRef, literal(1)), lt(aRef, literal(10)), lt(aRef, literal(5))),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(lt(bRef, literal10), ge(aRef, literal1))),
++            ImmutableList.of(lt(bRef, literal(10)), ge(aRef, literal(1)))),
+         "AND(>(?0.a, 1), <(?0.a, 5))");
+ 
+     // condition "a > 1"
+     // with pre-condition "b < 10 && a > 5"
+     // yields "true"
+-    checkSimplifyFilter(gt(aRef, literal1),
++    checkSimplifyFilter(gt(aRef, literal(1)),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(lt(bRef, literal10), gt(aRef, literal5))),
++            ImmutableList.of(lt(bRef, literal(10)), gt(aRef, literal(5)))),
+         "true");
+ 
+     // condition "a < 1"
+     // with pre-condition "b < 10 && a > 5"
+     // yields "false"
+-    checkSimplifyFilter(lt(aRef, literal1),
++    checkSimplifyFilter(lt(aRef, literal(1)),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(lt(bRef, literal10), gt(aRef, literal5))),
++            ImmutableList.of(lt(bRef, literal(10)), gt(aRef, literal(5)))),
+         "false");
+ 
+     // condition "a > 5"
+     // with pre-condition "b < 10 && a >= 5"
+     // yields "a > 5"
+-    checkSimplifyFilter(gt(aRef, literal5),
++    checkSimplifyFilter(gt(aRef, literal(5)),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(lt(bRef, literal10), ge(aRef, literal5))),
++            ImmutableList.of(lt(bRef, literal(10)), ge(aRef, literal(5)))),
+         ">(?0.a, 5)");
+ 
+     // condition "a > 5"
+     // with pre-condition "a <= 5"
+     // yields "false"
+-    checkSimplifyFilter(gt(aRef, literal5),
++    checkSimplifyFilter(gt(aRef, literal(5)),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(le(aRef, literal5))),
++            ImmutableList.of(le(aRef, literal(5)))),
+         "false");
+ 
+     // condition "a > 5"
+     // with pre-condition "a <= 5 and b <= 5"
+     // yields "false"
+-    checkSimplifyFilter(gt(aRef, literal5),
++    checkSimplifyFilter(gt(aRef, literal(5)),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(le(aRef, literal5), le(bRef, literal5))),
++            ImmutableList.of(le(aRef, literal(5)), le(bRef, literal(5)))),
+         "false");
+ 
+     // condition "a > 5 or b > 5"
+     // with pre-condition "a <= 5 and b <= 5"
+     // should yield "false" but yields "a = 5 or b = 5"
+-    checkSimplifyFilter(or(gt(aRef, literal5), gt(bRef, literal5)),
++    checkSimplifyFilter(or(gt(aRef, literal(5)), gt(bRef, literal(5))),
+         RelOptPredicateList.of(rexBuilder,
+-            ImmutableList.of(le(aRef, literal5), le(bRef, literal5))),
++            ImmutableList.of(le(aRef, literal(5)), le(bRef, literal(5)))),
+         "false");
+   }
+ 
+@@ -1313,46 +1288,43 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexDynamicParam range = rexBuilder.makeDynamicParam(rowType, 0);
+     final RexNode aRef = rexBuilder.makeFieldAccess(range, 0);
+     final RexNode bRef = rexBuilder.makeFieldAccess(range, 1);
+-    final RexLiteral literal1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-    final RexLiteral literal5 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(5));
+-    final RexLiteral literal10 = rexBuilder.makeExactLiteral(BigDecimal.TEN);
+ 
+     checkSimplifyFilter(
+         or(
+-            or(eq(aRef, literal1),
+-                eq(aRef, literal1)),
+-            eq(aRef, literal1)),
++            or(eq(aRef, literal(1)),
++                eq(aRef, literal(1))),
++            eq(aRef, literal(1))),
+         "=(?0.a, 1)");
+ 
+     checkSimplifyFilter(
+         or(
+-            and(eq(aRef, literal1),
+-                eq(aRef, literal1)),
+-            and(eq(aRef, literal10),
+-                eq(aRef, literal1))),
++            and(eq(aRef, literal(1)),
++                eq(aRef, literal(1))),
++            and(eq(aRef, literal(10)),
++                eq(aRef, literal(1)))),
+         "=(?0.a, 1)");
+ 
+     checkSimplifyFilter(
+         and(
+-            eq(aRef, literal1),
+-            or(eq(aRef, literal1),
+-                eq(aRef, literal10))),
++            eq(aRef, literal(1)),
++            or(eq(aRef, literal(1)),
++                eq(aRef, literal(10)))),
+         "=(?0.a, 1)");
+     checkSimplifyFilter(
+         and(
+-            or(eq(aRef, literal1),
+-                eq(aRef, literal10)),
+-            eq(aRef, literal1)),
++            or(eq(aRef, literal(1)),
++                eq(aRef, literal(10))),
++            eq(aRef, literal(1))),
+         "=(?0.a, 1)");
+ 
+     checkSimplifyFilter(
+-        and(gt(aRef, literal10),
+-            gt(aRef, literal1)),
++        and(gt(aRef, literal(10)),
++            gt(aRef, literal(1))),
+         ">(?0.a, 10)");
+ 
+     checkSimplifyFilter(
+-        and(gt(aRef, literal1),
+-            gt(aRef, literal10)),
++        and(gt(aRef, literal(1)),
++            gt(aRef, literal(10))),
+         ">(?0.a, 10)");
+ 
+     // "null AND NOT(null OR x)" => "null AND NOT(x)"
+@@ -1374,6 +1346,44 @@ class RexProgramTest extends RexProgramTestBase {
+         "false");
+   }
+ 
++  @SuppressWarnings("UnstableApiUsage")
++  @Test void testRangeSetMinus() {
++    final RangeSet<Integer> setNone = ImmutableRangeSet.of();
++    final RangeSet<Integer> setAll = setNone.complement();
++    final RangeSet<Integer> setGt2 = ImmutableRangeSet.of(Range.greaterThan(2));
++    final RangeSet<Integer> setGt1 = ImmutableRangeSet.of(Range.greaterThan(1));
++    final RangeSet<Integer> setGe1 = ImmutableRangeSet.of(Range.atLeast(1));
++    final RangeSet<Integer> setGt0 = ImmutableRangeSet.of(Range.greaterThan(0));
++    final RangeSet<Integer> setComplex =
++        ImmutableRangeSet.<Integer>builder()
++            .add(Range.closed(0, 2))
++            .add(Range.singleton(3))
++            .add(Range.greaterThan(5))
++            .build();
++    assertThat(setComplex.toString(), is("[[0‥2], [3‥3], (5‥+∞)]"));
++
++    assertThat(RangeSets.minus(setAll, Range.singleton(1)).toString(),
++        is("[(-∞‥1), (1‥+∞)]"));
++    assertThat(RangeSets.minus(setNone, Range.singleton(1)), is(setNone));
++    assertThat(RangeSets.minus(setGt2, Range.singleton(1)), is(setGt2));
++    assertThat(RangeSets.minus(setGt1, Range.singleton(1)), is(setGt1));
++    assertThat(RangeSets.minus(setGe1, Range.singleton(1)), is(setGt1));
++    assertThat(RangeSets.minus(setGt0, Range.singleton(1)).toString(),
++        is("[(0‥1), (1‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(1)).toString(),
++        is("[[0‥1), (1‥2], [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(2)).toString(),
++        is("[[0‥2), [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(3)).toString(),
++        is("[[0‥2], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.open(2, 3)).toString(),
++        is("[[0‥2], [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.closed(2, 3)).toString(),
++        is("[[0‥2), (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.closed(2, 7)).toString(),
++        is("[[0‥2), (7‥+∞)]"));
++  }
++
+   @Test void testSimplifyOrTerms() {
+     final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
+     final RelDataType rowType = typeFactory.builder()
+@@ -1390,27 +1400,82 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexLiteral literal2 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(2));
+     final RexLiteral literal3 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(3));
+     final RexLiteral literal4 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(4));
++    final RexLiteral literal5 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(5));
+ 
+-    // "a != 1 or a = 1" ==> "true"
++    // "a <> 1 or a = 1" ==> "true"
+     checkSimplifyFilter(
+         or(ne(aRef, literal1),
+             eq(aRef, literal1)),
+         "true");
+ 
+-    // TODO: make this simplify to "true"
++    // "a = 1 or a <> 1" ==> "true"
+     checkSimplifyFilter(
+         or(eq(aRef, literal1),
+             ne(aRef, literal1)),
+-        "OR(=(?0.a, 1), <>(?0.a, 1))");
++        "true");
+ 
+-    // "b != 1 or b = 1" cannot be simplified, because b might be null
++    // "a = 1 or a <> 2" could (and should) be simplified to "a <> 2"
++    // but can't do that right now
++    checkSimplifyFilter(
++        or(eq(aRef, literal1),
++            ne(aRef, literal2)),
++        "OR(=(?0.a, 1), <>(?0.a, 2))");
++
++    // "(a >= 1 and a <= 3) or a <> 2", or equivalently
++    // "a between 1 and 3 or a <> 2" ==> "true"
++    checkSimplifyFilter(
++        or(
++            and(ge(aRef, literal1),
++                le(aRef, literal3)),
++            ne(aRef, literal2)),
++        "true");
++
++    // "(a >= 1 and a <= 3) or a < 4" ==> "a < 4"
++    checkSimplifyFilter(
++        or(
++            and(ge(aRef, literal1),
++                le(aRef, literal3)),
++            lt(aRef, literal4)),
++        "<(?0.a, 4)");
++
++    // "(a >= 1 and a <= 2) or (a >= 4 and a <= 5) or a <> 3" ==> "a <> 3"
++    checkSimplifyFilter(
++        or(
++            and(ge(aRef, literal1),
++                le(aRef, literal2)),
++            and(ge(aRef, literal4),
++                le(aRef, literal5)),
++            ne(aRef, literal3)),
++        "<>(?0.a, 3)");
++
++    // "(a >= 1 and a <= 2) or (a >= 4 and a <= 5) or a <> 4" ==> "true"
++    checkSimplifyFilter(
++        or(
++            and(ge(aRef, literal1),
++                le(aRef, literal2)),
++            and(ge(aRef, literal4),
++                le(aRef, literal5)),
++            ne(aRef, literal4)),
++        "true");
++
++    // "(a >= 1 and a <= 2) or (a > 4 and a <= 5) or a <> 4" ==> "a <> 4"
++    checkSimplifyFilter(
++        or(
++            and(ge(aRef, literal1),
++                le(aRef, literal2)),
++            and(gt(aRef, literal4),
++                le(aRef, literal5)),
++            ne(aRef, literal4)),
++        "<>(?0.a, 4)");
++
++    // "b <> 1 or b = 1" cannot be simplified, because b might be null
+     final RexNode neOrEq =
+-        or(ne(bRef, literal1),
+-            eq(bRef, literal1));
++        or(ne(bRef, literal(1)),
++            eq(bRef, literal(1)));
+     checkSimplifyFilter(neOrEq, "OR(<>(?0.b, 1), =(?0.b, 1))");
+ 
+     // Careful of the excluded middle!
+-    // We cannot simplify "b != 1 or b = 1" to "true" because if b is null, the
++    // We cannot simplify "b <> 1 or b = 1" to "true" because if b is null, the
+     // result is unknown.
+     // TODO: "b is not unknown" would be the best simplification.
+     final RexNode simplified =
+@@ -1436,27 +1501,57 @@ class RexProgramTest extends RexProgramTestBase {
+             isNull(bRef)),
+         "true");
+ 
+-    // "b is not null or c is null" unchanged
++    // "b is null b > 1 or b <= 1" ==> "true"
++    checkSimplifyFilter(
++        or(isNull(bRef),
++            gt(bRef, literal(1)),
++            le(bRef, literal(1))),
++        "true");
++
++    // "b > 1 or b <= 1 or b is null" ==> "true"
++    checkSimplifyFilter(
++        or(gt(bRef, literal(1)),
++            le(bRef, literal(1)),
++            isNull(bRef)),
++        "true");
++
++    // "b <= 1 or b > 1 or b is null" ==> "true"
++    checkSimplifyFilter(
++        or(le(bRef, literal(1)),
++            gt(bRef, literal(1)),
++            isNull(bRef)),
++        "true");
++
++    // "b < 2 or b > 0 or b is null" ==> "true"
++    checkSimplifyFilter(
++        or(lt(bRef, literal(2)),
++            gt(bRef, literal(0)),
++            isNull(bRef)),
++        "true");
++
++    // "b is not null or c is null" unchanged,
++    // but "c is null" is moved to front
+     checkSimplifyFilter(
+         or(isNotNull(bRef),
+             isNull(cRef)),
+-        "OR(IS NOT NULL(?0.b), IS NULL(?0.c))");
++        "OR(IS NULL(?0.c), IS NOT NULL(?0.b))");
+ 
+-    // "b is null or b is not false" unchanged
++    // "b is null or b is not false" => "b is null or b"
++    // (because after the first term we know that b cannot be null)
+     checkSimplifyFilter(
+         or(isNull(bRef),
+             isNotFalse(bRef)),
+-        "OR(IS NULL(?0.b), IS NOT FALSE(?0.b))");
++        "OR(IS NULL(?0.b), ?0.b)");
+ 
+     // multiple predicates are handled correctly
+     checkSimplifyFilter(
+         and(
+-            or(eq(bRef, literal1),
+-                eq(bRef, literal2)),
+-            eq(bRef, literal2),
+-            eq(aRef, literal3),
+-            or(eq(aRef, literal3),
+-                eq(aRef, literal4))),
++            or(eq(bRef, literal(1)),
++                eq(bRef, literal(2))),
++            eq(bRef, literal(2)),
++            eq(aRef, literal(3)),
++            or(eq(aRef, literal(3)),
++                eq(aRef, literal(4)))),
+         "AND(=(?0.b, 2), =(?0.a, 3))");
+ 
+     checkSimplify3(
+@@ -1500,11 +1595,9 @@ class RexProgramTest extends RexProgramTestBase {
+ 
+     final RexDynamicParam range = rexBuilder.makeDynamicParam(rowType, 0);
+     final RexNode aRef = rexBuilder.makeFieldAccess(range, 0);
+-    final RexLiteral literal1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-
+ 
+     checkSimplify2(
+-        and(eq(aRef, literal1),
++        and(eq(aRef, literal(1)),
+             nullInt),
+         "AND(=(?0.a, 1), null:INTEGER)",
+         "false");
+@@ -1521,13 +1614,13 @@ class RexProgramTest extends RexProgramTestBase {
+ 
+     checkSimplify3(
+         and(nullBool,
+-            eq(aRef, literal1)),
++            eq(aRef, literal(1))),
+         "AND(null, =(?0.a, 1))",
+         "false",
+         "=(?0.a, 1)");
+ 
+     checkSimplify3(
+-        or(eq(aRef, literal1),
++        or(eq(aRef, literal(1)),
+             nullBool),
+         "OR(=(?0.a, 1), null)",
+         "=(?0.a, 1)",
+@@ -1592,7 +1685,7 @@ class RexProgramTest extends RexProgramTestBase {
+     assertThat("The case should be nonNullable", caseNode.getType().isNullable(), is(false));
+     assertThat("Expected a nonNullable type", result.getType().isNullable(), is(false));
+     assertThat(result.getType().getSqlTypeName(), is(SqlTypeName.BOOLEAN));
+-    assertThat(result.getOperator(), is((SqlOperator) SqlStdOperatorTable.IS_TRUE));
++    assertThat(result.getOperator(), is(SqlStdOperatorTable.IS_TRUE));
+     assertThat(result.getOperands().get(0), is(condition));
+   }
+ 
+@@ -1770,13 +1863,12 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexInputRef i1 = rexBuilder.makeInputRef(intNullableType, 1);
+     final RexInputRef i2 = rexBuilder.makeInputRef(intType, 2);
+     final RexInputRef i3 = rexBuilder.makeInputRef(intType, 3);
+-    final RexLiteral one = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+     final RexLiteral null_ = rexBuilder.makeNullLiteral(intType);
+     checkSimplify(isNotNull(lt(i0, i1)),
+         "AND(IS NOT NULL($0), IS NOT NULL($1))");
+     checkSimplify(isNotNull(lt(i0, i2)), "IS NOT NULL($0)");
+     checkSimplify(isNotNull(lt(i2, i3)), "true");
+-    checkSimplify(isNotNull(lt(i0, one)), "IS NOT NULL($0)");
++    checkSimplify(isNotNull(lt(i0, literal(1))), "IS NOT NULL($0)");
+     checkSimplify(isNotNull(lt(i0, null_)), "false");
+     // test simplify operand of case when expression
+     checkSimplify(
+@@ -1933,7 +2025,6 @@ class RexProgramTest extends RexProgramTestBase {
+ 
+   @Test void testSimplifyCastLiteral2() {
+     final RexLiteral literalAbc = rexBuilder.makeLiteral("abc");
+-    final RexLiteral literalOne = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+     final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
+     final RelDataType varcharType =
+         typeFactory.createSqlType(SqlTypeName.VARCHAR, 10);
+@@ -1943,17 +2034,17 @@ class RexProgramTest extends RexProgramTestBase {
+     final RelDataType timestampType =
+         typeFactory.createSqlType(SqlTypeName.TIMESTAMP);
+     checkSimplifyUnchanged(cast(literalAbc, intType));
+-    checkSimplifyUnchanged(cast(literalOne, intType));
++    checkSimplifyUnchanged(cast(literal(1), intType));
+     checkSimplifyUnchanged(cast(literalAbc, varcharType));
+-    checkSimplify(cast(literalOne, varcharType), "'1':VARCHAR(10)");
++    checkSimplify(cast(literal(1), varcharType), "'1':VARCHAR(10)");
+     checkSimplifyUnchanged(cast(literalAbc, booleanType));
+-    checkSimplify(cast(literalOne, booleanType),
++    checkSimplify(cast(literal(1), booleanType),
+         "false"); // different from Hive
+     checkSimplifyUnchanged(cast(literalAbc, dateType));
+-    checkSimplify(cast(literalOne, dateType),
++    checkSimplify(cast(literal(1), dateType),
+         "1970-01-02"); // different from Hive
+     checkSimplifyUnchanged(cast(literalAbc, timestampType));
+-    checkSimplify(cast(literalOne, timestampType),
++    checkSimplify(cast(literal(1), timestampType),
+         "1970-01-01 00:00:00"); // different from Hive
+   }
+ 
+@@ -2058,10 +2149,8 @@ class RexProgramTest extends RexProgramTestBase {
+   @Test void testSimplifyLiterals() {
+     final RexLiteral literalAbc = rexBuilder.makeLiteral("abc");
+     final RexLiteral literalDef = rexBuilder.makeLiteral("def");
+-
+-    final RexLiteral literalZero = rexBuilder.makeExactLiteral(BigDecimal.ZERO);
+-    final RexLiteral literalOne = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-    final RexLiteral literalOneDotZero = rexBuilder.makeExactLiteral(new BigDecimal(1.0));
++    final RexLiteral literalOneDotZero =
++        rexBuilder.makeExactLiteral(new BigDecimal(1D));
+ 
+     // Check string comparison
+     checkSimplify(eq(literalAbc, literalAbc), "true");
+@@ -2082,48 +2171,48 @@ class RexProgramTest extends RexProgramTestBase {
+     checkSimplify(le(literalDef, literalDef), "true");
+ 
+     // Check whole number comparison
+-    checkSimplify(eq(literalZero, literalOne), "false");
+-    checkSimplify(eq(literalOne, literalZero), "false");
+-    checkSimplify(ne(literalZero, literalOne), "true");
+-    checkSimplify(ne(literalOne, literalZero), "true");
+-    checkSimplify(gt(literalZero, literalOne), "false");
+-    checkSimplify(gt(literalOne, literalZero), "true");
+-    checkSimplify(gt(literalOne, literalOne), "false");
+-    checkSimplify(ge(literalZero, literalOne), "false");
+-    checkSimplify(ge(literalOne, literalZero), "true");
+-    checkSimplify(ge(literalOne, literalOne), "true");
+-    checkSimplify(lt(literalZero, literalOne), "true");
+-    checkSimplify(lt(literalOne, literalZero), "false");
+-    checkSimplify(lt(literalOne, literalOne), "false");
+-    checkSimplify(le(literalZero, literalOne), "true");
+-    checkSimplify(le(literalOne, literalZero), "false");
+-    checkSimplify(le(literalOne, literalOne), "true");
++    checkSimplify(eq(literal(0), literal(1)), "false");
++    checkSimplify(eq(literal(1), literal(0)), "false");
++    checkSimplify(ne(literal(0), literal(1)), "true");
++    checkSimplify(ne(literal(1), literal(0)), "true");
++    checkSimplify(gt(literal(0), literal(1)), "false");
++    checkSimplify(gt(literal(1), literal(0)), "true");
++    checkSimplify(gt(literal(1), literal(1)), "false");
++    checkSimplify(ge(literal(0), literal(1)), "false");
++    checkSimplify(ge(literal(1), literal(0)), "true");
++    checkSimplify(ge(literal(1), literal(1)), "true");
++    checkSimplify(lt(literal(0), literal(1)), "true");
++    checkSimplify(lt(literal(1), literal(0)), "false");
++    checkSimplify(lt(literal(1), literal(1)), "false");
++    checkSimplify(le(literal(0), literal(1)), "true");
++    checkSimplify(le(literal(1), literal(0)), "false");
++    checkSimplify(le(literal(1), literal(1)), "true");
+ 
+     // Check decimal equality comparison
+-    checkSimplify(eq(literalOne, literalOneDotZero), "true");
+-    checkSimplify(eq(literalOneDotZero, literalOne), "true");
+-    checkSimplify(ne(literalOne, literalOneDotZero), "false");
+-    checkSimplify(ne(literalOneDotZero, literalOne), "false");
++    checkSimplify(eq(literal(1), literalOneDotZero), "true");
++    checkSimplify(eq(literalOneDotZero, literal(1)), "true");
++    checkSimplify(ne(literal(1), literalOneDotZero), "false");
++    checkSimplify(ne(literalOneDotZero, literal(1)), "false");
+ 
+     // Check different types shouldn't change simplification
+-    checkSimplifyUnchanged(eq(literalZero, literalAbc));
+-    checkSimplifyUnchanged(eq(literalAbc, literalZero));
+-    checkSimplifyUnchanged(ne(literalZero, literalAbc));
+-    checkSimplifyUnchanged(ne(literalAbc, literalZero));
+-    checkSimplifyUnchanged(gt(literalZero, literalAbc));
+-    checkSimplifyUnchanged(gt(literalAbc, literalZero));
+-    checkSimplifyUnchanged(ge(literalZero, literalAbc));
+-    checkSimplifyUnchanged(ge(literalAbc, literalZero));
+-    checkSimplifyUnchanged(lt(literalZero, literalAbc));
+-    checkSimplifyUnchanged(lt(literalAbc, literalZero));
+-    checkSimplifyUnchanged(le(literalZero, literalAbc));
+-    checkSimplifyUnchanged(le(literalAbc, literalZero));
++    checkSimplifyUnchanged(eq(literal(0), literalAbc));
++    checkSimplifyUnchanged(eq(literalAbc, literal(0)));
++    checkSimplifyUnchanged(ne(literal(0), literalAbc));
++    checkSimplifyUnchanged(ne(literalAbc, literal(0)));
++    checkSimplifyUnchanged(gt(literal(0), literalAbc));
++    checkSimplifyUnchanged(gt(literalAbc, literal(0)));
++    checkSimplifyUnchanged(ge(literal(0), literalAbc));
++    checkSimplifyUnchanged(ge(literalAbc, literal(0)));
++    checkSimplifyUnchanged(lt(literal(0), literalAbc));
++    checkSimplifyUnchanged(lt(literalAbc, literal(0)));
++    checkSimplifyUnchanged(le(literal(0), literalAbc));
++    checkSimplifyUnchanged(le(literalAbc, literal(0)));
+   }
+ 
+   /** Unit test for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2421">[CALCITE-2421]
+    * to-be-filled </a>. */
+-  @Test void testSelfComparisions() {
++  @Test void testSelfComparisons() {
+     checkSimplify3(and(eq(vInt(), vInt()), eq(vInt(1), vInt(1))),
+         "AND(OR(null, IS NOT NULL(?0.int0)), OR(null, IS NOT NULL(?0.int1)))",
+         "AND(IS NOT NULL(?0.int0), IS NOT NULL(?0.int1))",
+@@ -2134,7 +2223,7 @@ class RexProgramTest extends RexProgramTestBase {
+         "AND(IS NULL(?0.int0), IS NULL(?0.int1))");
+   }
+ 
+-  @Test void testBooleanComparisions() {
++  @Test void testBooleanComparisons() {
+     checkSimplify(eq(vBool(), trueLiteral), "?0.bool0");
+     checkSimplify(ge(vBool(), trueLiteral), "?0.bool0");
+     checkSimplify(ne(vBool(), trueLiteral), "NOT(?0.bool0)");
+@@ -2222,13 +2311,11 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode eRef = rexBuilder.makeFieldAccess(range, 4);
+     final RexNode fRef = rexBuilder.makeFieldAccess(range, 5);
+     final RexNode gRef = rexBuilder.makeFieldAccess(range, 6);
+-    final RexLiteral literal1 = rexBuilder.makeExactLiteral(BigDecimal.ONE);
+-    final RexLiteral literal2 = rexBuilder.makeExactLiteral(BigDecimal.valueOf(2));
+ 
+     final ImmutableMap<RexNode, RexNode> map =
+         RexUtil.predicateConstants(RexNode.class, rexBuilder,
+             ImmutableList.of(eq(aRef, bRef),
+-                eq(cRef, literal1),
++                eq(cRef, literal(1)),
+                 eq(cRef, aRef),
+                 eq(dRef, eRef)));
+     assertThat(getString(map),
+@@ -2238,16 +2325,16 @@ class RexProgramTest extends RexProgramTestBase {
+     final RexNode ref0 = rexBuilder.makeInputRef(rowType, 0);
+     final ImmutableMap<RexNode, RexNode> map2 =
+         RexUtil.predicateConstants(RexNode.class, rexBuilder,
+-            ImmutableList.of(eq(ref0, literal1),
+-                eq(ref0, literal2)));
++            ImmutableList.of(eq(ref0, literal(1)),
++                eq(ref0, literal(2))));
+     assertThat(getString(map2), is("{}"));
+ 
+     // Contradictory constraints on field accesses SHOULD yield no constants
+     // but currently there's a bug
+     final ImmutableMap<RexNode, RexNode> map3 =
+         RexUtil.predicateConstants(RexNode.class, rexBuilder,
+-            ImmutableList.of(eq(aRef, literal1),
+-                eq(aRef, literal2)));
++            ImmutableList.of(eq(aRef, literal(1)),
++                eq(aRef, literal(2))));
+     assertThat(getString(map3), is("{1=?0.a, 2=?0.a}"));
+ 
+     // Different precision and scale in decimal
+@@ -2274,7 +2361,8 @@ class RexProgramTest extends RexProgramTestBase {
+     final ImmutableMap<RexNode, RexNode> map6 =
+         RexUtil.predicateConstants(RexNode.class, rexBuilder,
+             ImmutableList.of(
+-                eq(cast(eRef, typeFactory.createSqlType(SqlTypeName.INTEGER)), literal1)));
++                eq(cast(eRef, typeFactory.createSqlType(SqlTypeName.INTEGER)),
++                    literal(1))));
+     assertThat(
+         getString(map6), is("{1=CAST(?0.e):INTEGER NOT NULL, CAST(?0.e):INTEGER NOT NULL=1}"));
+ 
+@@ -2282,7 +2370,8 @@ class RexProgramTest extends RexProgramTestBase {
+     final ImmutableMap<RexNode, RexNode> map7 =
+         RexUtil.predicateConstants(RexNode.class, rexBuilder,
+             ImmutableList.of(
+-                eq(cast(aRef, typeFactory.createSqlType(SqlTypeName.BIGINT)), literal1)));
++                eq(cast(aRef, typeFactory.createSqlType(SqlTypeName.BIGINT)),
++                    literal(1))));
+     assertThat(getString(map7), is("{1=CAST(?0.a):BIGINT NOT NULL, ?0.a=1}"));
+   }
+ 
+@@ -2575,7 +2664,15 @@ class RexProgramTest extends RexProgramTestBase {
+    * Computing digest of IN expressions leads to Exceptions</a>. */
+   @Test void testInDigest() {
+     RexNode e = in(vInt(), literal(1), literal(2));
+-    assertThat(e.toString(), is("IN(?0.int0, 1, 2)"));
++    assertThat(e.toString(), is("SEARCH(?0.int0, Sarg([[1‥1], [2‥2]]))"));
++  }
++
++  /** Tests that {@link #in} does not generate SEARCH if any of the arguments
++   * are not literals. */
++  @Test void testInDigest2() {
++    RexNode e = in(vInt(0), literal(1), plus(literal(2), vInt(1)));
++    assertThat(e.toString(),
++        is("OR(=(?0.int0, 1), =(?0.int0, +(2, ?0.int1)))"));
+   }
+ 
+   /** Unit test for
+@@ -2642,17 +2739,28 @@ class RexProgramTest extends RexProgramTestBase {
+   }
+ 
+   @Test void testSimplifyNotEqual() {
+-    RexNode ref = input(tInt(), 0);
++    final RexNode ref = input(tInt(), 0);
+     RelOptPredicateList relOptPredicateList = RelOptPredicateList.of(rexBuilder,
+         ImmutableList.of(eq(ref, literal(9))));
+     checkSimplifyFilter(ne(ref, literal(9)), relOptPredicateList, "false");
+     checkSimplifyFilter(ne(ref, literal(5)), relOptPredicateList, "true");
+ 
+-    ref = input(tInt(true), 0);
+-    checkSimplifyFilter(ne(ref, literal(9)), relOptPredicateList,
+-        "AND(null, IS NULL($0))");
+-    checkSimplifyFilter(ne(ref, literal(5)), relOptPredicateList,
+-        "OR(null, IS NOT NULL($0))");
++    final RexNode refNullable = input(tInt(true), 0);
++    checkSimplifyFilter(ne(refNullable, literal(9)), relOptPredicateList,
++        "false");
++    checkSimplifyFilter(ne(refNullable, literal(5)), relOptPredicateList,
++        "IS NOT NULL($0)");
++  }
++
++  /** Tests
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4094">[CALCITE-4094]
++   * RexSimplify should simplify more always true OR expressions</a>. */
++  @Test void testSimplifyLike() {
++    final RexNode ref = input(tVarchar(true, 10), 0);
++    checkSimplify(like(ref, literal("%")), "true");
++    checkSimplify(like(ref, literal("%"), literal("#")), "true");
++    checkSimplifyUnchanged(like(ref, literal("%A")));
++    checkSimplifyUnchanged(like(ref, literal("%A"), literal("#")));
+   }
+ 
+   @Test void testSimplifyNonDeterministicFunction() {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index fa80fd6ea..797df785d 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -3539,16 +3539,62 @@ public class RelBuilderTest {
+ 
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-3747">[CALCITE-3747]
+-   * Constructing BETWEEN with RelBuilder throws class cast exception</a>. */
++   * Constructing BETWEEN with RelBuilder throws class cast exception</a>.
++   *
++   * <p>BETWEEN is no longer allowed in RexCall. 'a BETWEEN b AND c' is expanded
++   * 'a >= b AND a <= c', whether created via
++   * {@link RelBuilder#call(SqlOperator, RexNode...)} or
++   * {@link RelBuilder#between(RexNode, RexNode, RexNode)}.*/
+   @Test void testCallBetweenOperator() {
+-    final RelBuilder builder = RelBuilder.create(config().build());
+-    final RexNode call = builder.scan("EMP")
+-        .call(
+-            SqlStdOperatorTable.BETWEEN,
++    final RelBuilder builder = RelBuilder.create(config().build()).scan("EMP");
++
++    final String expected = "SEARCH($0, Sarg([[1‥5]]))";
++    final RexNode call =
++        builder.call(SqlStdOperatorTable.BETWEEN,
+             builder.field("EMPNO"),
+             builder.literal(1),
+             builder.literal(5));
+-    assertThat(call.toString(), is("BETWEEN ASYMMETRIC($0, 1, 5)"));
++    assertThat(call.toString(), is(expected));
++
++    final RexNode call2 =
++        builder.between(builder.field("EMPNO"),
++            builder.literal(1),
++            builder.literal(5));
++    assertThat(call2.toString(), is(expected));
++
++    final RelNode root = builder.filter(call2).build();
++    final String expectedRel = ""
++        + "LogicalFilter(condition=[SEARCH($0, Sarg([[1‥5]]))])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(root, hasTree(expectedRel));
++
++    // Consecutive filters are not merged. (For now, anyway.)
++    builder.push(root)
++        .filter(
++            builder.not(
++                builder.equals(builder.field("EMPNO"), builder.literal(3))),
++            builder.equals(builder.field("DEPTNO"), builder.literal(10)));
++    final RelNode root2 = builder.build();
++    final String expectedRel2 = ""
++        + "LogicalFilter(condition=[AND(<>($0, 3), =($7, 10))])\n"
++        + "  LogicalFilter(condition=[SEARCH($0, Sarg([[1‥5]]))])\n"
++        + "    LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(root2, hasTree(expectedRel2));
++
++    // The conditions in one filter are simplified.
++    builder.scan("EMP")
++        .filter(
++            builder.between(builder.field("EMPNO"),
++                builder.literal(1),
++                builder.literal(5)),
++            builder.not(
++                builder.equals(builder.field("EMPNO"), builder.literal(3))),
++            builder.equals(builder.field("DEPTNO"), builder.literal(10)));
++    final RelNode root3 = builder.build();
++    final String expectedRel3 = ""
++        + "LogicalFilter(condition=[AND(SEARCH($0, Sarg([[1‥5]])), <>($0, 3), =($7, 10))])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(root3, hasTree(expectedRel3));
+   }
+ 
+   /** Test case for
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 44124a616..5b6aa2195 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -1859,8 +1859,8 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+ 
+   @Test void testTableFunctionTumbleWithOffset() {
+     final String sql = "select *\n"
+-        + "from table(tumble(table Shipments, descriptor(rowtime), INTERVAL '10' MINUTE, \n"
+-        + "INTERVAL '1' MINUTE))";
++        + "from table(tumble(table Shipments, descriptor(rowtime),\n"
++        + "  INTERVAL '10' MINUTE, INTERVAL '1' MINUTE))";
+     sql(sql).ok();
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/util/RangeSetTest.java b/core/src/test/java/org/apache/calcite/util/RangeSetTest.java
+new file mode 100644
+index 000000000..bc6f08144
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/util/RangeSetTest.java
+@@ -0,0 +1,377 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.util;
++
++import org.apache.calcite.linq4j.Ord;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableRangeSet;
++import com.google.common.collect.Iterables;
++import com.google.common.collect.Range;
++import com.google.common.collect.RangeSet;
++import com.google.common.collect.TreeRangeSet;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++import static org.hamcrest.CoreMatchers.is;
++import static org.hamcrest.MatcherAssert.assertThat;
++
++/**
++ * Unit test for {@link RangeSets} and other utilities relating to Guava
++ * {@link Range} and {@link RangeSet}.
++ */
++@SuppressWarnings("UnstableApiUsage")
++class RangeSetTest {
++  /** Tests {@link RangeSets#minus(RangeSet, Range)}. */
++  @SuppressWarnings("UnstableApiUsage")
++  @Test void testRangeSetMinus() {
++    final RangeSet<Integer> setNone = ImmutableRangeSet.of();
++    final RangeSet<Integer> setAll = setNone.complement();
++    final RangeSet<Integer> setGt2 = ImmutableRangeSet.of(Range.greaterThan(2));
++    final RangeSet<Integer> setGt1 = ImmutableRangeSet.of(Range.greaterThan(1));
++    final RangeSet<Integer> setGe1 = ImmutableRangeSet.of(Range.atLeast(1));
++    final RangeSet<Integer> setGt0 = ImmutableRangeSet.of(Range.greaterThan(0));
++    final RangeSet<Integer> setComplex =
++        ImmutableRangeSet.<Integer>builder()
++            .add(Range.closed(0, 2))
++            .add(Range.singleton(3))
++            .add(Range.greaterThan(5))
++            .build();
++    assertThat(setComplex.toString(), is("[[0‥2], [3‥3], (5‥+∞)]"));
++
++    assertThat(RangeSets.minus(setAll, Range.singleton(1)).toString(),
++        is("[(-∞‥1), (1‥+∞)]"));
++    assertThat(RangeSets.minus(setNone, Range.singleton(1)), is(setNone));
++    assertThat(RangeSets.minus(setGt2, Range.singleton(1)), is(setGt2));
++    assertThat(RangeSets.minus(setGt1, Range.singleton(1)), is(setGt1));
++    assertThat(RangeSets.minus(setGe1, Range.singleton(1)), is(setGt1));
++    assertThat(RangeSets.minus(setGt0, Range.singleton(1)).toString(),
++        is("[(0‥1), (1‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(1)).toString(),
++        is("[[0‥1), (1‥2], [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(2)).toString(),
++        is("[[0‥2), [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.singleton(3)).toString(),
++        is("[[0‥2], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.open(2, 3)).toString(),
++        is("[[0‥2], [3‥3], (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.closed(2, 3)).toString(),
++        is("[[0‥2), (5‥+∞)]"));
++    assertThat(RangeSets.minus(setComplex, Range.closed(2, 7)).toString(),
++        is("[[0‥2), (7‥+∞)]"));
++  }
++
++  /** Tests {@link RangeSets#isPoint(Range)}. */
++  @Test void testRangeSetIsPoint() {
++    assertThat(RangeSets.isPoint(Range.singleton(0)), is(true));
++    assertThat(RangeSets.isPoint(Range.closed(0, 0)), is(true));
++    assertThat(RangeSets.isPoint(Range.closed(0, 1)), is(false));
++    assertThat(RangeSets.isPoint(Range.openClosed(0, 1)), is(false));
++
++    // The integer range '0 > x and x < 2' contains only one valid integer
++    // but it is not a point.
++    assertThat(RangeSets.isPoint(Range.open(0, 2)), is(false));
++
++    assertThat(RangeSets.isPoint(Range.lessThan(0)), is(false));
++    assertThat(RangeSets.isPoint(Range.atMost(0)), is(false));
++    assertThat(RangeSets.isPoint(Range.greaterThan(0)), is(false));
++    assertThat(RangeSets.isPoint(Range.atLeast(0)), is(false));
++  }
++
++  /** Tests {@link RangeSets#countPoints(RangeSet)}. */
++  @Test void testRangeCountPoints() {
++    final Fixture f = new Fixture();
++    assertThat(RangeSets.countPoints(f.empty), is(0));
++    assertThat(RangeSets.countPoints(f.zeroRangeSet), is(1));
++    assertThat(RangeSets.countPoints(f.rangeSet), is(1));
++    final ImmutableRangeSet<Integer> set =
++        ImmutableRangeSet.<Integer>builder()
++            .add(Range.singleton(0))
++            .add(Range.open(1, 2))
++            .add(Range.singleton(3))
++            .add(Range.atLeast(4)).build();
++    assertThat(RangeSets.countPoints(set), is(2));
++    final ImmutableRangeSet<Integer> set2 =
++        ImmutableRangeSet.<Integer>builder()
++            .add(Range.open(1, 2))
++            .add(Range.atLeast(4)).build();
++    assertThat(RangeSets.countPoints(set2), is(0));
++  }
++
++  /** Tests {@link RangeSets#map} and {@link RangeSets#forEach}. */
++  @Test void testRangeMap() {
++    final StringBuilder b = new StringBuilder();
++    final RangeSets.Handler<Integer, StringBuilder> h =
++        new RangeSets.Handler<Integer, StringBuilder>() {
++          @Override public StringBuilder all() {
++            return b.append("all()");
++          }
++
++          @Override public StringBuilder atLeast(Integer lower) {
++            return b.append("atLeast(").append(lower).append(")");
++          }
++
++          @Override public StringBuilder atMost(Integer upper) {
++            return b.append("atMost(").append(upper).append(")");
++          }
++
++          @Override public StringBuilder greaterThan(Integer lower) {
++            return b.append("greaterThan(").append(lower).append(")");
++          }
++
++          @Override public StringBuilder lessThan(Integer upper) {
++            return b.append("lessThan(").append(upper).append(")");
++          }
++
++          @Override public StringBuilder singleton(Integer value) {
++            return b.append("singleton(").append(value).append(")");
++          }
++
++          @Override public StringBuilder closed(Integer lower, Integer upper) {
++            return b.append("closed(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public StringBuilder closedOpen(Integer lower, Integer upper) {
++            return b.append("closedOpen(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public StringBuilder openClosed(Integer lower, Integer upper) {
++            return b.append("openClosed(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public StringBuilder open(Integer lower, Integer upper) {
++            return b.append("open(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++        };
++    final RangeSets.Consumer<Integer> c =
++        new RangeSets.Consumer<Integer>() {
++          @Override public void all() {
++            b.append("all()");
++          }
++
++          @Override public void atLeast(Integer lower) {
++            b.append("atLeast(").append(lower).append(")");
++          }
++
++          @Override public void atMost(Integer upper) {
++            b.append("atMost(").append(upper).append(")");
++          }
++
++          @Override public void greaterThan(Integer lower) {
++            b.append("greaterThan(").append(lower).append(")");
++          }
++
++          @Override public void lessThan(Integer upper) {
++            b.append("lessThan(").append(upper).append(")");
++          }
++
++          @Override public void singleton(Integer value) {
++            b.append("singleton(").append(value).append(")");
++          }
++
++          @Override public void closed(Integer lower, Integer upper) {
++            b.append("closed(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public void closedOpen(Integer lower, Integer upper) {
++            b.append("closedOpen(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public void openClosed(Integer lower, Integer upper) {
++            b.append("openClosed(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++
++          @Override public void open(Integer lower, Integer upper) {
++            b.append("open(").append(lower).append(", ")
++                .append(upper).append(")");
++          }
++        };
++    final Fixture f = new Fixture();
++    for (Range<Integer> range : f.ranges) {
++      RangeSets.map(range, h);
++    }
++    assertThat(b.toString(), is(f.rangesString));
++
++    b.setLength(0);
++    for (Range<Integer> range : f.ranges) {
++      RangeSets.forEach(range, c);
++    }
++    assertThat(b.toString(), is(f.rangesString));
++
++    // Use a smaller set of ranges that does not overlap
++    b.setLength(0);
++    for (Range<Integer> range : f.disjointRanges) {
++      RangeSets.forEach(range, c);
++    }
++    assertThat(b.toString(), is(f.disjointRangesString));
++
++    // For a RangeSet consisting of disjointRanges the effect is the same,
++    // but the ranges are sorted.
++    b.setLength(0);
++    RangeSets.forEach(f.rangeSet, c);
++    assertThat(b.toString(), is(f.disjointRangesSortedString));
++  }
++
++  /** Tests that {@link RangeSets#hashCode(RangeSet)} returns the same result
++   * as the hashCode of a list of the same ranges. */
++  @Test void testRangeSetHashCode() {
++    final Fixture f = new Fixture();
++    final int h = new ArrayList<>(f.rangeSet.asRanges()).hashCode();
++    assertThat(RangeSets.hashCode(f.rangeSet), is(h));
++    assertThat(RangeSets.hashCode(f.treeRangeSet), is(h));
++
++    assertThat(RangeSets.hashCode(ImmutableRangeSet.<Integer>of()),
++        is(ImmutableList.of().hashCode()));
++  }
++
++  /** Tests {@link RangeSets#compare(Range, Range)}. */
++  @Test void testRangeCompare() {
++    final Fixture f = new Fixture();
++    Ord.forEach(f.sortedRanges, (r0, i) ->
++        Ord.forEach(f.sortedRanges, (r1, j) -> {
++          final String reason = "compare " + r0 + " to " + r1;
++          assertThat(reason, RangeSets.compare(r0, r1),
++              is(Integer.compare(i, j)));
++        }));
++  }
++
++  /** Tests {@link RangeSets#compare(RangeSet, RangeSet)}. */
++  @Test void testRangeSetCompare() {
++    final Fixture f = new Fixture();
++    assertThat(RangeSets.compare(f.rangeSet, f.treeRangeSet), is(0));
++    assertThat(RangeSets.compare(f.rangeSet, f.rangeSet), is(0));
++    assertThat(RangeSets.compare(f.treeRangeSet, f.rangeSet), is(0));
++
++    // empty range set collates before everything
++    assertThat(RangeSets.compare(f.empty, f.treeRangeSet), is(-1));
++    assertThat(RangeSets.compare(f.treeRangeSet, f.empty), is(1));
++    assertThat(RangeSets.compare(f.empty, f.zeroRangeSet), is(-1));
++    assertThat(RangeSets.compare(f.zeroRangeSet, f.empty), is(1));
++
++    // removing the first element (if it's not the only element)
++    // makes a range set collate later
++    final RangeSet<Integer> s2 = TreeRangeSet.create(f.treeRangeSet);
++    s2.asRanges().remove(Iterables.getFirst(s2.asRanges(), null));
++    assertThat(RangeSets.compare(s2, f.treeRangeSet), is(1));
++    assertThat(RangeSets.compare(f.treeRangeSet, s2), is(-1));
++    assertThat(RangeSets.compare(f.empty, s2), is(-1));
++    assertThat(RangeSets.compare(s2, f.empty), is(1));
++
++    // removing the last element
++    // makes a range set collate earlier
++    final RangeSet<Integer> s3 = TreeRangeSet.create(f.treeRangeSet);
++    s3.asRanges().remove(Iterables.getLast(s3.asRanges(), null));
++    assertThat(RangeSets.compare(s3, f.treeRangeSet), is(-1));
++    assertThat(RangeSets.compare(f.treeRangeSet, s3), is(1));
++  }
++
++  /** Data sets used by various tests. */
++  static class Fixture {
++    final ImmutableRangeSet<Integer> empty = ImmutableRangeSet.of();
++
++    final List<Range<Integer>> ranges =
++        Arrays.asList(Range.all(),
++            Range.atMost(3),
++            Range.atLeast(4),
++            Range.lessThan(5),
++            Range.greaterThan(6),
++            Range.singleton(7),
++            Range.open(8, 9),
++            Range.openClosed(10, 11),
++            Range.closed(12, 13),
++            Range.closedOpen(14, 15));
++    final String rangesString = "all()"
++        + "atMost(3)"
++        + "atLeast(4)"
++        + "lessThan(5)"
++        + "greaterThan(6)"
++        + "singleton(7)"
++        + "open(8, 9)"
++        + "openClosed(10, 11)"
++        + "closed(12, 13)"
++        + "closedOpen(14, 15)";
++
++    final List<Range<Integer>> sortedRanges =
++        Arrays.asList(
++            Range.lessThan(3),
++            Range.atMost(3),
++            Range.lessThan(5),
++            Range.all(),
++            Range.greaterThan(4),
++            Range.atLeast(4),
++            Range.greaterThan(6),
++            Range.singleton(7),
++            Range.open(8, 9),
++            Range.openClosed(8, 9),
++            Range.closedOpen(8, 9),
++            Range.closed(8, 9),
++            Range.openClosed(10, 11),
++            Range.closed(12, 13),
++            Range.closedOpen(14, 15));
++
++    final List<Range<Integer>> disjointRanges =
++        Arrays.asList(Range.lessThan(5),
++            Range.greaterThan(16),
++            Range.singleton(7),
++            Range.open(8, 9),
++            Range.openClosed(10, 11),
++            Range.closed(12, 13),
++            Range.closedOpen(14, 15));
++
++    final String disjointRangesString = "lessThan(5)"
++        + "greaterThan(16)"
++        + "singleton(7)"
++        + "open(8, 9)"
++        + "openClosed(10, 11)"
++        + "closed(12, 13)"
++        + "closedOpen(14, 15)";
++
++    final String disjointRangesSortedString = "lessThan(5)"
++        + "singleton(7)"
++        + "open(8, 9)"
++        + "openClosed(10, 11)"
++        + "closed(12, 13)"
++        + "closedOpen(14, 15)"
++        + "greaterThan(16)";
++
++    final RangeSet<Integer> rangeSet;
++    final TreeRangeSet<Integer> treeRangeSet;
++
++    final RangeSet<Integer> zeroRangeSet =
++        ImmutableRangeSet.of(Range.singleton(0));
++
++    Fixture() {
++      final ImmutableRangeSet.Builder<Integer> builder =
++          ImmutableRangeSet.builder();
++      disjointRanges.forEach(builder::add);
++      rangeSet = builder.build();
++      treeRangeSet = TreeRangeSet.create();
++      treeRangeSet.addAll(rangeSet);
++    }
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/util/UtilTest.java b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+index 627ad36f3..c58ff4ac0 100644
+--- a/core/src/test/java/org/apache/calcite/util/UtilTest.java
++++ b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+@@ -92,6 +92,7 @@ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.function.BiConsumer;
+ import java.util.function.Function;
+ import java.util.function.ObjIntConsumer;
++import java.util.function.Predicate;
+ import java.util.function.UnaryOperator;
+ 
+ import static org.apache.calcite.test.Matchers.isLinux;
+@@ -2524,6 +2525,28 @@ class UtilTest {
+         isIterable(Arrays.asList("John", "Paul", "Ringo")));
+   }
+ 
++  /** Tests {@link Util#moveToHead(List, Predicate)}. */
++  @Test void testMoveToHead() {
++    final List<Integer> primes = ImmutableList.of(2, 3, 5, 7);
++    final List<Integer> evenInMiddle = ImmutableList.of(1, 2, 3);
++    final List<Integer> evenAtEnd = ImmutableList.of(1, 3, 8);
++    final List<Integer> empty = ImmutableList.of();
++    final List<Integer> evens = ImmutableList.of(0, 2, 4);
++    final List<Integer> odds = ImmutableList.of(1, 3, 5);
++    final Predicate<Integer> isEven = i -> i % 2 == 0;
++    assertThat(Util.moveToHead(primes, isEven).toString(), is("[2, 3, 5, 7]"));
++    assertThat(Util.moveToHead(primes, isEven), sameInstance(primes));
++    assertThat(Util.moveToHead(evenInMiddle, isEven).toString(),
++        is("[2, 1, 3]"));
++    assertThat(Util.moveToHead(evenAtEnd, isEven).toString(), is("[8, 1, 3]"));
++    assertThat(Util.moveToHead(empty, isEven).toString(), is("[]"));
++    assertThat(Util.moveToHead(empty, isEven), sameInstance(empty));
++    assertThat(Util.moveToHead(evens, isEven).toString(), is("[0, 2, 4]"));
++    assertThat(Util.moveToHead(evens, isEven), sameInstance(evens));
++    assertThat(Util.moveToHead(odds, isEven).toString(), is("[1, 3, 5]"));
++    assertThat(Util.moveToHead(odds, isEven), sameInstance(odds));
++  }
++
+   /** Tests {@link Util#select(List, List)}. */
+   @Test void testSelect() {
+     final List<String> beatles =
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 69c57e272..7fe6df1b2 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -1046,7 +1046,9 @@ LogicalProject(ZIP=[$3])
+ ]]>
+         </Resource>
+         <Resource name="sql">
+-            <![CDATA[select empa.home_address.zip from sales.emp_address empa where empa.home_address.city = 'abc']]>
++            <![CDATA[select empa.home_address.zip
++from sales.emp_address empa
++where empa.home_address.city = 'abc']]>
+         </Resource>
+     </TestCase>
+     <TestCase name="testSelectNestedColumnType">
+@@ -2656,7 +2658,7 @@ from emp]]>
+         </Resource>
+         <Resource name="plan">
+             <![CDATA[
+-LogicalProject(EMPNO=[$0], EXPR$1=[OR(=($9, 0), AND(<($10, $9), null, <>($9, 0), IS NULL($13)), AND(<>($9, 0), IS NULL($13), >=($10, $9)))])
++LogicalProject(EMPNO=[$0], EXPR$1=[OR(=($9, 0), AND(<($10, $9), null, IS NULL($13)), AND(IS NULL($13), >=($10, $9)))])
+   LogicalJoin(condition=[=($11, $12)], joinType=[left])
+     LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f0=[$9], $f1=[$10], DEPTNO0=[$7])
+       LogicalJoin(condition=[true], joinType=[inner])
+@@ -2800,7 +2802,7 @@ from emp]]>
+         </Resource>
+         <Resource name="plan">
+             <![CDATA[
+-LogicalProject(EMPNO=[$0], EXPR$1=[OR(=($9, 0), AND(<($10, $9), null, <>($9, 0), IS NULL($13)), AND(<>($9, 0), IS NULL($13), >=($10, $9)))])
++LogicalProject(EMPNO=[$0], EXPR$1=[OR(=($9, 0), AND(<($10, $9), null, IS NULL($13)), AND(IS NULL($13), >=($10, $9)))])
+   LogicalJoin(condition=[=($11, $12)], joinType=[left])
+     LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f0=[$9], $f1=[$10], DEPTNO0=[$7])
+       LogicalJoin(condition=[true], joinType=[inner])
+@@ -3763,7 +3765,7 @@ LogicalProject(DEPTNO=[$7])
+     </TestCase>
+     <TestCase name="testReduceConstExpr">
+         <Resource name="sql">
+-            <![CDATA[select sum(case when 'y' = 'n' then ename else 1 end) from emp]]>
++            <![CDATA[select sum(case when 'y' = 'n' then ename else 0.1 end) from emp]]>
+         </Resource>
+         <Resource name="plan">
+             <![CDATA[
+@@ -5078,7 +5080,8 @@ LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3], O
+     <TestCase name="testTableFunctionTumbleWithOffset">
+         <Resource name="sql">
+             <![CDATA[select *
+-from table(tumble(table Shipments, descriptor(rowtime), INTERVAL '10' MINUTE, INTERVAL '1' MINUTE))]]>
++from table(tumble(table Shipments, descriptor(rowtime),
++  INTERVAL '10' MINUTE, INTERVAL '1' MINUTE))]]>
+         </Resource>
+         <Resource name="plan">
+             <![CDATA[
+diff --git a/core/src/test/resources/sql/some.iq b/core/src/test/resources/sql/some.iq
+index 8ed4cf327..083256f3b 100644
+--- a/core/src/test/resources/sql/some.iq
++++ b/core/src/test/resources/sql/some.iq
+@@ -133,7 +133,7 @@ from "scott".emp;
+ (14 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..10=[{inputs}], expr#11=[0], expr#12=[=($t9, $t11)], expr#13=[>($t9, $t10)], expr#14=[null:BOOLEAN], expr#15=[<>($t9, $t11)], expr#16=[<=($t5, $t8)], expr#17=[IS NOT TRUE($t16)], expr#18=[AND($t13, $t14, $t15, $t17)], expr#19=[>($t5, $t8)], expr#20=[<=($t9, $t10)], expr#21=[AND($t19, $t15, $t17, $t20)], expr#22=[OR($t12, $t18, $t21)], proj#0..7=[{exprs}], X=[$t22])
++EnumerableCalc(expr#0..10=[{inputs}], expr#11=[0], expr#12=[=($t9, $t11)], expr#13=[>($t9, $t10)], expr#14=[null:BOOLEAN], expr#15=[<=($t5, $t8)], expr#16=[IS NOT TRUE($t15)], expr#17=[AND($t13, $t14, $t16)], expr#18=[>($t5, $t8)], expr#19=[<=($t9, $t10)], expr#20=[AND($t18, $t16, $t19)], expr#21=[OR($t12, $t17, $t20)], proj#0..7=[{exprs}], X=[$t21])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+     EnumerableTableScan(table=[[scott, EMP]])
+     EnumerableAggregate(group=[{}], m=[MAX($6)], c=[COUNT()], d=[COUNT($6)])
+diff --git a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidDateTimeUtils.java b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidDateTimeUtils.java
+index db7997faf..b4f49480d 100644
+--- a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidDateTimeUtils.java
++++ b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidDateTimeUtils.java
+@@ -25,12 +25,15 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.DateString;
++import org.apache.calcite.util.RangeSets;
++import org.apache.calcite.util.Sarg;
+ import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.trace.CalciteTrace;
+ 
+ import com.google.common.collect.BoundType;
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Range;
+ import com.google.common.collect.TreeRangeSet;
+@@ -111,8 +114,8 @@ public class DruidDateTimeUtils {
+     case LESS_THAN_OR_EQUAL:
+     case GREATER_THAN:
+     case GREATER_THAN_OR_EQUAL:
+-    case BETWEEN:
+-    case IN:
++    case DRUID_IN:
++    case SEARCH:
+       return leafToRanges((RexCall) node, withNot);
+ 
+     case NOT:
+@@ -165,6 +168,7 @@ public class DruidDateTimeUtils {
+ 
+   @Nullable
+   protected static List<Range<Long>> leafToRanges(RexCall call, boolean withNot) {
++    final ImmutableList.Builder<Range<Long>> ranges;
+     switch (call.getKind()) {
+     case EQUALS:
+     case LESS_THAN:
+@@ -218,9 +222,8 @@ public class DruidDateTimeUtils {
+       return ImmutableList.of(Range.lessThan(inverted ? value2 : value1),
+           Range.greaterThan(inverted ? value1 : value2));
+     }
+-    case IN: {
+-      ImmutableList.Builder<Range<Long>> ranges =
+-          ImmutableList.builder();
++    case DRUID_IN:
++      ranges = ImmutableList.builder();
+       for (RexNode operand : Util.skip(call.operands)) {
+         final Long element = literalValue(operand);
+         if (element == null) {
+@@ -234,12 +237,30 @@ public class DruidDateTimeUtils {
+         }
+       }
+       return ranges.build();
+-    }
++
++    case SEARCH:
++      final RexLiteral right = (RexLiteral) call.operands.get(1);
++      final Sarg<?> sarg = right.getValueAs(Sarg.class);
++      ranges = ImmutableList.builder();
++      for (Range range : sarg.rangeSet.asRanges()) {
++        Range<Long> range2 = RangeSets.copy(range, DruidDateTimeUtils::toLong);
++        if (withNot) {
++          ranges.addAll(ImmutableRangeSet.of(range2).complement().asRanges());
++        } else {
++          ranges.add(range2);
++        }
++      }
++      return ranges.build();
++
+     default:
+       return null;
+     }
+   }
+ 
++  private static Long toLong(Comparable comparable) {
++    return 0L;
++  }
++
+   /**
+    * Returns the literal value for the given node, assuming it is a literal with
+    * datetime type, or a cast that only alters nullability on top of a literal with
+diff --git a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidJsonFilter.java b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidJsonFilter.java
+index 669d745d4..bbde69c1b 100644
+--- a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidJsonFilter.java
++++ b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidJsonFilter.java
+@@ -267,7 +267,11 @@ abstract class DruidJsonFilter implements DruidJson {
+   @Nullable
+   private static DruidJsonFilter toInKindDruidFilter(RexNode e, RelDataType rowType,
+       DruidQuery druidQuery) {
+-    if (e.getKind() != SqlKind.IN && e.getKind() != SqlKind.NOT_IN) {
++    switch (e.getKind()) {
++    case DRUID_IN:
++    case DRUID_NOT_IN:
++      break;
++    default:
+       throw new AssertionError(
+           DruidQuery.format("Expecting IN or NOT IN but got [%s]", e.getKind()));
+     }
+@@ -355,8 +359,8 @@ abstract class DruidJsonFilter implements DruidJson {
+       return toBoundDruidFilter(e, rowType, druidQuery);
+     case BETWEEN:
+       return toBetweenDruidFilter(e, rowType, druidQuery);
+-    case IN:
+-    case NOT_IN:
++    case DRUID_IN:
++    case DRUID_NOT_IN:
+       return toInKindDruidFilter(e, rowType, druidQuery);
+     case IS_NULL:
+     case IS_NOT_NULL:
+diff --git a/druid/src/test/java/org/apache/calcite/adapter/druid/DruidQueryFilterTest.java b/druid/src/test/java/org/apache/calcite/adapter/druid/DruidQueryFilterTest.java
+index 7a507338c..b108166e4 100644
+--- a/druid/src/test/java/org/apache/calcite/adapter/druid/DruidQueryFilterTest.java
++++ b/druid/src/test/java/org/apache/calcite/adapter/druid/DruidQueryFilterTest.java
+@@ -22,7 +22,7 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexNode;
+-import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.fun.SqlInternalOperators;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ 
+ import com.fasterxml.jackson.core.JsonFactory;
+@@ -49,8 +49,8 @@ import static org.hamcrest.core.Is.is;
+ class DruidQueryFilterTest {
+ 
+   private DruidQuery druidQuery;
+-  @BeforeEach
+-  public void testSetup() {
++
++  @BeforeEach void testSetup() {
+     druidQuery = Mockito.mock(DruidQuery.class);
+     final CalciteConnectionConfig connectionConfigMock = Mockito
+         .mock(CalciteConnectionConfig.class);
+@@ -62,6 +62,7 @@ class DruidQueryFilterTest {
+                 ImmutableSet.of(), "timestamp", null, null,
+                 null));
+   }
++
+   @Test void testInFilter() throws IOException {
+     final Fixture f = new Fixture();
+     final List<? extends RexNode> listRexNodes =
+@@ -71,7 +72,7 @@ class DruidQueryFilterTest {
+             f.rexBuilder.makeLiteral("value1"));
+ 
+     RexNode inRexNode =
+-        f.rexBuilder.makeCall(SqlStdOperatorTable.IN, listRexNodes);
++        f.rexBuilder.makeCall(SqlInternalOperators.DRUID_IN, listRexNodes);
+     DruidJsonFilter returnValue = DruidJsonFilter
+         .toDruidFilters(inRexNode, f.varcharRowType, druidQuery);
+     assertThat("Filter is null", returnValue, notNullValue());
+@@ -95,7 +96,7 @@ class DruidQueryFilterTest {
+             f.rexBuilder.makeLiteral("upper-bound"));
+     RelDataType relDataType = f.typeFactory.createSqlType(SqlTypeName.BOOLEAN);
+     RexNode betweenRexNode = f.rexBuilder.makeCall(relDataType,
+-        SqlStdOperatorTable.BETWEEN, listRexNodes);
++        SqlInternalOperators.DRUID_BETWEEN, listRexNodes);
+ 
+     DruidJsonFilter returnValue = DruidJsonFilter
+         .toDruidFilters(betweenRexNode, f.varcharRowType, druidQuery);

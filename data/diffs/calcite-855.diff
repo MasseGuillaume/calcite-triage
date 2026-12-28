@@ -1,0 +1,1298 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java b/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
+index c062814eb..476e86a4f 100644
+--- a/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
+@@ -889,7 +889,7 @@ public class HepPlanner extends AbstractRelOptPlanner {
+       // reachable from here.
+       notifyDiscard(vertex.getCurrentRel());
+     }
+-    String oldDigest = vertex.getCurrentRel().toString();
++    String oldDigest = vertex.getCurrentRel().getDigest();
+     if (mapDigestToVertex.get(oldDigest) == vertex) {
+       mapDigestToVertex.remove(oldDigest);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java b/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
+index 1205448ab..c419f4e6d 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
+@@ -103,6 +103,11 @@ class RelSet {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++
++  @Override public String toString() {
++    return "RelSet#" + id;
++  }
++
+   /**
+    * Returns all of the {@link RelNode}s which reference {@link RelNode}s in
+    * this set.
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java b/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
+index a2b185e9f..889d73eae 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
+@@ -215,6 +215,9 @@ public class RelSubset extends AbstractRelNode {
+   Set<RelSubset> getParentSubsets(VolcanoPlanner planner) {
+     final Set<RelSubset> list = new LinkedHashSet<>();
+     for (RelNode parent : set.getParentRels()) {
++      if (planner.shouldSkipRel(parent)) {
++        continue;
++      }
+       for (RelSubset rel : inputSubsets(parent)) {
+         if (rel.set == set && rel.getTraitSet().equals(traitSet)) {
+           list.add(planner.getSubset(parent));
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+index 45c468328..62a471c7f 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+@@ -108,6 +108,11 @@ class RuleQueue {
+    */
+   private final Map<VolcanoPlannerPhase, Set<String>> phaseRuleMapping;
+ 
++  /**
++   * Queue that is used in {@link #checkDuplicateSubsets(Deque, RelOptRuleOperand, RelNode[])}.
++   */
++  private final Deque<RelSubset> subSetsQueue = new ArrayDeque<>();
++
+   //~ Constructors -----------------------------------------------------------
+ 
+   RuleQueue(VolcanoPlanner planner) {
+@@ -323,9 +328,8 @@ class RuleQueue {
+    * the rule referenced by the match.
+    */
+   void addMatch(VolcanoRuleMatch match) {
+-    final String matchName = match.toString();
+     for (PhaseMatchList matchList : matchListMap.values()) {
+-      if (!matchList.names.add(matchName)) {
++      if (!matchList.duplicateMatches.add(match)) {
+         // Identical match has already been added.
+         continue;
+       }
+@@ -339,7 +343,7 @@ class RuleQueue {
+         }
+       }
+ 
+-      LOGGER.trace("{} Rule-match queued: {}", matchList.phase.toString(), matchName);
++      LOGGER.trace("{} Rule-match queued: {}", matchList.phase, match);
+ 
+       matchList.list.add(match);
+ 
+@@ -481,13 +485,9 @@ class RuleQueue {
+       } else {
+         break;
+       }
++      break;
+     }
+ 
+-    // A rule match's digest is composed of the operand RelNodes' digests,
+-    // which may have changed if sets have merged since the rule match was
+-    // enqueued.
+-    match.recomputeDigest();
+-
+     phaseMatchList.matchMap.remove(
+         planner.getSubset(match.rels[0]), match);
+ 
+@@ -499,8 +499,7 @@ class RuleQueue {
+    * {@link RelNode}s have importance zero. */
+   private boolean skipMatch(VolcanoRuleMatch match) {
+     for (RelNode rel : match.rels) {
+-      Double importance = planner.relImportances.get(rel);
+-      if (importance != null && importance == 0d) {
++      if (planner.shouldSkipRel(rel)) {
+         return true;
+       }
+     }
+@@ -515,10 +514,12 @@ class RuleQueue {
+     //   Project(A, X = X + 0 + 0)
+     //   Project(A, X = X + 0 + 0 + 0)
+     // also in the same subset. They are valid but useless.
+-    final Deque<RelSubset> subsets = new ArrayDeque<>();
++    final Deque<RelSubset> subsets = subSetsQueue;
++    subsets.clear(); // just in case
+     try {
+       checkDuplicateSubsets(subsets, match.rule.getOperand(), match.rels);
+     } catch (Util.FoundOne e) {
++      subsets.clear(); // just in case
+       return true;
+     }
+     return false;
+@@ -542,18 +543,26 @@ class RuleQueue {
+    */
+   private void checkDuplicateSubsets(Deque<RelSubset> subsets,
+       RelOptRuleOperand operand, RelNode[] rels) {
+-    final RelSubset subset = planner.getSubset(rels[operand.ordinalInRule]);
++    RelNode rel = rels[operand.ordinalInRule];
++    final RelSubset subset = planner.getSubset(rel);
+     if (subsets.contains(subset)) {
+       throw Util.FoundOne.NULL;
+     }
++    subsets.push(subset);
++    // If rel consumes one of its parents subsets, then the expression is not implementable
++    for (RelNode input : rel.getInputs()) {
++      final RelSubset inputSubset = planner.getSubset(input);
++      if (subsets.contains(inputSubset)) {
++        throw Util.FoundOne.NULL;
++      }
++    }
+     if (!operand.getChildOperands().isEmpty()) {
+-      subsets.push(subset);
+       for (RelOptRuleOperand childOperand : operand.getChildOperands()) {
+         checkDuplicateSubsets(subsets, childOperand, rels);
+       }
+-      final RelSubset x = subsets.pop();
+-      assert x == subset;
+     }
++    final RelSubset x = subsets.pop();
++    assert x == subset;
+   }
+ 
+   /**
+@@ -670,7 +679,7 @@ class RuleQueue {
+      * A set of rule-match names contained in {@link #list}. Allows fast
+      * detection of duplicate rule-matches.
+      */
+-    final Set<String> names = new HashSet<>();
++    final Set<VolcanoRuleMatch> duplicateMatches = new HashSet<>();
+ 
+     /**
+      * Multi-map of RelSubset to VolcanoRuleMatches. Used to
+@@ -688,7 +697,7 @@ class RuleQueue {
+ 
+     void clear() {
+       list.clear();
+-      names.clear();
++      duplicateMatches.clear();
+       matchMap.clear();
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index 834fe5e99..24d189a01 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -214,12 +214,6 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+    */
+   RelOptListener listener;
+ 
+-  /**
+-   * Dump of the root relational expression, as it was before any rules were
+-   * applied. For debugging.
+-   */
+-  private String originalRootString;
+-
+   private RelNode originalRoot;
+ 
+   /**
+@@ -306,8 +300,6 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     if (this.originalRoot == null) {
+       this.originalRoot = rel;
+     }
+-    this.originalRootString =
+-        RelOptUtil.toString(root, SqlExplainLevel.ALL_ATTRIBUTES);
+ 
+     // Making a node the root changes its importance.
+     this.ruleQueue.recompute(this.root);
+@@ -1158,7 +1150,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+   public void dump(PrintWriter pw) {
+     pw.println("Root: " + root.getDescription());
+     pw.println("Original rel:");
+-    pw.println(originalRootString);
++    pw.println(RelOptUtil.toString(root, SqlExplainLevel.ALL_ATTRIBUTES));
+     pw.println("Sets:");
+     Ordering<RelSet> ordering = Ordering.from(Comparator.comparingInt(o -> o.id));
+     for (RelSet set : ordering.immutableSortedCopy(allSets)) {
+@@ -1235,7 +1227,10 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+       LOGGER.trace("Rename #{} from '{}' to '{}'", rel.getId(), oldDigest, newDigest);
+       final Pair<String, RelDataType> key = key(rel);
+       final RelNode equivRel = mapDigestToRel.put(key, rel);
+-      if (equivRel != null) {
++      if (equivRel == null) {
++        // We have just changed the inputs for "rel", so it might now create a cycle
++        checkCycles(rel);
++      } else {
+         assert equivRel != rel;
+ 
+         // There's already an equivalent with the same name, and we
+@@ -1320,6 +1315,11 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+         subset.getCluster(), subset.getTraitSet());
+   }
+ 
++  boolean shouldSkipRel(RelNode rel) {
++    Double importance = relImportances.get(rel);
++    return importance != null && importance == 0.0d;
++  }
++
+   /**
+    * Fires all rules matched by a relational expression.
+    *
+@@ -1331,6 +1331,10 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+   void fireRules(
+       RelNode rel,
+       boolean deferred) {
++    if (shouldSkipRel(rel)) {
++      return;
++    }
++
+     for (RelOptRuleOperand operand : classOperands.get(rel.getClass())) {
+       if (operand.matches(rel)) {
+         final VolcanoRuleCall ruleCall;
+@@ -1503,8 +1507,10 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+           Litmus.THROW);
+       RelSet equivSet = getSet(equivExp);
+       if (equivSet != null) {
+-        LOGGER.trace(
+-            "Register: rel#{} is equivalent to {}", rel.getId(), equivExp.getDescription());
++        if (LOGGER.isTraceEnabled()) {
++          LOGGER.trace(
++              "Register: rel#{} is equivalent to {}", rel.getId(), equivExp.getDescription());
++        }
+         return registerSubset(set, getSubset(equivExp));
+       }
+     }
+@@ -1573,7 +1579,9 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     final RelNode xx = mapDigestToRel.put(key, rel);
+     assert xx == null || xx == rel : rel.getDigest();
+ 
+-    LOGGER.trace("Register {} in {}", rel.getDescription(), subset.getDescription());
++    if (LOGGER.isTraceEnabled()) {
++      LOGGER.trace("Register {} in {}", rel.getDescription(), subset.getDescription());
++    }
+ 
+     // This relational expression may have been registered while we
+     // recursively registered its children. If this is the case, we're done.
+@@ -1625,6 +1633,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     RelSubset subset = set.add(rel);
+     mapRel2Subset.put(rel, subset);
+ 
++    checkCycles(rel);
++
+     // While a tree of RelNodes is being registered, sometimes nodes' costs
+     // improve and the subset doesn't hear about it. You can end up with
+     // a subset with a single rel of cost 99 which thinks its best cost is
+@@ -1637,6 +1647,107 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     return subset;
+   }
+ 
++  /**
++   * Excludes input {@code RelNode} from use in rules in case it creates cycles in the planning
++   * cluster. {@link AbstractConverter} are allowed to form cycles since no rules should use
++   * on {@link AbstractConverter} operands.
++   */
++  private void checkCycles(RelNode rel) {
++    if (shouldSkipRel(rel)) {
++      // Save time if the node is already skipped somehow
++      return;
++    }
++    if (rel instanceof AbstractConverter) {
++      // AbstractConverter cycles seem to be harmless
++      return;
++    }
++    if (relCreatesCycle(rel)) {
++      // Cycle detected, so we mark this relation as "not interesting"
++      // It is kept in the tree, however we don't use in for further rules
++      setImportance(rel, 0);
++    }
++  }
++
++  /**
++   * Verifies if adding {@code RelNode rel} to planning cluster (the set of {@code RelNodes})
++   * would create a cycle. In case the relation causes a cycle, it is marked with
++   * {@link #setImportance(RelNode, double)}, so the node does not participate in further rules.
++   * <p>The algorithm is go up the tree and check if we happen to hit the subset of the source node.
++   * It might take {@code O(N)} where {@code N} is the total number of {@code RelNode} relations.
++   */
++  private boolean relCreatesCycle(RelNode rel) {
++    // If a cycle is created, just stop using the relation
++    RelSubset relSubset = getSubset(rel);
++
++    // enum could be used, however variables allow to co-locate use with definition
++    final String inProgress = "in progress";
++    final String done = "done";
++    final String shouldNotReach = "should not reach";
++    Map<RelSubset, String> visitedNodes = new HashMap<>();
++
++    for (RelNode input : rel.getInputs()) {
++      if (input == relSubset) {
++        // Avoid creating queue below for simple self-referencing rel node
++        return true;
++      }
++      assert input instanceof RelSubset
++          : "input of a registered node " + rel + " should be RelSubset. Actual input is " + input;
++      visitedNodes.put((RelSubset) input, shouldNotReach);
++    }
++    visitedNodes.put(relSubset, shouldNotReach);
++
++    // Nested loops below perform walk over parent relations
++    // The idea is to avoid processing the same parent multiple times (via visitedNodes), and
++    // stop as soon as we hit relSubset or a child of the source rel node
++    Deque<RelSubset> queue = new ArrayDeque<>();
++    do {
++      RelSubset next = queue.poll();
++      if (next == null) {
++        // the first execution
++        next = relSubset;
++      } else if (shouldNotReach.equals(visitedNodes.get(next))) {
++        return true;
++      }
++      // subset.getParentRels() verifies that "subset" satisfies one of parent's inputs
++      for (RelNode parent : next.getParentRels()) {
++        if (shouldSkipRel(parent) || parent instanceof AbstractConverter) {
++          continue;
++        }
++        RelSubset parentSubset = getSubset(parent);
++        if (parentSubset == next) {
++          continue;
++        }
++        String status = visitedNodes.get(parentSubset);
++        if (shouldNotReach.equals(status)) {
++          return true;
++        } else if (status == null) {
++          visitedNodes.put(parentSubset, inProgress);
++          queue.add(parentSubset);
++        }
++      }
++      visitedNodes.put(next, done);
++    } while (!queue.isEmpty());
++
++    return false;
++  }
++
++  /**
++   * Collects all the parent {@link RelSubset} instances for a given {@code subset}.
++   * The method ignores relations with {@code importance=0}, and it ignores
++   * {@link AbstractConverter} relations since those can't be implemented anyway,
++   * so we don't care if those form cycles.
++   */
++  private void getParentSubsets(RelSubset subset, Deque<RelSubset> queue) {
++    // subset.getParentRels() verifies that "subset" satisfies one of parent's inputs
++    for (RelNode parent : subset.getParentRels()) {
++      if (shouldSkipRel(parent) || parent instanceof AbstractConverter) {
++        continue;
++      }
++      RelSubset parentSubset = getSubset(parent);
++      queue.add(parentSubset);
++    }
++  }
++
+   private RelSubset registerSubset(
+       RelSet set,
+       RelSubset subset) {
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleCall.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleCall.java
+index ac883f001..063fd6335 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleCall.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleCall.java
+@@ -180,9 +180,7 @@ public class VolcanoRuleCall extends RelOptRuleCall {
+           return;
+         }
+ 
+-        final Double importance =
+-            volcanoPlanner.relImportances.get(rel);
+-        if ((importance != null) && (importance == 0d)) {
++        if (volcanoPlanner.shouldSkipRel(rel)) {
+           LOGGER.debug("Rule [{}] not fired because operand #{} ({}) has importance=0",
+               getRule(), i, rel);
+           return;
+@@ -301,6 +299,9 @@ public class VolcanoRuleCall extends RelOptRuleCall {
+       }
+ 
+       for (RelNode rel : successors) {
++        if (volcanoPlanner.shouldSkipRel(rel)) {
++          continue;
++        }
+         if (!operand.matches(rel)) {
+           continue;
+         }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleMatch.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleMatch.java
+index d08451ac3..361af3e02 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleMatch.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoRuleMatch.java
+@@ -21,9 +21,12 @@ import org.apache.calcite.plan.RelTrait;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.util.Litmus;
++import org.apache.calcite.util.Util;
+ 
++import java.util.Arrays;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ 
+ /**
+  * A match of a rule to a particular set of target relational expressions,
+@@ -34,7 +37,6 @@ class VolcanoRuleMatch extends VolcanoRuleCall {
+ 
+   private final RelSet targetSet;
+   private RelSubset targetSubset;
+-  private String digest;
+   private double cachedImportance = Double.NaN;
+ 
+   //~ Constructors -----------------------------------------------------------
+@@ -56,15 +58,10 @@ class VolcanoRuleMatch extends VolcanoRuleCall {
+     // for now -- that the set is the same as the root relexp.
+     targetSet = volcanoPlanner.getSet(rels[0]);
+     assert targetSet != null : rels[0].toString() + " isn't in a set";
+-    digest = computeDigest();
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+-  public String toString() {
+-    return digest;
+-  }
+-
+   /**
+    * Clears the cached importance value of this rule match. The importance
+    * will be re-calculated next time {@link #getImportance()} is called.
+@@ -131,31 +128,41 @@ class VolcanoRuleMatch extends VolcanoRuleCall {
+     return importance;
+   }
+ 
+-  /**
+-   * Computes a string describing this rule match. Two rule matches are
+-   * equivalent if and only if their digests are the same.
+-   *
+-   * @return description of this rule match
+-   */
+-  private String computeDigest() {
+-    StringBuilder buf =
+-        new StringBuilder("rule [" + getRule() + "] rels [");
++  @Override public boolean equals(Object o) {
++    if (this == o) {
++      return true;
++    }
++    if (o == null || getClass() != o.getClass()) {
++      return false;
++    }
++
++    VolcanoRuleMatch that = (VolcanoRuleMatch) o;
++    if (rels.length != that.rels.length) {
++      return false;
++    }
+     for (int i = 0; i < rels.length; i++) {
+-      if (i > 0) {
+-        buf.append(", ");
++      if (rels[i].getId() != that.rels[i].getId()) {
++        return false;
+       }
+-      buf.append(rels[i].toString());
+     }
+-    buf.append("]");
+-    return buf.toString();
++
++    return Objects.equals(getRule().toString(), that.getRule().toString());
+   }
+ 
+-  /**
+-   * Recomputes the digest of this VolcanoRuleMatch. It is necessary when sets
+-   * have merged since the match was created.
+-   */
+-  public void recomputeDigest() {
+-    digest = computeDigest();
++  @Override public int hashCode() {
++    int result = getRule().toString().hashCode();
++    for (int i = 0; i < rels.length; i++) {
++      result = result * 31 + Integer.hashCode(rels[i].getId());
++    }
++    return result;
++  }
++
++  public String toString() {
++    return Util.toString(
++        Arrays.asList(rels),
++        "rule [" + getRule() + "] rels [",
++        ", ",
++        "]");
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 90979c493..62c93ab22 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -75,10 +75,12 @@ import org.apache.calcite.rel.rules.AbstractMaterializedViewRule;
+ import org.apache.calcite.rel.rules.AggregateExpandDistinctAggregatesRule;
+ import org.apache.calcite.rel.rules.AggregateReduceFunctionsRule;
+ import org.apache.calcite.rel.rules.AggregateStarTableRule;
++import org.apache.calcite.rel.rules.AggregateUnionTransposeRule;
+ import org.apache.calcite.rel.rules.AggregateValuesRule;
+ import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
+ import org.apache.calcite.rel.rules.FilterJoinRule;
+ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
++import org.apache.calcite.rel.rules.FilterSetOpTransposeRule;
+ import org.apache.calcite.rel.rules.FilterTableScanRule;
+ import org.apache.calcite.rel.rules.JoinAssociateRule;
+ import org.apache.calcite.rel.rules.JoinCommuteRule;
+@@ -226,6 +228,7 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+               : ProjectMergeRule.INSTANCE,
+           FilterTableScanRule.INSTANCE,
+           ProjectFilterTransposeRule.INSTANCE,
++          ProjectMergeRule.INSTANCE,
+           FilterProjectTransposeRule.INSTANCE,
+           FilterJoinRule.FILTER_ON_JOIN,
+           JoinPushExpressionsRule.INSTANCE,
+@@ -537,6 +540,11 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+       planner.addRule(AbstractMaterializedViewRule.INSTANCE_JOIN);
+       planner.addRule(AbstractMaterializedViewRule.INSTANCE_PROJECT_AGGREGATE);
+       planner.addRule(AbstractMaterializedViewRule.INSTANCE_AGGREGATE);
++    } else {
++      // See [CALCITE-2223]. Enabling the rules with materializations might result in infinite
++      // planning. E.g. org.apache.calcite.test.MaterializationTest.testJoinMaterialization10
++      planner.addRule(FilterSetOpTransposeRule.INSTANCE);
++      planner.addRule(AggregateUnionTransposeRule.INSTANCE);
+     }
+     if (enableBindable) {
+       for (RelOptRule rule : Bindables.RULES) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java b/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
+index 59a9179ec..09b5d4e2a 100644
+--- a/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
++++ b/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
+@@ -67,11 +67,6 @@ public abstract class AbstractRelNode implements RelNode {
+ 
+   //~ Instance fields --------------------------------------------------------
+ 
+-  /**
+-   * Description, consists of id plus digest.
+-   */
+-  private String desc;
+-
+   /**
+    * Cached type of this relational expression.
+    */
+@@ -83,8 +78,6 @@ public abstract class AbstractRelNode implements RelNode {
+    * is equivalent if and only if it has the same value. Computed by
+    * {@link #computeDigest}, assigned by {@link #onRegister}, returned by
+    * {@link #getDigest()}.
+-   *
+-   * @see #desc
+    */
+   protected String digest;
+ 
+@@ -112,7 +105,6 @@ public abstract class AbstractRelNode implements RelNode {
+     this.traitSet = traitSet;
+     this.id = NEXT_ID.getAndIncrement();
+     this.digest = getRelTypeName() + "#" + id;
+-    this.desc = digest;
+     LOGGER.trace("new {}", digest);
+   }
+ 
+@@ -356,7 +348,6 @@ public abstract class AbstractRelNode implements RelNode {
+     String tempDigest = computeDigest();
+     assert tempDigest != null : "computeDigest() should be non-null";
+ 
+-    this.desc = "rel#" + id + ":" + tempDigest;
+     this.digest = tempDigest;
+     return this.digest;
+   }
+@@ -368,11 +359,11 @@ public abstract class AbstractRelNode implements RelNode {
+   }
+ 
+   public String toString() {
+-    return desc;
++    return getDescription();
+   }
+ 
+   public final String getDescription() {
+-    return desc;
++    return "rel#" + id + ":" + getDigest();
+   }
+ 
+   public final String getDigest() {
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateValuesRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateValuesRule.java
+index d61cb9500..d5399a43b 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateValuesRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateValuesRule.java
+@@ -99,12 +99,12 @@ public class AggregateValuesRule extends RelOptRule {
+       }
+     }
+ 
++    // New plan is absolutely better than old plan.
++    call.getPlanner().setImportance(aggregate, 0.0);
++
+     call.transformTo(
+         relBuilder.values(ImmutableList.of(literals), aggregate.getRowType())
+             .build());
+-
+-    // New plan is absolutely better than old plan.
+-    call.getPlanner().setImportance(aggregate, 0.0);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+index ac0ad83d3..6b6a3cab0 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+@@ -24,6 +24,8 @@ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
++import org.apache.calcite.rel.logical.LogicalFilter;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexUtil;
+@@ -51,7 +53,7 @@ public class FilterProjectTransposeRule extends RelOptRule {
+    * {@link org.apache.calcite.rel.core.Correlate} from being de-correlated.
+    */
+   public static final FilterProjectTransposeRule INSTANCE =
+-      new FilterProjectTransposeRule(Filter.class, Project.class, true, true,
++      new FilterProjectTransposeRule(LogicalFilter.class, LogicalProject.class, true, true,
+           RelFactories.LOGICAL_BUILDER);
+ 
+   private final boolean copyFilter;
+@@ -130,6 +132,10 @@ public class FilterProjectTransposeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean matches(RelOptRuleCall call) {
++    return call.rel(0).getConvention() == call.rel(1).getConvention();
++  }
++
+   public void onMatch(RelOptRuleCall call) {
+     final Filter filter = call.rel(0);
+     final Project project = call.rel(1);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+index db327ba99..b26ed35f6 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rel.rules;
+ 
+ import org.apache.calcite.plan.Contexts;
++import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptRuleCall;
+ import org.apache.calcite.plan.RelOptUtil;
+@@ -49,7 +50,12 @@ public class FilterSetOpTransposeRule extends RelOptRule {
+   public FilterSetOpTransposeRule(RelBuilderFactory relBuilderFactory) {
+     super(
+         operand(Filter.class,
+-            operand(SetOp.class, any())),
++            operandJ(SetOp.class,
++                null,
++                // When LOGICAL_BUILDER is used, match only relations with NONE (logical) convention
++                r -> relBuilderFactory != RelFactories.LOGICAL_BUILDER
++                    || r.getConvention() == null
++                    || r.getConvention() == Convention.NONE, any())),
+         relBuilderFactory, null);
+   }
+ 
+@@ -60,11 +66,14 @@ public class FilterSetOpTransposeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean matches(RelOptRuleCall call) {
++    return call.rel(0).getConvention() == call.rel(1).getConvention();
++  }
++
+   // implement RelOptRule
+   public void onMatch(RelOptRuleCall call) {
+     Filter filterRel = call.rel(0);
+     SetOp setOp = call.rel(1);
+-
+     RexNode condition = filterRel.getCondition();
+ 
+     // create filters on top of each setop child, modifying the filter
+@@ -83,7 +92,8 @@ public class FilterSetOpTransposeRule extends RelOptRule {
+                   origFields,
+                   input.getRowType().getFieldList(),
+                   adjustments));
+-      newSetOpInputs.add(relBuilder.push(input).filter(newCondition).build());
++      newSetOpInputs.add(
++          relBuilder.push(input).filter(newCondition).build());
+     }
+ 
+     // create a new setop whose children are the filters created above
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectMergeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectMergeRule.java
+index 1a6778722..78180e400 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectMergeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectMergeRule.java
+@@ -68,6 +68,10 @@ public class ProjectMergeRule extends RelOptRule {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  @Override public boolean matches(RelOptRuleCall call) {
++    return call.rel(0).getConvention() == call.rel(1).getConvention();
++  }
++
+   public void onMatch(RelOptRuleCall call) {
+     final Project topProject = call.rel(0);
+     final Project bottomProject = call.rel(1);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+index 48ed3cd72..d8d137261 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+@@ -179,28 +179,19 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+       // in which case we don't need any runtime decision
+       // about filtering.
+       if (newConditionExp.isAlwaysTrue()) {
++        call.getPlanner().setImportance(filter, 0.0);
+         call.transformTo(
+             filter.getInput());
+       } else if (newConditionExp instanceof RexLiteral
+           || RexUtil.isNullLiteral(newConditionExp, true)) {
++        call.getPlanner().setImportance(filter, 0.0);
+         call.transformTo(createEmptyRelOrEquivalent(call, filter));
+       } else if (reduced) {
++        call.getPlanner().setImportance(filter, 0.0);
+         call.transformTo(call.builder()
+             .push(filter.getInput())
+             .filter(newConditionExp).build());
+-      } else {
+-        if (newConditionExp instanceof RexCall) {
+-          boolean reverse = newConditionExp.getKind() == SqlKind.NOT;
+-          if (reverse) {
+-            newConditionExp = ((RexCall) newConditionExp).getOperands().get(0);
+-          }
+-          reduceNotNullableFilter(call, filter, newConditionExp, reverse);
+-        }
+-        return;
+       }
+-
+-      // New plan is absolutely better than old plan.
+-      call.getPlanner().setImportance(filter, 0.0);
+     }
+ 
+     /**
+@@ -225,41 +216,6 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+       return call.builder().push(input).empty().build();
+     }
+ 
+-    private void reduceNotNullableFilter(
+-        RelOptRuleCall call,
+-        Filter filter,
+-        RexNode rexNode,
+-        boolean reverse) {
+-      // If the expression is a IS [NOT] NULL on a non-nullable
+-      // column, then we can either remove the filter or replace
+-      // it with an Empty.
+-      boolean alwaysTrue;
+-      switch (rexNode.getKind()) {
+-      case IS_NULL:
+-      case IS_UNKNOWN:
+-        alwaysTrue = false;
+-        break;
+-      case IS_NOT_NULL:
+-        alwaysTrue = true;
+-        break;
+-      default:
+-        return;
+-      }
+-      if (reverse) {
+-        alwaysTrue = !alwaysTrue;
+-      }
+-      RexNode operand = ((RexCall) rexNode).getOperands().get(0);
+-      if (operand instanceof RexInputRef) {
+-        RexInputRef inputRef = (RexInputRef) operand;
+-        if (!inputRef.getType().isNullable()) {
+-          if (alwaysTrue) {
+-            call.transformTo(filter.getInput());
+-          } else {
+-            call.transformTo(createEmptyRelOrEquivalent(call, filter));
+-          }
+-        }
+-      }
+-    }
+   }
+ 
+   /**
+@@ -287,14 +243,15 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+           Lists.newArrayList(project.getProjects());
+       if (reduceExpressions(project, expList, predicates, false,
+           matchNullability)) {
++        // New plan is absolutely better than old plan.
++        call.getPlanner().setImportance(project, 0.0);
++
+         call.transformTo(
+             call.builder()
+                 .push(project.getInput())
+                 .project(expList, project.getRowType().getFieldNames())
+                 .build());
+ 
+-        // New plan is absolutely better than old plan.
+-        call.getPlanner().setImportance(project, 0.0);
+       }
+     }
+   }
+@@ -341,6 +298,9 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+           return;
+         }
+       }
++      // New plan is absolutely better than old plan.
++      call.getPlanner().setImportance(join, 0.0);
++
+       call.transformTo(
+           join.copy(
+               join.getTraitSet(),
+@@ -349,9 +309,6 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+               join.getRight(),
+               join.getJoinType(),
+               join.isSemiJoinDone()));
+-
+-      // New plan is absolutely better than old plan.
+-      call.getPlanner().setImportance(join, 0.0);
+     }
+   }
+ 
+@@ -390,6 +347,9 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+       final RelOptPredicateList predicates = RelOptPredicateList.EMPTY;
+       if (reduceExpressions(calc, expandedExprList, predicates, false,
+           matchNullability)) {
++        // New plan is absolutely better than old plan.
++        call.getPlanner().setImportance(calc, 0.0);
++
+         final RexProgramBuilder builder =
+             new RexProgramBuilder(
+                 calc.getInput().getRowType(),
+@@ -424,9 +384,6 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+         }
+         call.transformTo(
+             calc.copy(calc.getTraitSet(), calc.getInput(), builder.getProgram()));
+-
+-        // New plan is absolutely better than old plan.
+-        call.getPlanner().setImportance(calc, 0.0);
+       }
+     }
+ 
+@@ -604,17 +561,8 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+     }
+ 
+     // Compute the values they reduce to.
+-    RexExecutor executor = rel.getCluster().getPlanner().getExecutor();
+-    if (executor == null) {
+-      // Cannot reduce expressions: caller has not set an executor in their
+-      // environment. Caller should execute something like the following before
+-      // invoking the planner:
+-      //
+-      // final RexExecutorImpl executor =
+-      //   new RexExecutorImpl(Schemas.createDataContext(null));
+-      // rootRel.getCluster().getPlanner().setExecutor(executor);
+-      return changed;
+-    }
++    final RexExecutor executor =
++        Util.first(rel.getCluster().getPlanner().getExecutor(), RexUtil.EXECUTOR);
+ 
+     final List<RexNode> reducedValues = new ArrayList<>();
+     executor.reduce(simplify.rexBuilder, constExps2, reducedValues);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/SortRemoveConstantKeysRule.java b/core/src/main/java/org/apache/calcite/rel/rules/SortRemoveConstantKeysRule.java
+index f2a4f47a3..67c66abc8 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/SortRemoveConstantKeysRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/SortRemoveConstantKeysRule.java
+@@ -71,15 +71,15 @@ public class SortRemoveConstantKeysRule extends RelOptRule {
+ 
+     // No active collations. Remove the sort completely
+     if (collationsList.isEmpty() && sort.offset == null && sort.fetch == null) {
+-      call.transformTo(input);
+       call.getPlanner().setImportance(sort, 0.0);
++      call.transformTo(input);
+       return;
+     }
+ 
++    call.getPlanner().setImportance(sort, 0.0);
+     final Sort result =
+         sort.copy(sort.getTraitSet(), input, RelCollations.of(collationsList));
+     call.transformTo(result);
+-    call.getPlanner().setImportance(sort, 0.0);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/UnionToDistinctRule.java b/core/src/main/java/org/apache/calcite/rel/rules/UnionToDistinctRule.java
+index 10ae1f4c7..b7dd0d739 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/UnionToDistinctRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/UnionToDistinctRule.java
+@@ -43,7 +43,7 @@ public class UnionToDistinctRule extends RelOptRule {
+    */
+   public UnionToDistinctRule(Class<? extends Union> unionClazz,
+       RelBuilderFactory relBuilderFactory) {
+-    super(operand(unionClazz, any()), relBuilderFactory, null);
++    super(operandJ(unionClazz, null, u -> !u.all, any()), relBuilderFactory, null);
+   }
+ 
+   @Deprecated // to be removed before 2.0
+@@ -56,9 +56,6 @@ public class UnionToDistinctRule extends RelOptRule {
+ 
+   public void onMatch(RelOptRuleCall call) {
+     final Union union = call.rel(0);
+-    if (union.all) {
+-      return; // nothing to do
+-    }
+     final RelBuilder relBuilder = call.builder();
+     relBuilder.pushAll(union.getInputs());
+     relBuilder.union(true, union.getInputs().size());
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/ProjectMergeRuleWithLongerName.java b/core/src/test/java/org/apache/calcite/plan/volcano/ProjectMergeRuleWithLongerName.java
+new file mode 100644
+index 000000000..5e8ea5404
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/ProjectMergeRuleWithLongerName.java
+@@ -0,0 +1,35 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.plan.volcano;
++
++import org.apache.calcite.rel.core.RelFactories;
++import org.apache.calcite.rel.rules.ProjectMergeRule;
++
++/**
++ * ProjectMergeRule inheritor which has
++ * class name greater than ProjectReduceExpressionsRule class name (String.compareTo()).
++ *
++ * It is needed for RuleQueue.popMatch() method
++ * to apply this rule before ProjectReduceExpressionsRule.
++ */
++class ProjectMergeRuleWithLongerName extends ProjectMergeRule {
++  ProjectMergeRuleWithLongerName() {
++    super(true, RelFactories.LOGICAL_BUILDER);
++  }
++}
++
++// End ProjectMergeRuleWithLongerName.java
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+index 959073d80..145301215 100644
+--- a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.plan.ConventionTraitDef;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptListener;
++import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptRuleCall;
+ import org.apache.calcite.plan.RelOptUtil;
+@@ -34,11 +35,25 @@ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.rules.ProjectRemoveRule;
++import org.apache.calcite.rel.rules.ReduceExpressionsRule;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexLiteral;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.test.RelBuilderTest;
++import org.apache.calcite.tools.NoMergeProjectRelBuilder;
++import org.apache.calcite.tools.Program;
++import org.apache.calcite.tools.Programs;
+ import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.tools.RuleSet;
++import org.apache.calcite.tools.RuleSets;
++
++import com.google.common.collect.ImmutableList;
+ 
+ import org.junit.Ignore;
+ import org.junit.Test;
+ 
++import java.math.BigDecimal;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
+@@ -60,6 +75,7 @@ import static org.junit.Assert.assertEquals;
+ import static org.junit.Assert.assertSame;
+ import static org.junit.Assert.assertThat;
+ import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
+ 
+ /**
+  * Unit test for {@link VolcanoPlanner the optimizer}.
+@@ -472,6 +488,88 @@ public class VolcanoPlannerTest {
+         null);
+   }
+ 
++  /**
++   * Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2223">[CALCITE-2223]
++   * ProjectMergeRule is infinitely matched when is applied after ProjectReduceExpressionsRule</a>.
++   */
++  @Test(timeout = 10000)
++  public void testOomProjectMergeRule() {
++    // It is important to use NoMergeProjectRelBuilder here, otherwise the test-case is not right.
++    // Plain RelBuilder collapses projects and the case becomes not that interesting for planner.
++    RelBuilder relBuilder = NoMergeProjectRelBuilder.create(RelBuilderTest.config().build());
++
++    RexBuilder rexBuilder = relBuilder.getRexBuilder();
++
++    RexLiteral zeroLiteral = rexBuilder.makeExactLiteral(BigDecimal.ZERO);
++    RexNode zeroPlusZero = rexBuilder.makeCall(SqlStdOperatorTable.PLUS, zeroLiteral, zeroLiteral);
++    RexNode zeroEqZero = rexBuilder.makeCall(SqlStdOperatorTable.EQUALS, zeroPlusZero, zeroLiteral);
++    RexLiteral x = rexBuilder.makeLiteral("x");
++
++    // The following pattern is used:   CASE when 0+0=0 then f0 else 'x' end
++    // The idea is RexSimplify does not reduce 0+0
++    RelNode relNode = relBuilder
++        .values(new String[]{"f"}, "1")
++        .project(
++            relBuilder.alias(
++                rexBuilder.makeCall(SqlStdOperatorTable.CASE,
++                    zeroEqZero, relBuilder.field(0), x),
++                "f"))
++        .project(
++            relBuilder.alias(
++                rexBuilder.makeCall(SqlStdOperatorTable.CASE,
++                    zeroEqZero, relBuilder.field(0), x),
++                "f"))
++        .project(
++            relBuilder.alias(
++                rexBuilder.makeCall(SqlStdOperatorTable.CASE,
++                    zeroEqZero, relBuilder.field(0), x),
++                "f"))
++        .project(
++            relBuilder.alias(
++                rexBuilder.makeCall(SqlStdOperatorTable.CASE,
++                    zeroEqZero, relBuilder.field(0), x),
++                "f0"),
++            relBuilder.alias(relBuilder.field(0), "f"))
++        .project(
++            relBuilder.alias(relBuilder.field(0), "f"))
++        .build();
++
++    RelOptPlanner planner = relNode.getCluster().getPlanner();
++    RuleSet ruleSet =
++        RuleSets.ofList(
++            ReduceExpressionsRule.PROJECT_INSTANCE,
++            new ProjectMergeRuleWithLongerName(),
++            EnumerableRules.ENUMERABLE_PROJECT_RULE,
++            EnumerableRules.ENUMERABLE_VALUES_RULE);
++    Program program = Programs.of(ruleSet);
++
++    RelTraitSet toTraits =
++        relNode.getCluster().traitSet()
++            .replace(0, EnumerableConvention.INSTANCE);
++
++    TestListener listener = new TestListener();
++    planner.addListener(listener);
++
++    RelNode output = program.run(planner, relNode, toTraits,
++        ImmutableList.of(), ImmutableList.of());
++
++    // Expected outcomes are:
++    // 1) relation is optimized to simple VALUES
++    // 2) the number of rule invocations is reasonable
++    // 3) planner does not throw OutOfMemoryError
++    assertEquals(
++        "EnumerableValues.ENUMERABLE.[0](type=RecordType(CHAR(1) f),tuples=[{ '1' }])",
++        output.getDigest());
++
++    List<RelOptListener.RelEvent> plannerEvents = listener.getEventList();
++    // As of 2018-09-23 planner produces 101 events.
++    if (plannerEvents.size() > 500) {
++      fail("Too many rules fired: " + plannerEvents.size()
++          + ". The test expects less than 500 planner events to appear");
++    }
++  }
++
+   private void checkEvent(
+       List<RelOptListener.RelEvent> eventList,
+       int iEvent,
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 3491b5360..e9d1e4e41 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -2552,11 +2552,14 @@ public class JdbcTest {
+         .query(
+             "select \"deptno\", \"deptno\" from \"hr\".\"depts\" union select \"deptno\", \"empid\" from \"hr\".\"emps\"")
+         .explainContains(""
+-            + "PLAN=EnumerableUnion(all=[false])\n"
+-            + "  EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t0], deptno0=[$t0])\n"
+-            + "    EnumerableTableScan(table=[[hr, depts]])\n"
+-            + "  EnumerableCalc(expr#0..4=[{inputs}], deptno=[$t1], empid=[$t0])\n"
+-            + "    EnumerableTableScan(table=[[hr, emps]])\n")
++            + "PLAN=EnumerableAggregate(group=[{0, 1}])\n"
++            + "  EnumerableUnion(all=[true])\n"
++            + "    EnumerableCalc(expr#0=[{inputs}], deptno=[$t0], deptno0=[$t0])\n"
++            + "      EnumerableAggregate(group=[{0}])\n"
++            + "        EnumerableTableScan(table=[[hr, depts]])\n"
++            + "    EnumerableCalc(expr#0..1=[{inputs}], deptno=[$t1], empid=[$t0])\n"
++            + "      EnumerableAggregate(group=[{0, 1}])\n"
++            + "        EnumerableTableScan(table=[[hr, emps]])\n")
+         .returnsUnordered(
+             "deptno=10; deptno=110",
+             "deptno=10; deptno=10",
+@@ -3328,7 +3331,14 @@ public class JdbcTest {
+     CalciteAssert.hr()
+         .query(sql)
+         .explainContains(""
+-            + "PLAN=EnumerableUnion(all=[false])")
++            + "PLAN=EnumerableAggregate(group=[{0, 1}])\n"
++            + "  EnumerableUnion(all=[true])\n"
++            + "    EnumerableAggregate(group=[{0, 2}])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], expr#5=[CAST($t1):INTEGER NOT NULL], expr#6=[10], expr#7=[=($t5, $t6)], proj#0..4=[{exprs}], $condition=[$t7])\n"
++            + "        EnumerableTableScan(table=[[hr, emps]])\n"
++            + "    EnumerableAggregate(group=[{0, 2}])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], expr#5=[150], expr#6=[>=($t0, $t5)], proj#0..4=[{exprs}], $condition=[$t6])\n"
++            + "        EnumerableTableScan(table=[[hr, emps]])")
+         .returnsUnordered("empid=100; name=Bill",
+             "empid=110; name=Theodore",
+             "empid=150; name=Sebastian",
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index ae8243810..1fecbfc19 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -1350,7 +1350,6 @@ public class RelOptRulesTest extends RelOptTestBase {
+             + "(select * from emp e1 union all select * from emp e2) r2");
+   }
+ 
+-  @Ignore("cycles")
+   @Test public void testMergeFilterWithJoinCondition() throws Exception {
+     HepProgram program = new HepProgramBuilder()
+         .addRuleInstance(TableScanRule.INSTANCE)
+@@ -1617,7 +1616,6 @@ public class RelOptRulesTest extends RelOptTestBase {
+     sql(sql).with(program).checkUnchanged();
+   }
+ 
+-  @Ignore("cycles")
+   @Test public void testHeterogeneousConversion() throws Exception {
+     // This one tests the planner's ability to correctly
+     // apply different converters on top of a common
+diff --git a/core/src/test/java/org/apache/calcite/tools/NoMergeProjectRelBuilder.java b/core/src/test/java/org/apache/calcite/tools/NoMergeProjectRelBuilder.java
+new file mode 100644
+index 000000000..07bd597be
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/tools/NoMergeProjectRelBuilder.java
+@@ -0,0 +1,45 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.tools;
++
++import org.apache.calcite.plan.Context;
++import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptSchema;
++import org.apache.calcite.test.RelOptRulesTest;
++
++/**
++ * Default {@link RelBuilder} always merges projects, so this class is helpful to craft
++ * non-merged projects for testing purposes like {@link RelOptRulesTest#testOomProjectMergeRule()}.
++ */
++public class NoMergeProjectRelBuilder extends RelBuilder {
++  private NoMergeProjectRelBuilder(Context context, RelOptCluster cluster,
++      RelOptSchema relOptSchema) {
++    super(context, cluster, relOptSchema);
++  }
++
++  public static RelBuilder create(FrameworkConfig config) {
++    RelBuilder defaultBuilder = RelBuilder.create(config);
++    return new NoMergeProjectRelBuilder(config.getContext(), defaultBuilder.cluster,
++        defaultBuilder.relOptSchema);
++  }
++
++  @Override protected boolean shouldMergeProject() {
++    return false;
++  }
++}
++
++// End NoMergeProjectRelBuilder.java
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 23bf02ade..f7d85b860 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -4199,11 +4199,20 @@ LogicalProject(ENAME=[$1])
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-ProjectRel(DNAME=[$10], ENAME=[$1])
+-  FilterRel(condition=[=($10, 'Propane')])
+-    JoinRel(condition=[=($7, $9)], joinType=[inner])
+-      TableAccessRel(table=[[CATALOG, SALES, EMP]])
+-      TableAccessRel(table=[[CATALOG, SALES, DEPT]])
++LogicalProject(DNAME=[$10], ENAME=[$1])
++  LogicalFilter(condition=[=($10, 'Propane')])
++    LogicalJoin(condition=[=($7, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalCalc(expr#0..10=[{inputs}], DNAME=[$t10], ENAME=[$t1])
++  LogicalCalc(expr#0..10=[{inputs}], expr#11=[=($t7, $t9)], expr#12=['Propane'], expr#13=[=($t10, $t12)], expr#14=[AND($t11, $t13)], proj#0..10=[{exprs}], $condition=[$t14])
++    LogicalJoin(condition=[true], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -4432,11 +4441,20 @@ LogicalProject(ENAME=[$1])
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-UnionRel(all=[true])
+-  ProjectRel(EXPR$0=[UPPER($1)])
+-    TableAccessRel(table=[[CATALOG, SALES, EMP]])
+-  ProjectRel(EXPR$0=[LOWER($1)])
+-    TableAccessRel(table=[[CATALOG, SALES, EMP]])
++LogicalUnion(all=[true])
++  LogicalProject(EXPR$0=[UPPER($1)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(EXPR$0=[LOWER($1)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalUnion(all=[true])
++  LogicalCalc(expr#0..8=[{inputs}], expr#9=[UPPER($t1)], EXPR$0=[$t9])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalCalc(expr#0..8=[{inputs}], expr#9=[LOWER($t1)], EXPR$0=[$t9])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/core/src/test/resources/sql/misc.iq b/core/src/test/resources/sql/misc.iq
+index 8b771ff92..243c48852 100644
+--- a/core/src/test/resources/sql/misc.iq
++++ b/core/src/test/resources/sql/misc.iq
+@@ -683,7 +683,7 @@ from "sales_fact_1997" as s
+   join "product_class" as pc on p."product_class_id" = pc."product_class_id"
+ where c."city" = 'San Francisco'
+  and pc."product_department" = 'Snacks';
+-EnumerableCalc(expr#0..56=[{inputs}], product_id=[$t20], time_id=[$t21], customer_id=[$t22], promotion_id=[$t23], store_id=[$t24], store_sales=[$t25], store_cost=[$t26], unit_sales=[$t27], customer_id0=[$t28], account_num=[$t29], lname=[$t30], fname=[$t31], mi=[$t32], address1=[$t33], address2=[$t34], address3=[$t35], address4=[$t36], city=[$t37], state_province=[$t38], postal_code=[$t39], country=[$t40], customer_region_id=[$t41], phone1=[$t42], phone2=[$t43], birthdate=[$t44], marital_status=[$t45], yearly_income=[$t46], gender=[$t47], total_children=[$t48], num_children_at_home=[$t49], education=[$t50], date_accnt_opened=[$t51], member_card=[$t52], occupation=[$t53], houseowner=[$t54], num_cars_owned=[$t55], fullname=[$t56], product_class_id=[$t5], product_id0=[$t6], brand_name=[$t7], product_name=[$t8], SKU=[$t9], SRP=[$t10], gross_weight=[$t11], net_weight=[$t12], recyclable_package=[$t13], low_fat=[$t14], units_per_case=[$t15], cases_per_pallet=[$t16], shelf_width=[$t17], shelf_height=[$t18], shelf_depth=[$t19], product_class_id0=[$t0], product_subcategory=[$t1], product_category=[$t2], product_department=[$t3], product_family=[$t4])
++EnumerableCalc(expr#0..56=[{inputs}], product_id0=[$t20], time_id=[$t21], customer_id=[$t22], promotion_id=[$t23], store_id=[$t24], store_sales=[$t25], store_cost=[$t26], unit_sales=[$t27], customer_id0=[$t28], account_num=[$t29], lname=[$t30], fname=[$t31], mi=[$t32], address1=[$t33], address2=[$t34], address3=[$t35], address4=[$t36], city=[$t37], state_province=[$t38], postal_code=[$t39], country=[$t40], customer_region_id=[$t41], phone1=[$t42], phone2=[$t43], birthdate=[$t44], marital_status=[$t45], yearly_income=[$t46], gender=[$t47], total_children=[$t48], num_children_at_home=[$t49], education=[$t50], date_accnt_opened=[$t51], member_card=[$t52], occupation=[$t53], houseowner=[$t54], num_cars_owned=[$t55], fullname=[$t56], product_class_id0=[$t5], product_id=[$t6], brand_name=[$t7], product_name=[$t8], SKU=[$t9], SRP=[$t10], gross_weight=[$t11], net_weight=[$t12], recyclable_package=[$t13], low_fat=[$t14], units_per_case=[$t15], cases_per_pallet=[$t16], shelf_width=[$t17], shelf_height=[$t18], shelf_depth=[$t19], product_class_id=[$t0], product_subcategory=[$t1], product_category=[$t2], product_department=[$t3], product_family=[$t4])
+   EnumerableJoin(condition=[=($6, $20)], joinType=[inner])
+     EnumerableJoin(condition=[=($0, $5)], joinType=[inner])
+       EnumerableCalc(expr#0..4=[{inputs}], expr#5=['Snacks'], expr#6=[=($t3, $t5)], proj#0..4=[{exprs}], $condition=[$t6])
+diff --git a/spark/src/test/java/org/apache/calcite/test/SparkAdapterTest.java b/spark/src/test/java/org/apache/calcite/test/SparkAdapterTest.java
+index f43f90e60..2c8a1418e 100644
+--- a/spark/src/test/java/org/apache/calcite/test/SparkAdapterTest.java
++++ b/spark/src/test/java/org/apache/calcite/test/SparkAdapterTest.java
+@@ -622,11 +622,13 @@ public class SparkAdapterTest {
+         + "where x > 1";
+ 
+     final String plan = "PLAN="
+-        + "EnumerableUnion(all=[false])\n"
+-        + "  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[>($t0, $t2)], X=[$t0], $condition=[$t3])\n"
+-        + "    EnumerableValues(tuples=[[{ 1, 'a' }, { 2, 'b' }]])\n"
+-        + "  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[>($t0, $t2)], X=[$t0], $condition=[$t3])\n"
+-        + "    EnumerableValues(tuples=[[{ 1, 'a' }, { 2, 'b' }, { 1, 'b' }, { 2, 'c' }, { 2, 'c' }]])\n\n";
++        + "EnumerableAggregate(group=[{0}])\n"
++        + "  EnumerableUnion(all=[true])\n"
++        + "    EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[>($t0, $t2)], X=[$t0], $condition=[$t3])\n"
++        + "      EnumerableValues(tuples=[[{ 1, 'a' }, { 2, 'b' }]])\n"
++        + "    EnumerableAggregate(group=[{0}])\n"
++        + "      EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[>($t0, $t2)], proj#0..1=[{exprs}], $condition=[$t3])\n"
++        + "        EnumerableValues(tuples=[[{ 1, 'a' }, { 2, 'b' }, { 1, 'b' }, { 2, 'c' }, { 2, 'c' }]])\n\n";
+ 
+     final String expectedResult = "X=2";
+ 

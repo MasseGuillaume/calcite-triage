@@ -1,0 +1,1550 @@
+diff --git a/core/src/main/codegen/default_config.fmpp b/core/src/main/codegen/default_config.fmpp
+index 5f48306c6..a9b27639a 100644
+--- a/core/src/main/codegen/default_config.fmpp
++++ b/core/src/main/codegen/default_config.fmpp
+@@ -429,6 +429,12 @@ parser: {
+   truncateStatementParserMethods: [
+   ]
+ 
++  # List of methods for parsing extensions to "GRANT" or "REVOKE" calls.
++  # Each must accept arguments "(SqlParserPos pos)".
++  # Example: "SqlGrant".
++  privilegeStatementParserMethods: [
++  ]
++
+   # Binary operators tokens.
+   # Example: "< INFIX_CAST: \"::\" >".
+   binaryOperatorsTokens: [
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 78f9f590e..6841bfc39 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -1161,6 +1161,10 @@ SqlNode SqlStmt() :
+         stmt = SqlTruncate()
+     |
+ </#if>
++<#list (parser.privilegeStatementParserMethods!default.parser.privilegeStatementParserMethods) as method>
++        stmt = ${method}
++    |
++</#list>
+         stmt = OrderedQueryOrExpr(ExprContext.ACCEPT_QUERY)
+     |
+         stmt = SqlExplain()
+diff --git a/core/src/main/java/org/apache/calcite/access/CalcitePrincipal.java b/core/src/main/java/org/apache/calcite/access/CalcitePrincipal.java
+new file mode 100644
+index 000000000..a9a3d0f92
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/access/CalcitePrincipal.java
+@@ -0,0 +1,82 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.access;
++
++import org.apache.commons.lang.StringUtils;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++import java.security.Principal;
++import java.util.Comparator;
++import java.util.Objects;
++
++/**
++ * CalcitePrincipal is a simple implementation of {@link Principal}
++ * that represents a user. CalcitePrincipal ignore the case of the
++ * name when comparing two principals.
++ */
++public class CalcitePrincipal implements Principal, Comparable<CalcitePrincipal> {
++
++  public static final CalcitePrincipalComparator COMPARATOR = new CalcitePrincipalComparator();
++
++  private final String name;
++
++  public CalcitePrincipal(String name) {
++    this.name = name;
++  }
++
++  @Override public String getName() {
++    return this.name;
++  }
++
++  @Override public String toString() {
++    return this.name;
++  }
++
++  @Override public boolean equals(@Nullable Object o) {
++    if (this == o) {
++      return true;
++    } else if (o != null && this.getClass() == o.getClass()) {
++      CalcitePrincipal that = (CalcitePrincipal) o;
++      return StringUtils.equalsIgnoreCase(this.name, that.name);
++    } else {
++      return false;
++    }
++  }
++
++  @Override public int hashCode() {
++    return Objects.hash(StringUtils.upperCase(this.name));
++  }
++
++  @Override public int compareTo(CalcitePrincipal o) {
++    return COMPARATOR.compare(this, o);
++  }
++
++  /**
++   * Comparator for {@link CalcitePrincipal}.
++   * This comparator ignores the case of the name when comparing two principals.
++   */
++  public static class CalcitePrincipalComparator implements Comparator<CalcitePrincipal> {
++
++    private CalcitePrincipalComparator() {
++    }
++
++    @Override public int compare(CalcitePrincipal p1, CalcitePrincipal p2) {
++      return String.CASE_INSENSITIVE_ORDER.compare(p1.name, p2.name);
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/access/CalcitePrincipalFactory.java b/core/src/main/java/org/apache/calcite/access/CalcitePrincipalFactory.java
+new file mode 100644
+index 000000000..f89bec650
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/access/CalcitePrincipalFactory.java
+@@ -0,0 +1,48 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.access;
++
++import com.google.common.cache.CacheBuilder;
++import com.google.common.cache.CacheLoader;
++import com.google.common.cache.LoadingCache;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++/**
++ * Factory for {@link CalcitePrincipal}.
++ */
++public class CalcitePrincipalFactory {
++
++  public static final CalcitePrincipalFactory INSTANCE = new CalcitePrincipalFactory();
++
++  private final LoadingCache<String, CalcitePrincipal> cache =
++      CacheBuilder.newBuilder().build(CacheLoader.from(CalcitePrincipalFactory::createInternal));
++
++  private CalcitePrincipalFactory() {
++  }
++
++  private static CalcitePrincipal createInternal(String name) {
++    return new CalcitePrincipal(name);
++  }
++
++  public static @Nullable CalcitePrincipal create(@Nullable String name) {
++    if (name == null) {
++      return null;
++    }
++    return INSTANCE.cache.getUnchecked(name);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/access/package-info.java b/core/src/main/java/org/apache/calcite/access/package-info.java
+new file mode 100644
+index 000000000..3b3a92a5d
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/access/package-info.java
+@@ -0,0 +1,28 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/**
++ * Calcite Access Control.
++ */
++@DefaultQualifier(value = NonNull.class, locations = TypeUseLocation.FIELD)
++@DefaultQualifier(value = NonNull.class, locations = TypeUseLocation.PARAMETER)
++@DefaultQualifier(value = NonNull.class, locations = TypeUseLocation.RETURN)
++package org.apache.calcite.access;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++import org.checkerframework.framework.qual.TypeUseLocation;
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+index 3999a6ce9..0b20d790c 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+@@ -122,4 +122,10 @@ public interface CalciteConnectionConfig extends ConnectionConfig {
+    * {@code defaultMetaColumnFactory} is not null, the result is never null. */
+   <T> @PolyNull T metaColumnFactory(Class<T> metaColumnFactoryClass,
+       @PolyNull T defaultMetaColumnFactory);
++
++  /** Returns the value of {@link CalciteConnectionProperty#ACCESS_CONTROL}. */
++  boolean accessControl();
++
++  /** Returns the value of {@link CalciteConnectionProperty#USER}. */
++  String user();
+ }
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+index 7d9f9f76d..a11f3ea96 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+@@ -228,4 +228,13 @@ public class CalciteConnectionConfigImpl extends ConnectionConfigImpl
+     return CalciteConnectionProperty.META_COLUMN_FACTORY.wrap(properties)
+         .getPlugin(metaColumnFactoryClass, defaultMetaColumnFactory);
+   }
++
++  @Override public boolean accessControl() {
++    return CalciteConnectionProperty.ACCESS_CONTROL.wrap(properties)
++        .getBoolean();
++  }
++
++  @Override public String user() {
++    return CalciteConnectionProperty.USER.wrap(properties).getString();
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+index 7e4b96562..280739557 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+@@ -184,7 +184,13 @@ public enum CalciteConnectionProperty implements ConnectionProperty {
+   LENIENT_OPERATOR_LOOKUP("lenientOperatorLookup", Type.BOOLEAN, false, false),
+ 
+   /** Whether to enable top-down optimization in Volcano planner. */
+-  TOPDOWN_OPT("topDownOpt", Type.BOOLEAN, CalciteSystemProperty.TOPDOWN_OPT.value(), false);
++  TOPDOWN_OPT("topDownOpt", Type.BOOLEAN, CalciteSystemProperty.TOPDOWN_OPT.value(), false),
++
++  /** Whether to enable access control, default false. */
++  ACCESS_CONTROL("accessControl", Type.BOOLEAN, false, false),
++
++  /** User name. */
++  USER("user", Type.STRING, null, false);
+ 
+   private final String camelName;
+   private final Type type;
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+index 073b42565..6ee458ae7 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+@@ -68,6 +68,8 @@ import org.apache.calcite.util.BuiltInMethod;
+ import org.apache.calcite.util.Holder;
+ import org.apache.calcite.util.Util;
+ 
++import org.apache.commons.lang.StringUtils;
++
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ 
+@@ -427,7 +429,8 @@ abstract class CalciteConnectionImpl
+               .deriveTimeFrameSet(TimeFrames.CORE);
+       final long localOffset = timeZone.getOffset(time);
+       final long currentOffset = localOffset;
+-      final String user = "sa";
++      final String user = StringUtils.isBlank(connection.config().user())
++          ? "sa" : connection.config().user();
+       final String systemUser = System.getProperty("user.name");
+       final String localeName = connection.config().locale();
+       final Locale locale = localeName != null
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
+index 418b9e1a6..f771ad513 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.schema.TableMacro;
+ import org.apache.calcite.schema.Wrapper;
+ import org.apache.calcite.schema.impl.MaterializedViewTable;
+ import org.apache.calcite.schema.impl.StarTable;
++import org.apache.calcite.sql.SqlAccessType;
+ import org.apache.calcite.util.NameMap;
+ import org.apache.calcite.util.NameMultimap;
+ import org.apache.calcite.util.NameSet;
+@@ -40,6 +41,7 @@ import com.google.common.collect.ImmutableSortedSet;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
++import java.security.Principal;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.List;
+@@ -47,6 +49,7 @@ import java.util.Map;
+ import java.util.NavigableMap;
+ import java.util.NavigableSet;
+ import java.util.Set;
++import java.util.TreeMap;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ 
+@@ -579,6 +582,12 @@ public abstract class CalciteSchema {
+     }
+ 
+     public abstract Table getTable();
++
++    public abstract SqlAccessType getAccessType(Principal p);
++
++    public abstract void grant(Principal p, SqlAccessType grant);
++
++    public abstract void revoke(Principal p, SqlAccessType revoke);
+   }
+ 
+   /** Membership of a type in a schema. */
+@@ -739,16 +748,37 @@ public abstract class CalciteSchema {
+   public static class TableEntryImpl extends TableEntry {
+     private final Table table;
+ 
++    private final Map<Principal, SqlAccessType> privileges;
++
+     /** Creates a TableEntryImpl. */
+     public TableEntryImpl(CalciteSchema schema, String name, Table table,
+         ImmutableList<String> sqls) {
+       super(schema, name, sqls);
+       this.table = requireNonNull(table, "table");
++      this.privileges = new TreeMap<>();
+     }
+ 
+     @Override public Table getTable() {
+       return table;
+     }
++
++    @Override public SqlAccessType getAccessType(Principal p) {
++      return privileges.getOrDefault(p, SqlAccessType.createNoneAccess());
++    }
++
++    @Override public void grant(Principal p, SqlAccessType grant) {
++      SqlAccessType access =
++          privileges.getOrDefault(p, SqlAccessType.createNoneAccess());
++      access.add(grant);
++      privileges.put(p, access);
++    }
++
++    @Override public void revoke(Principal p, SqlAccessType revoke) {
++      SqlAccessType access =
++          privileges.getOrDefault(p, SqlAccessType.createNoneAccess());
++      access.remove(revoke);
++      privileges.put(p, access);
++    }
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+index 29a6f07c0..91054f06a 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.prepare;
+ 
++import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.linq4j.tree.TableExpressionFactory;
+@@ -50,6 +51,7 @@ import org.apache.calcite.schema.Wrapper;
+ import org.apache.calcite.sql.SqlAccessType;
+ import org.apache.calcite.sql.validate.SqlModality;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
++import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.sql2rel.InitializerExpressionFactory;
+ import org.apache.calcite.sql2rel.NullInitializerExpressionFactory;
+ import org.apache.calcite.util.ImmutableBitSet;
+@@ -60,6 +62,7 @@ import com.google.common.collect.ImmutableList;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
++import java.security.Principal;
+ import java.util.AbstractList;
+ import java.util.Collection;
+ import java.util.List;
+@@ -362,8 +365,16 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+     return SqlMonotonicity.NOT_MONOTONIC;
+   }
+ 
+-  @Override public SqlAccessType getAllowedAccess() {
+-    return SqlAccessType.ALL;
++  @Override public SqlAccessType getAllowedAccess(Principal p) {
++    CalciteCatalogReader catalogReader = (CalciteCatalogReader) requireNonNull(schema, "schema");
++    CalciteConnectionConfig config = catalogReader.config;
++    if (config == null || !config.accessControl()) {
++      return SqlAccessType.ALL;
++    }
++
++    CalciteSchema.TableEntry entry =
++        SqlValidatorUtil.getTableEntry(catalogReader, names);
++    return requireNonNull(entry, "entry").getAccessType(p);
+   }
+ 
+   /** Helper for {@link #getColumnStrategies()}. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAccessEnum.java b/core/src/main/java/org/apache/calcite/sql/SqlAccessEnum.java
+index 80d941142..b1c8d2490 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAccessEnum.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAccessEnum.java
+@@ -19,6 +19,8 @@ package org.apache.calcite.sql;
+ /**
+  * Access type.
+  */
+-public enum SqlAccessEnum {
+-  SELECT, UPDATE, INSERT, DELETE;
++public enum SqlAccessEnum implements Symbolizable {
++  // Actually, ALL is not a valid access type,
++  // but we use it to simplify the parser
++  SELECT, UPDATE, INSERT, DELETE, ALL;
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAccessType.java b/core/src/main/java/org/apache/calcite/sql/SqlAccessType.java
+index d33a7e555..fc39fd2c8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAccessType.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAccessType.java
+@@ -50,6 +50,22 @@ public class SqlAccessType {
+     return accessEnums.contains(access);
+   }
+ 
++  public boolean add(SqlAccessEnum access) {
++    return accessEnums.add(access);
++  }
++
++  public boolean add(SqlAccessType accessType) {
++    return accessEnums.addAll(accessType.accessEnums);
++  }
++
++  public boolean remove(SqlAccessEnum access) {
++    return accessEnums.remove(access);
++  }
++
++  public boolean remove(SqlAccessType accessType) {
++    return accessEnums.removeAll(accessType.accessEnums);
++  }
++
+   @Override public String toString() {
+     return accessEnums.toString();
+   }
+@@ -71,4 +87,12 @@ public class SqlAccessType {
+     String[] accessNames = accessString.split(",");
+     return create(accessNames);
+   }
++
++  public static SqlAccessType createNoneAccess() {
++    return new SqlAccessType(EnumSet.noneOf(SqlAccessEnum.class));
++  }
++
++  public static SqlAccessType createAllAccess() {
++    return new SqlAccessType(EnumSet.allOf(SqlAccessEnum.class));
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index ae44f495a..0ad545e21 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -1245,6 +1245,12 @@ public enum SqlKind {
+   /** {@code DROP FUNCTION} DDL statement. */
+   DROP_FUNCTION,
+ 
++  /** {@code GRANT} DDL statement. */
++  GRANT,
++
++  /** {@code REVOKE} DDL statement. */
++  REVOKE,
++
+   /** DDL statement not handled above.
+    *
+    * <p><b>Note to other projects</b>: If you are extending Calcite's SQL parser
+@@ -1317,6 +1323,7 @@ public enum SqlKind {
+           CREATE_SEQUENCE, ALTER_SEQUENCE, DROP_SEQUENCE,
+           CREATE_INDEX, ALTER_INDEX, DROP_INDEX,
+           CREATE_TYPE, DROP_TYPE,
++          GRANT, REVOKE,
+           SET_OPTION, OTHER_DDL);
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/ddl/SqlAuthCommand.java b/core/src/main/java/org/apache/calcite/sql/ddl/SqlAuthCommand.java
+new file mode 100644
+index 000000000..f634a3e82
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/ddl/SqlAuthCommand.java
+@@ -0,0 +1,62 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.ddl;
++
++import org.apache.calcite.sql.SqlDdl;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++import com.google.common.collect.ImmutableList;
++
++import java.util.List;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Base class for parse tree of {@code GRANT} and {@code REVOKE} statements.
++ */
++public abstract class SqlAuthCommand extends SqlDdl {
++
++  public final SqlNodeList accesses;
++  public final SqlNodeList objects;
++  public final ObjectType type;
++  public final SqlNodeList users;
++
++  /** Creates a {@code SqlAuthorization}. */
++  protected SqlAuthCommand(SqlOperator operator, SqlParserPos pos, SqlNodeList accesses,
++      SqlNodeList objects, ObjectType type, SqlNodeList users) {
++    super(operator, pos);
++    this.accesses = requireNonNull(accesses, "accesses");
++    this.objects = requireNonNull(objects, "objects");
++    this.type = requireNonNull(type, "type");
++    this.users = requireNonNull(users, "users");
++  }
++
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableList.of(accesses, objects, users);
++  }
++
++  /**
++   * Object type for SqlAuthCommand.
++   */
++  public enum ObjectType {
++    TABLE, SCHEMA, ROOT_SCHEMA
++  }
++
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java b/core/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+index 46ed8ed08..0a5acbd29 100644
+--- a/core/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
++++ b/core/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+@@ -167,6 +167,18 @@ public class SqlDdlNodes {
+     };
+   }
+ 
++  /** Creates a Grant Privilege. */
++  public static SqlGrant grant(SqlParserPos pos, SqlNodeList privilegeList,
++      SqlNodeList objectList, SqlAuthCommand.ObjectType type, SqlNodeList userList) {
++    return new SqlGrant(pos, privilegeList, objectList, type, userList);
++  }
++
++  /** Creates a Revoke Privilege. */
++  public static SqlRevoke revoke(SqlParserPos pos, SqlNodeList privilegeList,
++      SqlNodeList objectList, SqlAuthCommand.ObjectType type, SqlNodeList userList) {
++    return new SqlRevoke(pos, privilegeList, objectList, type, userList);
++  }
++
+   /** File type for CREATE FUNCTION. */
+   public enum FileType {
+     FILE,
+diff --git a/core/src/main/java/org/apache/calcite/sql/ddl/SqlGrant.java b/core/src/main/java/org/apache/calcite/sql/ddl/SqlGrant.java
+new file mode 100644
+index 000000000..f740b80bb
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/ddl/SqlGrant.java
+@@ -0,0 +1,57 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.ddl;
++
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++/**
++ * Parse tree for {@code GRANT} statement.
++ */
++public class SqlGrant extends SqlAuthCommand {
++
++  private static final SqlOperator OPERATOR =
++      new SqlSpecialOperator("GRANT", SqlKind.GRANT);
++
++  /**
++   * Creates a SqlGrant.
++   */
++  public SqlGrant(SqlParserPos pos, SqlNodeList accesses,
++      SqlNodeList objects, ObjectType type, SqlNodeList users) {
++    super(OPERATOR, pos, accesses, objects, type, users);
++  }
++
++  @Override public SqlKind getKind() {
++    return SqlKind.GRANT;
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    writer.keyword("GRANT");
++    accesses.unparse(writer, leftPrec, rightPrec);
++    writer.keyword("ON");
++    if (type == ObjectType.SCHEMA) {
++      writer.keyword("ALL TABLES IN SCHEMA");
++    }
++    objects.unparse(writer, leftPrec, rightPrec);
++    writer.keyword("TO");
++    users.unparse(writer, leftPrec, rightPrec);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/ddl/SqlRevoke.java b/core/src/main/java/org/apache/calcite/sql/ddl/SqlRevoke.java
+new file mode 100644
+index 000000000..eeee83f2b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/ddl/SqlRevoke.java
+@@ -0,0 +1,54 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.ddl;
++
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++/**
++ * Parse tree for {@code REVOKE} statement.
++ */
++public class SqlRevoke extends SqlAuthCommand {
++  private static final SqlOperator OPERATOR =
++      new SqlSpecialOperator("REVOKE", SqlKind.REVOKE);
++
++  /** Creates a SqlRevoke. */
++  public SqlRevoke(SqlParserPos pos, SqlNodeList accesses,
++      SqlNodeList objects, ObjectType type, SqlNodeList users) {
++    super(OPERATOR, pos, accesses, objects, type, users);
++  }
++
++  @Override public SqlKind getKind() {
++    return SqlKind.REVOKE;
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    writer.keyword("REVOKE");
++    accesses.unparse(writer, leftPrec, rightPrec);
++    writer.keyword("ON");
++    if (type == ObjectType.SCHEMA) {
++      writer.keyword("ALL TABLES IN SCHEMA");
++    }
++    objects.unparse(writer, leftPrec, rightPrec);
++    writer.keyword("FROM");
++    users.unparse(writer, leftPrec, rightPrec);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/DelegatingSqlValidatorTable.java b/core/src/main/java/org/apache/calcite/sql/validate/DelegatingSqlValidatorTable.java
+index b99322a6e..dce472f07 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/DelegatingSqlValidatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/DelegatingSqlValidatorTable.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.sql.validate;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.sql.SqlAccessType;
+ 
++import java.security.Principal;
+ import java.util.List;
+ 
+ /**
+@@ -49,7 +50,7 @@ public abstract class DelegatingSqlValidatorTable implements SqlValidatorTable {
+     return table.getMonotonicity(columnName);
+   }
+ 
+-  @Override public SqlAccessType getAllowedAccess() {
+-    return table.getAllowedAccess();
++  @Override public SqlAccessType getAllowedAccess(Principal p) {
++    return table.getAllowedAccess(p);
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 8612da78a..29f97281b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -16,6 +16,9 @@
+  */
+ package org.apache.calcite.sql.validate;
+ 
++import org.apache.calcite.access.CalcitePrincipal;
++import org.apache.calcite.access.CalcitePrincipalFactory;
++import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.linq4j.function.Functions;
+ import org.apache.calcite.plan.RelOptTable;
+@@ -149,6 +152,7 @@ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.Optional;
+ import java.util.Set;
+ import java.util.TreeSet;
+ import java.util.function.BiFunction;
+@@ -5457,7 +5461,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       @Nullable SqlValidatorTable table,
+       SqlAccessEnum requiredAccess) {
+     if (table != null) {
+-      SqlAccessType access = table.getAllowedAccess();
++      CalcitePrincipal p =
++          CalcitePrincipalFactory.create(Optional.ofNullable(catalogReader.getConfig())
++              .orElse(CalciteConnectionConfig.DEFAULT)
++              .user());
++      SqlAccessType access = table.getAllowedAccess(p);
+       if (!access.allowsAccess(requiredAccess)) {
+         throw newValidationError(node,
+             RESOURCE.accessNotAllowed(requiredAccess.name(),
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorTable.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorTable.java
+index badd2d899..1e77cb5a8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorTable.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.schema.Wrapper;
+ import org.apache.calcite.sql.SqlAccessType;
+ import org.apache.calcite.sql2rel.InitializerContext;
+ 
++import java.security.Principal;
+ import java.util.List;
+ 
+ /**
+@@ -45,7 +46,7 @@ public interface SqlValidatorTable extends Wrapper {
+   /**
+    * Returns the access type of the table.
+    */
+-  SqlAccessType getAllowedAccess();
++  SqlAccessType getAllowedAccess(Principal p);
+ 
+   boolean supportsModality(SqlModality modality);
+ 
+diff --git a/server/src/main/codegen/config.fmpp b/server/src/main/codegen/config.fmpp
+index e5c3eaf4d..67f46a56a 100644
+--- a/server/src/main/codegen/config.fmpp
++++ b/server/src/main/codegen/config.fmpp
+@@ -27,11 +27,13 @@ data: {
+     # List of import statements.
+     imports: [
+       "org.apache.calcite.schema.ColumnStrategy"
++      "org.apache.calcite.sql.SqlAccessEnum"
+       "org.apache.calcite.sql.SqlCreate"
+       "org.apache.calcite.sql.SqlDrop"
+       "org.apache.calcite.sql.SqlTruncate"
+       "org.apache.calcite.sql.ddl.SqlCreateTableLike"
+       "org.apache.calcite.sql.ddl.SqlDdlNodes"
++      "org.apache.calcite.sql.ddl.SqlAuthCommand"
+     ]
+ 
+     # List of new keywords. Example: "DATABASES", "TABLES". If the keyword is
+@@ -44,6 +46,8 @@ data: {
+       "JAR"
+       "FILE"
+       "ARCHIVE"
++      "ROOT"
++      "TABLES"
+     ]
+ 
+     # List of non-reserved keywords to add;
+@@ -57,6 +61,8 @@ data: {
+       "JAR"
+       "FILE"
+       "ARCHIVE"
++      "ROOT"
++      "TABLES"
+     ]
+ 
+     # List of methods for parsing extensions to "CREATE [OR REPLACE]" calls.
+@@ -84,12 +90,17 @@ data: {
+       "SqlDropFunction"
+     ]
+ 
+-  # List of methods for parsing extensions to "TRUNCATE" calls.
+-  # Each must accept arguments "(SqlParserPos pos)".
+-  # Example: "SqlTruncateTable".
+-  truncateStatementParserMethods: [
+-    "SqlTruncateTable"
+-  ]
++    # List of methods for parsing extensions to "TRUNCATE" calls.
++    # Each must accept arguments "(SqlParserPos pos)".
++    # Example: "SqlTruncateTable".
++    truncateStatementParserMethods: [
++      "SqlTruncateTable"
++    ]
++
++    privilegeStatementParserMethods: [
++      "SqlGrant()",
++      "SqlRevoke()"
++    ]
+ 
+     # List of files in @includes directory that have parser method
+     # implementations for parsing custom SQL statements, literals or types
+diff --git a/server/src/main/codegen/includes/parserImpls.ftl b/server/src/main/codegen/includes/parserImpls.ftl
+index 8449b9d4b..f55966955 100644
+--- a/server/src/main/codegen/includes/parserImpls.ftl
++++ b/server/src/main/codegen/includes/parserImpls.ftl
+@@ -487,3 +487,129 @@ SqlDrop SqlDropFunction(Span s, boolean replace) :
+         return SqlDdlNodes.dropFunction(s.end(this), ifExists, id);
+     }
+ }
++
++SqlAuthCommand SqlGrant() :
++{
++    Span s = Span.of();
++    SqlNodeList accesses = SqlNodeList.EMPTY;
++    SqlNodeList objects = SqlNodeList.EMPTY;
++    SqlAuthCommand.ObjectType type;
++    SqlNodeList users = SqlNodeList.EMPTY;
++}
++{
++    <GRANT> accesses = privilegeAccesses()
++    <ON> {
++        objects = new SqlNodeList(getPos());
++    }
++    type = privilegeObjects(objects)
++    <TO> users = privilegeUsers()
++    {
++        return SqlDdlNodes.grant(s.end(this), accesses, objects, type, users);
++    }
++}
++
++SqlAuthCommand SqlRevoke() :
++{
++    Span s = Span.of();
++    SqlNodeList accesses = SqlNodeList.EMPTY;
++    SqlNodeList objects = SqlNodeList.EMPTY;
++    SqlAuthCommand.ObjectType type;
++    SqlNodeList users = SqlNodeList.EMPTY;
++}
++{
++    <REVOKE> accesses = privilegeAccesses()
++    <ON> {
++        objects = new SqlNodeList(getPos());
++    }
++    type = privilegeObjects(objects)
++    <FROM> users = privilegeUsers()
++    {
++        return SqlDdlNodes.revoke(s.end(this), accesses, objects, type, users);
++    }
++}
++
++
++SqlNode access() :
++{
++}
++{
++    <SELECT> { return SqlAccessEnum.SELECT.symbol(getPos()); }
++    |
++    <UPDATE> { return SqlAccessEnum.UPDATE.symbol(getPos()); }
++    |
++    <INSERT> { return SqlAccessEnum.INSERT.symbol(getPos()); }
++    |
++    <DELETE> { return SqlAccessEnum.DELETE.symbol(getPos()); }
++}
++
++SqlNodeList privilegeAccesses() :
++{
++    SqlNode e;
++    SqlNodeList accesses = new SqlNodeList(getPos());
++}
++{
++    e = access() {
++        accesses.add(e);
++    }
++    (
++        <COMMA> e = access() {
++            accesses.add(e);
++        }
++    )*
++    {
++        return accesses;
++    }
++    |
++    <ALL> [<PRIVILEGES>] {
++        accesses.add(SqlAccessEnum.ALL.symbol(getPos()));
++        return accesses;
++    }
++}
++
++SqlAuthCommand.ObjectType privilegeObjects(SqlNodeList objects) :
++{
++    SqlNode e;
++    SqlAuthCommand.ObjectType type = SqlAuthCommand.ObjectType.TABLE;
++}
++{
++    (
++        LOOKAHEAD(4)
++        <ALL> <TABLES> <IN> <ROOT> <SCHEMA> {
++            return SqlAuthCommand.ObjectType.ROOT_SCHEMA;
++        }
++    |
++        <ALL> <TABLES> <IN> <SCHEMA> { type = SqlAuthCommand.ObjectType.SCHEMA; }
++    |
++        [<TABLE>] { type = SqlAuthCommand.ObjectType.TABLE; }
++    )
++    e = CompoundIdentifier() {
++        objects.add(e);
++    }
++    (
++        <COMMA> e = CompoundIdentifier() {
++            objects.add(e);
++        }
++    )*
++    {
++        return type;
++    }
++}
++
++SqlNodeList privilegeUsers() :
++{
++    SqlNode e;
++    SqlNodeList users = new SqlNodeList(getPos());
++}
++{
++    e = SimpleIdentifier() {
++        users.add(e);
++    }
++    (
++        <COMMA> e = SimpleIdentifier() {
++            users.add(e);
++        }
++    )*
++    {
++        return users;
++    }
++}
+diff --git a/server/src/main/java/org/apache/calcite/server/ServerDdlExecutor.java b/server/src/main/java/org/apache/calcite/server/ServerDdlExecutor.java
+index a2a326ca6..cc38642a1 100644
+--- a/server/src/main/java/org/apache/calcite/server/ServerDdlExecutor.java
++++ b/server/src/main/java/org/apache/calcite/server/ServerDdlExecutor.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.server;
+ 
++import org.apache.calcite.access.CalcitePrincipalFactory;
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.adapter.jdbc.JdbcSchema;
+ import org.apache.calcite.avatica.AvaticaUtils;
+@@ -44,6 +45,8 @@ import org.apache.calcite.schema.Wrapper;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.schema.impl.ViewTableMacro;
++import org.apache.calcite.sql.SqlAccessEnum;
++import org.apache.calcite.sql.SqlAccessType;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlDataTypeSpec;
+ import org.apache.calcite.sql.SqlIdentifier;
+@@ -55,6 +58,7 @@ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.SqlWriterConfig;
+ import org.apache.calcite.sql.ddl.SqlAttributeDefinition;
++import org.apache.calcite.sql.ddl.SqlAuthCommand;
+ import org.apache.calcite.sql.ddl.SqlColumnDeclaration;
+ import org.apache.calcite.sql.ddl.SqlCreateForeignSchema;
+ import org.apache.calcite.sql.ddl.SqlCreateFunction;
+@@ -66,6 +70,8 @@ import org.apache.calcite.sql.ddl.SqlCreateType;
+ import org.apache.calcite.sql.ddl.SqlCreateView;
+ import org.apache.calcite.sql.ddl.SqlDropObject;
+ import org.apache.calcite.sql.ddl.SqlDropSchema;
++import org.apache.calcite.sql.ddl.SqlGrant;
++import org.apache.calcite.sql.ddl.SqlRevoke;
+ import org.apache.calcite.sql.ddl.SqlTruncateTable;
+ import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+@@ -661,6 +667,141 @@ public class ServerDdlExecutor extends DdlExecutorImpl {
+     schemaPlus.add(pair.right, viewTableMacro);
+   }
+ 
++  /** Executes a {@code GRANT Privilege} command. */
++  public void execute(SqlGrant grant,
++      CalcitePrepare.Context context) {
++    SqlAccessType accessType = getSqlAccessType(grant.accesses);
++
++    if (grant.type == SqlAuthCommand.ObjectType.TABLE) {
++      grantAccessForTable(grant, context, accessType);
++    } else if (grant.type == SqlAuthCommand.ObjectType.SCHEMA) {
++      grantAccessForSchema(grant, context, accessType);
++    } else if (grant.type == SqlAuthCommand.ObjectType.ROOT_SCHEMA) {
++      grantAccessForRootSchema(grant, context, accessType);
++    } else {
++      throw new AssertionError("Unsupported object type: " + grant.type);
++    }
++  }
++
++  private void grantAccessForTable(SqlGrant grant, CalcitePrepare.Context context,
++      SqlAccessType accessType) {
++    for (SqlNode table : grant.objects) {
++      final Pair<CalciteSchema, String> pair =
++          schema(context, true, (SqlIdentifier) table);
++      for (SqlNode user : grant.users) {
++        CalciteSchema.TableEntry tableEntry = pair.left.getTable(pair.right, true);
++        if (tableEntry == null) {
++          throw SqlUtil.newContextException(table.getParserPosition(),
++              RESOURCE.tableNotFound(pair.right));
++        }
++        tableEntry.grant(CalcitePrincipalFactory.create(user.toString()), accessType);
++      }
++    }
++  }
++
++  private void grantAccessForSchema(SqlGrant grant,
++      CalcitePrepare.Context context, SqlAccessType accessType) {
++    for (SqlNode s : grant.objects) {
++      CalciteSchema schema = schema(context, true, ((SqlIdentifier) s).names);
++      for (String tableName : schema.getTableNames()) {
++        CalciteSchema.TableEntry tableEntry = schema.getTable(tableName, true);
++        for (SqlNode user : grant.users) {
++          tableEntry.grant(CalcitePrincipalFactory.create(user.toString()), accessType);
++        }
++      }
++    }
++  }
++
++  private void grantAccessForRootSchema(SqlGrant grant,
++      CalcitePrepare.Context context, SqlAccessType accessType) {
++    CalciteSchema schema = context.getMutableRootSchema();
++    for (String tableName : schema.getTableNames()) {
++      CalciteSchema.TableEntry tableEntry = schema.getTable(tableName, true);
++      for (SqlNode user : grant.users) {
++        tableEntry.grant(CalcitePrincipalFactory.create(user.toString()), accessType);
++      }
++    }
++  }
++
++  public void execute(SqlRevoke revoke,
++      CalcitePrepare.Context context) {
++    SqlAccessType accessType = getSqlAccessType(revoke.accesses);
++
++    if (revoke.type == SqlAuthCommand.ObjectType.TABLE) {
++      revokeAccessForTable(revoke, context, accessType);
++    } else if (revoke.type == SqlAuthCommand.ObjectType.SCHEMA) {
++      revokeAccessForSchema(revoke, context, accessType);
++    } else if (revoke.type == SqlAuthCommand.ObjectType.ROOT_SCHEMA) {
++      revokeAccessForRootSchema(revoke, context, accessType);
++    } else {
++      throw new AssertionError("Unsupported object type: " + revoke.type);
++    }
++  }
++
++  private void revokeAccessForTable(SqlRevoke revoke,
++      CalcitePrepare.Context context, SqlAccessType accessType) {
++    for (SqlNode table : revoke.objects) {
++      final Pair<CalciteSchema, String> pair =
++          schema(context, true, (SqlIdentifier) table);
++      for (SqlNode user : revoke.users) {
++        CalciteSchema.TableEntry tableEntry = pair.left.getTable(pair.right, true);
++        if (tableEntry == null) {
++          throw SqlUtil.newContextException(table.getParserPosition(),
++              RESOURCE.tableNotFound(pair.right));
++        }
++        tableEntry.revoke(CalcitePrincipalFactory.create(user.toString()), accessType);
++      }
++    }
++  }
++
++  private static void revokeAccessForSchema(SqlRevoke revoke,
++      CalcitePrepare.Context context, SqlAccessType accessType) {
++    for (SqlNode s : revoke.objects) {
++      CalciteSchema schema = schema(context, true, ((SqlIdentifier) s).names);
++      for (String tableName : schema.getTableNames()) {
++        CalciteSchema.TableEntry tableEntry = schema.getTable(tableName, true);
++        for (SqlNode user : revoke.users) {
++          tableEntry.revoke(CalcitePrincipalFactory.create(user.toString()), accessType);
++        }
++      }
++    }
++  }
++
++  private static void revokeAccessForRootSchema(SqlRevoke revoke,
++      CalcitePrepare.Context context, SqlAccessType accessType) {
++    CalciteSchema schema = context.getMutableRootSchema();
++    for (String tableName : schema.getTableNames()) {
++      CalciteSchema.TableEntry tableEntry = schema.getTable(tableName, true);
++      for (SqlNode user : revoke.users) {
++        tableEntry.revoke(CalcitePrincipalFactory.create(user.toString()), accessType);
++      }
++    }
++  }
++
++  private static SqlAccessType getSqlAccessType(SqlNodeList privileges) {
++    SqlAccessType accessType;
++    if (((SqlLiteral) privileges.get(0)).getValueAs(SqlAccessEnum.class) == SqlAccessEnum.ALL) {
++      accessType = SqlAccessType.createAllAccess();
++    } else {
++      accessType = SqlAccessType.createNoneAccess();
++      privileges
++          .forEach(p -> accessType.add(((SqlLiteral) p).getValueAs(SqlAccessEnum.class)));
++    }
++    return accessType;
++  }
++
++  private static CalciteSchema schema(CalcitePrepare.Context context,
++      boolean mutable, List<String> path) {
++    CalciteSchema schema =
++        mutable ? context.getMutableRootSchema() : context.getRootSchema();
++    for (String p : path) {
++      schema = schema.getSubSchema(p, true);
++    }
++    return schema;
++  }
++
++
++
+   /**
+    * Initializes columns based on the source {@link InitializerExpressionFactory}
+    * and like options.
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerParserTest.java b/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
+index aeb1c0752..5bd7e0fbf 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
+@@ -362,4 +362,28 @@ class ServerParserTest extends SqlParserTest {
+     sql(sql).ok(expected);
+   }
+ 
++  @Test void testGrant() {
++    final String sql = "grant select, insert on x1.y1, y2 to u1, u2";
++    final String expected = "GRANT SELECT, INSERT ON `X1`.`Y1`, `Y2` TO `U1`, `U2`";
++    sql(sql).ok(expected);
++  }
++
++  @Test void testGrantForSchema() {
++    final String sql = "grant update, delete on all tables in schema s1 to u1, u2";
++    final String expected = "GRANT UPDATE, DELETE ON ALL TABLES IN SCHEMA `S1` TO `U1`, `U2`";
++    sql(sql).ok(expected);
++  }
++
++  @Test void testRevoke() {
++    final String sql = "revoke all on x1.y1, y2 from u1, u2";
++    final String expected = "REVOKE ALL ON `X1`.`Y1`, `Y2` FROM `U1`, `U2`";
++    sql(sql).ok(expected);
++  }
++
++  @Test void testRevokeForSchema() {
++    final String sql = "revoke all privileges on all tables in schema s1.s2 from \"new user\"";
++    final String expected = "REVOKE ALL ON ALL TABLES IN SCHEMA `S1`.`S2` FROM `new user`";
++    sql(sql).ok(expected);
++  }
++
+ }
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerQuidemTest.java b/server/src/test/java/org/apache/calcite/test/ServerQuidemTest.java
+index 04e3f19dc..329ed9369 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerQuidemTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerQuidemTest.java
+@@ -16,14 +16,18 @@
+  */
+ package org.apache.calcite.test;
+ 
++import org.apache.calcite.config.CalciteConnectionProperty;
+ import org.apache.calcite.materialize.MaterializationService;
+ 
++import com.google.common.collect.ImmutableMap;
++
+ import net.hydromatic.quidem.Quidem;
+ 
+ import org.junit.jupiter.api.BeforeEach;
+ 
+ import java.sql.Connection;
+ import java.util.Collection;
++import java.util.Map;
+ 
+ /**
+  * Unit tests for server and DDL.
+@@ -62,6 +66,11 @@ class ServerQuidemTest extends QuidemTest {
+         switch (name) {
+         case "server":
+           return ServerTest.connect();
++        case "access":
++          Map<CalciteConnectionProperty, String> prop =
++              ImmutableMap.of(CalciteConnectionProperty.ACCESS_CONTROL, "true",
++                  CalciteConnectionProperty.USER, "happyCalciteUser");
++          return ServerTest.connect(prop);
+         }
+         return super.connect(name, reference);
+       }
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerTest.java b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+index d48b1940d..d790474c2 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+@@ -35,8 +35,12 @@ import org.apache.calcite.sql.ddl.SqlCreateView;
+ import org.apache.calcite.sql.ddl.SqlDropFunction;
+ import org.apache.calcite.sql.ddl.SqlDropMaterializedView;
+ import org.apache.calcite.sql.ddl.SqlDropSchema;
++import org.apache.calcite.sql.ddl.SqlGrant;
++import org.apache.calcite.sql.ddl.SqlRevoke;
+ import org.apache.calcite.sql.ddl.SqlTruncateTable;
+ 
++import com.google.common.collect.ImmutableMap;
++
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -49,6 +53,7 @@ import java.sql.Statement;
+ import java.sql.Struct;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Map;
+ 
+ import static org.apache.calcite.test.Matchers.isLinux;
+ 
+@@ -72,14 +77,20 @@ class ServerTest {
+   static final String URL = "jdbc:calcite:";
+ 
+   static Connection connect() throws SQLException {
+-    return DriverManager.getConnection(URL,
+-        CalciteAssert.propBuilder()
+-            .set(CalciteConnectionProperty.PARSER_FACTORY,
+-                ServerDdlExecutor.class.getName() + "#PARSER_FACTORY")
+-            .set(CalciteConnectionProperty.MATERIALIZATIONS_ENABLED,
+-                "true")
+-            .set(CalciteConnectionProperty.FUN, "standard,oracle")
+-            .build());
++    return connect(ImmutableMap.of());
++  }
++
++  static Connection connect(Map<CalciteConnectionProperty, String> prop)
++      throws SQLException {
++    CalciteAssert.PropBuilder builder = CalciteAssert.propBuilder()
++        .set(CalciteConnectionProperty.PARSER_FACTORY,
++            ServerDdlExecutor.class.getName() + "#PARSER_FACTORY")
++        .set(CalciteConnectionProperty.MATERIALIZATIONS_ENABLED,
++            "true")
++        .set(CalciteConnectionProperty.FUN, "standard,oracle");
++    prop.forEach(builder::set);
++
++    return DriverManager.getConnection(URL, builder.build());
+   }
+ 
+   /** Contains calls to all overloaded {@code execute} methods in
+@@ -107,6 +118,8 @@ class ServerTest {
+     executor.execute((SqlDropFunction) o, context);
+     executor.execute((SqlDropSchema) o, context);
+     executor.execute((SqlTruncateTable) o, context);
++    executor.execute((SqlGrant) o, context);
++    executor.execute((SqlRevoke) o, context);
+   }
+ 
+   @Test void testStatement() throws Exception {
+@@ -120,6 +133,66 @@ class ServerTest {
+     }
+   }
+ 
++  @Test void testPrivileges() throws Exception {
++    Map<CalciteConnectionProperty, String> prop =
++        ImmutableMap.of(CalciteConnectionProperty.ACCESS_CONTROL, "true",
++            CalciteConnectionProperty.USER, "sa");
++    try (Connection c = connect(prop);
++         Statement s = c.createStatement()) {
++      s.execute("create schema s");
++      s.execute("create schema s.s2");
++      s.execute("create table s.s2.t (i int not null)");
++      s.execute("grant select, insert on table s.s2.t to sa");
++      s.execute("select * from s.s2.t");
++      s.execute("revoke select on table s.s2.t from sa");
++      assertThrows(SQLException.class, () -> s.execute("select * from s.s2.t"),
++          "Error while executing SQL \"select * from s.s2.t\": From line 1, column 15 to line 1, "
++              + "column 20: Not allowed to perform SELECT on [S, S2, T]");
++    }
++  }
++
++  @Test void testPrivileges2() throws Exception {
++    Map<CalciteConnectionProperty, String> prop =
++        ImmutableMap.of(CalciteConnectionProperty.ACCESS_CONTROL, "true",
++            CalciteConnectionProperty.USER, "sa2");
++    try (Connection c = connect(prop);
++         Statement s = c.createStatement()) {
++      try (ResultSet r = s.executeQuery("select user")) {
++        assertThat(r.next(), is(true));
++        assertThat(r.getString(1), is("sa2"));
++      }
++      s.execute("create schema s");
++      s.execute("create table s.t1 (i int not null)");
++      s.execute("create table s.t2 (i int not null)");
++      s.execute("grant select, insert on all tables in schema s to sa, sa2");
++      s.execute("select * from s.t1");
++      s.execute("revoke all on all tables in schema s from sa");
++      s.execute("select * from s.t2");
++      s.execute("revoke all on all tables in schema s from sa2");
++      assertThrows(SQLException.class, () -> s.execute("select * from s.t2"),
++          "Error while executing SQL \"select * from s.t2\": From line 1, column 15 to line 1, "
++              + "column 18: Not allowed to perform SELECT on [S, T2]");
++    }
++  }
++
++  @Test void testPrivileges3() throws Exception {
++    Map<CalciteConnectionProperty, String> prop =
++        ImmutableMap.of(CalciteConnectionProperty.ACCESS_CONTROL, "true",
++            CalciteConnectionProperty.USER, "sa3");
++    try (Connection c = connect(prop);
++         Statement s = c.createStatement()) {
++      s.execute("create table t (i int not null)");
++      s.execute("grant select, insert on all tables in root schema to sa3");
++      s.execute("select * from t");
++      s.execute("revoke insert on all tables in root schema from sa3");
++      s.execute("select * from t");
++      s.execute("revoke all on all tables in root schema from sa3");
++      assertThrows(SQLException.class, () -> s.execute("select * from t"),
++          "Error while executing SQL \"select * from t\": At line 1, column 15: Not allowed to "
++              + "perform SELECT on [T]");
++    }
++  }
++
+   @Test void testCreateSchema() throws Exception {
+     try (Connection c = connect();
+          Statement s = c.createStatement()) {
+diff --git a/server/src/test/resources/sql/access.iq b/server/src/test/resources/sql/access.iq
+new file mode 100644
+index 000000000..7fadc3a90
+--- /dev/null
++++ b/server/src/test/resources/sql/access.iq
+@@ -0,0 +1,76 @@
++# type.iq - Type DDL
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to you under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++!use access
++!set outputformat mysql
++
++select user;
+++------------------+
++| USER             |
+++------------------+
++| happyCalciteUser |
+++------------------+
++(1 row)
++
++!ok
++
++# Create a basic table
++create table t (i int, j int not null);
++(0 rows modified)
++
++!update
++
++grant select, insert on table t to happyCalciteUser;
++(0 rows modified)
++
++!update
++
++select * from t;
++I INTEGER(10)
++J INTEGER(10) NOT NULL
++!type
++
++insert into t values (1, 2);
++(1 row modified)
++
++!update
++
++select * from t;
+++---+---+
++| I | J |
+++---+---+
++| 1 | 2 |
+++---+---+
++(1 row)
++
++!ok
++
++revoke select on t from happyCalciteUser;
++(0 rows modified)
++
++!update
++
++select * from t;
++java.sql.SQLException: Error while executing SQL "select * from t": At line 1, column 15: Not allowed to perform SELECT on [T]
++!error
++
++drop table t;
++(0 rows modified)
++
++!update
++
++# End type.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index ed697a9a6..17f1525e1 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -3438,6 +3438,8 @@ ddlStatement:
+   |   dropMaterializedViewStatement
+   |   dropTypeStatement
+   |   dropFunctionStatement
++  |   grantStatement
++  |   revokeStatement
+ 
+ createSchemaStatement:
+       CREATE [ OR REPLACE ] SCHEMA [ IF NOT EXISTS ] name
+@@ -3538,6 +3540,34 @@ dropTypeStatement:
+ 
+ dropFunctionStatement:
+       DROP FUNCTION [ IF EXISTS ] name
++
++grantStatement:
++      GRANT
++      {
++          privilege [, privilege ]*
++      |   ALL [ PRIVILEGES ]
++      }
++      ON
++      {
++          [ TABLE ] table [, table ]*
++      |   ALL TABLES IN SCHEMA schema [, schema ]*
++      |   ALL TABLES IN ROOT SCHEMA
++      }
++      TO user [, user ]*
++
++revokeStatement:
++      REVOKE
++      {
++          privilege [, privilege ]*
++      |   ALL [ PRIVILEGES ]
++      }
++      ON
++      {
++          [ TABLE ] table [, table ]*
++      |   ALL TABLES IN SCHEMA schema [, schema ]*
++      |   ALL TABLES IN ROOT SCHEMA
++      }
++      FROM user [, user ]*
+ {% endhighlight %}
+ 
+ In *createTableStatement*, if you specify *AS query*, you may omit the list of
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 1e81c6839..871c50df7 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -1860,7 +1860,7 @@ public class SqlOperatorTest {
+     // System Functions
+     f.checkType("{fn DATABASE()}", "VARCHAR(2000) NOT NULL");
+     f.checkString("{fn IFNULL('a', 'b')}", "a", "CHAR(1) NOT NULL");
+-    f.checkString("{fn USER()}", "sa", "VARCHAR(2000) NOT NULL");
++    f.checkString("{fn USER()}", "sa2", "VARCHAR(2000) NOT NULL");
+ 
+ 
+     // Conversion Functions
+@@ -8657,19 +8657,19 @@ public class SqlOperatorTest {
+   @Test void testUserFunc() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.USER, VM_FENNEL);
+-    f.checkString("USER", "sa", "VARCHAR(2000) NOT NULL");
++    f.checkString("USER", "sa2", "VARCHAR(2000) NOT NULL");
+   }
+ 
+   @Test void testCurrentUserFunc() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.CURRENT_USER, VM_FENNEL);
+-    f.checkString("CURRENT_USER", "sa", "VARCHAR(2000) NOT NULL");
++    f.checkString("CURRENT_USER", "sa2", "VARCHAR(2000) NOT NULL");
+   }
+ 
+   @Test void testSessionUserFunc() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.SESSION_USER, VM_FENNEL);
+-    f.checkString("SESSION_USER", "sa", "VARCHAR(2000) NOT NULL");
++    f.checkString("SESSION_USER", "sa2", "VARCHAR(2000) NOT NULL");
+   }
+ 
+   @Test void testSystemUserFunc() {
+@@ -14291,7 +14291,8 @@ public class SqlOperatorTest {
+           factory.typeSystemTransform.apply(RelDataTypeSystem.DEFAULT);
+       final ConnectionFactory connectionFactory =
+           factory.connectionFactory
+-              .with(CalciteConnectionProperty.TYPE_SYSTEM, uri(FIELD));
++              .with(CalciteConnectionProperty.TYPE_SYSTEM, uri(FIELD))
++              .with(CalciteConnectionProperty.USER, "sa2");
+       try (TryThreadLocal.Memo ignore = THREAD_TYPE_SYSTEM.push(typeSystem);
+            Connection connection = connectionFactory.createConnection();
+            Statement statement = connection.createStatement()) {
+diff --git a/testkit/src/main/java/org/apache/calcite/test/catalog/MockCatalogReader.java b/testkit/src/main/java/org/apache/calcite/test/catalog/MockCatalogReader.java
+index a467ab2bc..bbef03c39 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/catalog/MockCatalogReader.java
++++ b/testkit/src/main/java/org/apache/calcite/test/catalog/MockCatalogReader.java
+@@ -98,6 +98,7 @@ import com.google.common.collect.Iterables;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import java.lang.reflect.Type;
++import java.security.Principal;
+ import java.util.AbstractList;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+@@ -628,7 +629,7 @@ public abstract class MockCatalogReader extends CalciteCatalogReader {
+           : SqlMonotonicity.NOT_MONOTONIC;
+     }
+ 
+-    @Override public SqlAccessType getAllowedAccess() {
++    @Override public SqlAccessType getAllowedAccess(Principal p) {
+       return SqlAccessType.ALL;
+     }
+ 

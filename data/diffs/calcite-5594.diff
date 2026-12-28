@@ -1,0 +1,91 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/AggVisitor.java b/core/src/main/java/org/apache/calcite/sql/validate/AggVisitor.java
+index 9d7dde721..3ca67bb44 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/AggVisitor.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/AggVisitor.java
+@@ -73,12 +73,15 @@ abstract class AggVisitor extends SqlBasicVisitor<@Nullable Void> {
+     final SqlOperator operator = call.getOperator();
+     // If nested aggregates disallowed or found an aggregate at invalid level
+     if (operator.isAggregator()
+-        && !(operator instanceof SqlAbstractGroupFunction)
+-        && !operator.requiresOver()) {
+-      if (delegate != null) {
++        && !(operator instanceof SqlAbstractGroupFunction)) {
++      // Look for aggregates in the arguments, except if we are looking for OVER
++      // and the function requires OVER: such a call lacks its OVER clause, and
++      // the validator will report that.
++      if (delegate != null && !(over && operator.requiresOver())) {
+         return operator.acceptCall(delegate, call);
+       }
+-      if (aggregate) {
++      // A function that requires OVER, such as LAG, is not a regular aggregate
++      if (aggregate && !operator.requiresOver()) {
+         return found(call);
+       }
+     }
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 365756499..ce3a5a7f9 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -9309,6 +9309,34 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql(query).ok();
+   }
+ 
++  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-8081">[CALCITE-8081]</a>
++   * Validator does not detect an aggregate nested in LAG, LEAD, FIRST_VALUE,
++   * LAST_VALUE or NTH_VALUE. */
++  @ParameterizedTest
++  @ValueSource(strings = {
++      "first_value(sum(sal))",
++      "last_value(sum(sal))",
++      "nth_value(sum(sal), 1)",
++      "lag(sum(sal))",
++      "lead(1, 1, sum(sal))",
++      "first_value(1 + sum(sal)) ignore nulls"
++  })
++  void testAggNestedInWindowFunction(String call) {
++    final String over = call + " over (order by 1)";
++    // The nested aggregate makes this an aggregate query
++    sql("select " + over + " from emp").ok();
++    sql("select deptno, " + over + " from emp group by deptno").ok();
++    sql("select ^deptno^, " + over + " from emp")
++        .fails("Expression 'DEPTNO' is not being grouped");
++  }
++
++  /** As {@link #testAggNestedInWindowFunction}, but the window function lacks
++   * an OVER clause. */
++  @Test void testAggNestedInWindowFunctionWithoutOver() {
++    sql("select ^lag(sum(sal) over ())^ from emp")
++        .fails("window function LAG requires an OVER clause");
++  }
++
+   @Test void testNestedAggOver() {
+     sql("select sum(max(empno))\n"
+         + " OVER (order by ^deptno^ ROWS 2 PRECEDING)\n"
+diff --git a/core/src/test/resources/sql/winagg.iq b/core/src/test/resources/sql/winagg.iq
+index 9b63823cd..41809a5d6 100644
+--- a/core/src/test/resources/sql/winagg.iq
++++ b/core/src/test/resources/sql/winagg.iq
+@@ -1836,4 +1836,23 @@ from emp where deptno = 10;
+ 
+ !set hep-rules original
+ 
++# [CALCITE-8081] Validator does not detect an aggregate nested in LAG, LEAD,
++# FIRST_VALUE, LAST_VALUE or NTH_VALUE
++# Result validated with PostgreSQL 16.
++with t(x) as (values (1), (2), (3))
++select first_value(sum(x)) over () as f,
++  last_value(sum(x)) over () as l,
++  nth_value(sum(x), 1) over () as n,
++  lag(sum(x)) over () as g,
++  lead(sum(x), 1, 7) over () as d
++from t;
+++---+---+---+---+---+
++| F | L | N | G | D |
+++---+---+---+---+---+
++| 6 | 6 | 6 |   | 7 |
+++---+---+---+---+---+
++(1 row)
++
++!ok
++
+ # End winagg.iq

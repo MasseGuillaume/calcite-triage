@@ -1,0 +1,215 @@
+{
+ "number": 5564,
+ "title": "[CALCITE-8063] RexSimplify should not assume how the runtime treats special FP values",
+ "state": "OPEN",
+ "isDraft": false,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-12-23T04:38:53Z",
+ "updatedAt": "2026-12-27T03:05:21Z",
+ "reviewDecision": "APPROVED",
+ "mergeable": "MERGEABLE",
+ "additions": 759,
+ "deletions": 104,
+ "changedFiles": 4,
+ "url": "https://github.com/apache/calcite/pull/5564",
+ "body": "## Jira Link\n\n[CALCITE-8063](https://issues.apache.org/jira/browse/CALCITE-8063)\n\n## Changes Proposed\n\nRexSimplify assumed that all ordered types are a total order. However, this is not necessarily true for floating-point according to the standard semantics, where NaN is not comparable to other values. In consequence `x > 10 OR x <= 10` does not necessarily hold if x is a FP value.",
+ "author": {
+  "login": "mihaibudiu"
+ },
+ "labels": {
+  "nodes": [
+   {
+    "name": "LGTM-will-merge-soon"
+   }
+  ]
+ },
+ "comments": {
+  "totalCount": 12,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAeNrm-c="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-23T05:38:50Z",
+    "body": "Thanks for working on this. I agree with the general direction of avoiding simplifications that depend on how the runtime handles special floating-point values. However, I found a few correctness issues that I think are worth addressing.\r\n\r\n### 1. `constantsDiffer()` returning false does not imply that the constants are equal\r\n\r\nIn `simplifyAnd2ForUnknownAsFalse()`:\r\n\r\n```java\r\nif (constant1.getType().equals(constant2.getType())\r\n    && constantsDiffer(constant1, constant2)) {\r\n  return rexBuilder.makeLiteral(false);\r\n}\r\n// Otherwise we can remove the term, as we already know that\r\n// the expression is equal to two constants\r\nterms.remove(ref2.right);\r\n```\r\n\r\nThe new `constantsDiffer()` method returns false both when the constants are equivalent and when they cannot be safely compared. However, the caller unconditionally removes the equality between the two references in either case.\r\n\r\nConsider the following example:\r\n\r\n```java\r\nfinal RexNode x = input(tDouble(false), 0);\r\nfinal RexNode y = input(tDouble(false), 1);\r\nfinal RexNode exactOne =\r\n    rexBuilder.makeExactLiteral(BigDecimal.ONE, tDouble());\r\nfinal RexNode two = literal(2d);\r\n\r\nfinal RexNode expression =\r\n    and(eq(x, exactOne), eq(y, two), eq(x, y));\r\n```\r\n\r\nBoth literals have SQL type DOUBLE, but their underlying Java values are `BigDecimal` and `Double`, respectively.\r\n\r\nI reproduced the following behavior using `simplifyUnknownAsFalse()`:\r\n\r\nBefore this PR:\r\n\r\n```text\r\nfalse\r\n```\r\n\r\nWith this PR:\r\n\r\n```text\r\nAND(=($0, 1), =($1, 2.0E0))\r\n```\r\n\r\nThe equality `=($0, $1)` is incorrectly removed. For an input row `(1, 2)`, the original expression evaluates to FALSE, whereas the simplified expression evaluates to TRUE.\r\n\r\nThis appears to be a wrong-result regression, even without NaN or signed zeros.\r\n\r\nI think we need to distinguish three cases:\r\n\r\n- The constants are provably equal: remove the equality.\r\n- The constants are provably different: return FALSE.\r\n- The constants cannot be safely compared: retain the equality.\r\n\r\n### 2. Negating floating-point comparisons is still unsafe\r\n\r\nThe changes to `simplifyComparison()` prevent simplifying self-comparisons of approximate numeric expressions. However, `simplifyNot()` still rewrites comparisons using `negateNullSafe()`.\r\n\r\nFor example:\r\n\r\n```java\r\nfinal RexNode x = input(tDouble(false), 0);\r\nfinal RexNode expression = not(lt(x, x));\r\n```\r\n\r\nWith this PR, the expression is simplified to:\r\n\r\n```text\r\n>=($0, $0)\r\n```\r\n\r\nUnder IEEE 754 comparison semantics, when `x` is NaN:\r\n\r\n```text\r\nNOT (NaN < NaN)  -> TRUE\r\nNaN >= NaN       -> FALSE\r\n```\r\n\r\nThese expressions are not equivalent.\r\n\r\nThe same issue occurs with explicit NaN literals:\r\n\r\n```java\r\nnot(lt(literal(Double.NaN), literal(1d)))\r\n```\r\n\r\nPerhaps we should also avoid negating ordered comparisons involving approximate numeric types when the equivalence depends on the runtime's treatment of NaN.\r\n\r\n### 3. NaN may come from the input column, not just the literal bounds\r\n\r\n`ComparableValues` checks whether the literal values can be safely ordered. However, even when all literal bounds are ordinary finite values, the expression being compared against those bounds may evaluate to NaN.\r\n\r\nFor example:\r\n\r\n```java\r\nfinal RexNode x = input(tDouble(false), 0);\r\nfinal RexNode one = literal(1d);\r\n\r\nor(lt(x, one), ge(x, one))\r\n```\r\n\r\nI verified that this is simplified to `TRUE` with the current PR.\r\n\r\nUnder IEEE 754 comparison semantics, when `x` is NaN, both comparisons evaluate to FALSE.\r\n\r\nSimilarly:\r\n\r\n```java\r\nor(lt(x, one), gt(x, one))\r\n```\r\n\r\nis simplified to:\r\n\r\n```text\r\n<>($0, 1.0E0)\r\n```\r\n\r\nFor NaN, the original expression evaluates to FALSE, whereas the simplified expression evaluates to TRUE under IEEE semantics.\r\n\r\nThese cases also exist on the base branch, so they are not regressions introduced by this PR. However, they seem directly related to its objective.\r\n\r\nI think there is an important distinction between **whether the literal bounds can be safely compared with each other** and **whether the entire domain of the input expression can be treated as totally ordered**. `ComparableValues` addresses the former, but the latter is still assumed by some range-based simplifications."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-23T17:55:16Z",
+    "body": "I will try to address these 3 concerns."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-23T18:54:45Z",
+    "body": "@iwanttobepowerful turns out that the fixes required by your observations are quite small: generally they amount to avoiding doing an optimization if not certain. I have added an additional commit which addresses the 3 cases you flagged. I hope there are no other unsafe rewrites left."
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-24T02:24:20Z",
+    "body": "Thanks for addressing the three issues I raised earlier. I verified that the latest commit (`dc306d7`) handles all three cases correctly.\r\n\r\nI did some additional testing by comparing the base branch with the latest version of this PR and found three more cases that may be worth looking into. The first one appears to be a regression introduced by this PR, while the other two also exist on the base branch.\r\n\r\nAll the following test cases can be added to `RexProgramTest`.\r\n\r\n### 1. Self-comparisons of ROW and MULTISET literals containing approximate numeric values can throw ClassCastException\r\n\r\nThe new `containsApproximate()` check in `simplifyComparison()` prevents simplifying self-comparisons of composite types containing approximate numeric values. However, the expression can subsequently reach the literal comparison logic, where `compareTo()` is invoked.\r\n\r\nConsider the following test case:\r\n\r\n```java\r\n@Test void testSimplifyRowLiteralWithDouble() {\r\n  simplify = this.simplify.withParanoid(false);\r\n\r\n  final RelDataType rowType =\r\n      typeFactory.builder().add(\"A\", tDouble()).build();\r\n  final RexNode row =\r\n      rexBuilder.makeLiteral(ImmutableList.of(literal(1d)),\r\n          rowType, false);\r\n\r\n  checkSimplifyUnchanged(eq(row, row));\r\n}\r\n```\r\n\r\nI reproduced the following behavior using `simplifyUnknownAsFalse()`.\r\n\r\nBefore this PR:\r\n\r\n```text\r\ntrue\r\n```\r\n\r\nWith this PR:\r\n\r\n```text\r\njava.lang.ClassCastException:\r\nclass org.apache.calcite.rex.RexLiteral cannot be cast to\r\nclass java.lang.Comparable\r\n\r\nat FlatLists$ComparableListImpl.compare(FlatLists.java:1382)\r\nat FlatLists$ComparableListImpl.compare(FlatLists.java:1370)\r\nat FlatLists$Flat1List.compareTo(FlatLists.java:435)\r\nat FlatLists$Flat1List.compareTo(FlatLists.java:345)\r\nat RexSimplify.simplifyComparison(RexSimplify.java:910)\r\n```\r\n\r\nThe same issue occurs with MULTISET literals:\r\n\r\n```java\r\n@Test void testSimplifyMultisetLiteralWithDouble() {\r\n  simplify = this.simplify.withParanoid(false);\r\n\r\n  final RelDataType multisetType =\r\n      typeFactory.createMultisetType(tDouble(), -1);\r\n  final RexNode multiset =\r\n      rexBuilder.makeLiteral(ImmutableList.of(literal(1d)),\r\n          multisetType, false);\r\n\r\n  checkSimplifyUnchanged(eq(multiset, multiset));\r\n}\r\n```\r\n\r\nIt appears that `ComparableValues` only checks the top-level Java classes of the two values. Both values are instances of the same `FlatList` class, so `canCompare()` returns `true`. However, the elements of these lists are `RexLiteral` instances, which do not implement `Comparable`.\r\n\r\nNote that this regression does not require NaN, infinity, or signed zeros. An ordinary finite value such as `1.0` is sufficient to trigger it.\r\n\r\nPerhaps we should also guard the subsequent literal comparison logic against composite values whose elements cannot be safely compared.\r\n\r\n### 2. `constantsDiffer()` still assumes that different ARRAY and MULTISET constructors represent different values\r\n\r\nThe new `constantsDiffer()` method correctly handles scalar floating-point literals. However, it falls back to returning `true` when the two constants are not `RexLiteral` instances and `constantsEquivalent()` returns `false`.\r\n\r\n`isConstant()` also accepts `ARRAY_VALUE_CONSTRUCTOR` and `MULTISET_VALUE_CONSTRUCTOR`, which are represented by `RexCall` rather than `RexLiteral`.\r\n\r\nConsider the following test case:\r\n\r\n```java\r\n@Test void testSimplifyArrayEqualityWithSignedZeros() {\r\n  simplify = this.simplify.withParanoid(false);\r\n\r\n  final RelDataType arrayType = tArray(tDouble());\r\n  final RexNode x = input(arrayType, 0);\r\n  final RexNode positiveZero =\r\n      rexBuilder.makeCall(arrayType,\r\n          SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,\r\n          ImmutableList.of(literal(0d)));\r\n  final RexNode negativeZero =\r\n      rexBuilder.makeCall(arrayType,\r\n          SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,\r\n          ImmutableList.of(literal(-0d)));\r\n\r\n  final RexNode expression =\r\n      and(eq(x, positiveZero), eq(x, negativeZero));\r\n\r\n  checkSimplifyFilter(expression, expression.toString());\r\n}\r\n```\r\n\r\nWith the current PR, the expression:\r\n\r\n```text\r\nAND(=($0, ARRAY(0.0E0:DOUBLE)),\r\n    =($0, ARRAY(-0.0E0:DOUBLE)))\r\n```\r\n\r\nis simplified to:\r\n\r\n```text\r\nfalse\r\n```\r\n\r\nHowever, if the runtime compares array elements using IEEE floating-point equality semantics, both conditions can be satisfied by the same array, since `0.0 = -0.0` is TRUE.\r\n\r\nThe same issue occurs with MULTISET constructors:\r\n\r\n```java\r\n@Test void testSimplifyMultisetEqualityWithSignedZeros() {\r\n  simplify = this.simplify.withParanoid(false);\r\n\r\n  final RelDataType multisetType =\r\n      typeFactory.createMultisetType(tDouble(), -1);\r\n  final RexNode x = input(multisetType, 0);\r\n  final RexNode positiveZero =\r\n      rexBuilder.makeCall(multisetType,\r\n          SqlStdOperatorTable.MULTISET_VALUE,\r\n          ImmutableList.of(literal(0d)));\r\n  final RexNode negativeZero =\r\n      rexBuilder.makeCall(multisetType,\r\n          SqlStdOperatorTable.MULTISET_VALUE,\r\n          ImmutableList.of(literal(-0d)));\r\n\r\n  final RexNode expression =\r\n      and(eq(x, positiveZero), eq(x, negativeZero));\r\n\r\n  checkSimplifyFilter(expression, expression.toString());\r\n}\r\n```\r\n\r\nThis is not a regression introduced by this PR, but it seems directly related to the contract of the new `constantsDiffer()` method.\r\n\r\nPerhaps we should conservatively return `false` from `constantsDiffer()` for composite constants containing approximate numeric types when we cannot prove that their values are different, or recursively check their elements.\r\n\r\n### 3. Boolean CASE simplification can still incorrectly eliminate conditions involving signed zeros\r\n\r\nI also found another path that appears to assume that two structurally different floating-point literals necessarily represent different values.\r\n\r\nConsider the following expression, where `x` is a non-nullable DOUBLE:\r\n\r\n```sql\r\nCASE\r\n  WHEN x = -0.0 THEN FALSE\r\n  WHEN x =  0.0 THEN TRUE\r\n  ELSE FALSE\r\nEND\r\n```\r\n\r\nThe following test case reproduces the issue:\r\n\r\n```java\r\n@Test void testSimplifyCaseWithSignedZeros() {\r\n  simplify = this.simplify.withParanoid(false);\r\n\r\n  final RexNode x = input(tDouble(false), 0);\r\n  final RexNode zero = literal(0d);\r\n  final RexNode negZero = literal(-0d);\r\n\r\n  final RexNode expression =\r\n      case_(eq(x, negZero), falseLiteral,\r\n          eq(x, zero), trueLiteral,\r\n          falseLiteral);\r\n\r\n  final RexNode result =\r\n      simplify.simplifyUnknownAsFalse(expression);\r\n\r\n  // The first WHEN condition cannot be discarded unless\r\n  // we know that -0.0 and 0.0 are different.\r\n  org.junit.jupiter.api.Assertions.assertNotEquals(\r\n      eq(x, zero), result);\r\n}\r\n```\r\n\r\nI verified that the current PR simplifies this expression to:\r\n\r\n```text\r\n=($0, 0.0E0)\r\n```\r\n\r\nUnder IEEE floating-point equality semantics, when `x = 0.0`:\r\n\r\n- The original expression evaluates to FALSE because the first WHEN condition is satisfied.\r\n- The simplified expression evaluates to TRUE.\r\n\r\nThe issue seems to originate in `RexUtil.andNot()`, which is called by `simplifyBooleanCaseGeneric()`.\r\n\r\nWhen constructing the expression:\r\n\r\n```sql\r\nx = 0.0 AND NOT (x = -0.0)\r\n```\r\n\r\n`RexUtil.andNot()` removes the second condition because the two `RexLiteral` instances are not equal according to Java's `equals()` method.\r\n\r\nHowever, structural inequality between two literals does not necessarily imply inequality under the runtime's comparison semantics.\r\n\r\nThis issue also exists on the base branch. I would be fine with addressing it in a separate Jira if it is considered outside the scope of this PR.\r\n\r\n---\r\n\r\nI think the general distinction here is between **structural equality of RexNodes, comparability of their underlying Java values, and equality under the runtime's semantics**. These are not necessarily interchangeable, particularly for floating-point values and composite types containing them."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-24T05:12:02Z",
+    "body": "I have pushed 2 more commits:\r\n- one which fixes incorrect comments discovered in RexProgramTest\r\n- one which fixes the bugs you pointed\r\n\r\n1. Literal comparison: `canCompare()` now also rejects containers whose elements `compareTo()` cannot be compared, so ROW and MULTISET literals no longer throw.\r\n2. `constantsDiffer()` now compares the elements of ROW, ARRAY and MULTISET when they are constants. It returns true only if the constants are known to be different. The order of the elements of a MULTISET is ignored.\r\n3. `RexUtil.andNot()` now uses `constantsDiffer()`, so the CASE expression keeps the condition `x <> -0.0`."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-24T05:13:05Z",
+    "body": "I am also doing a sweep to check that there are no more related bugs, so I may add more commits if I find them."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-24T05:38:25Z",
+    "body": "The changes to RexSimplify have grown in size, but I think the code is relatively clear; it just scans recursively constant values for approximate types."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-24T05:39:26Z",
+    "body": "I will push one more commit with a few more cases for ANY and VARIANT types."
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-12-24T06:08:46Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5564) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [5 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5564&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5564&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5564&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [92.0% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5564&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5564&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5564)\n\n"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-26T06:09:03Z",
+    "body": "Optional test additions: FLOAT/REAL; x IN/NOT IN (-0.0, 0.0) with expandedSearch assertions; MAP/MEASURE branches of canContainApproximate.\r\n\r\nFollow-up (pre-existing, not this PR): RexInterpreter.search uses rangeSet.contains (compareTo), so a complemented-points Sarg from NOT(x IN (...)) disagrees with its expandSearch form for NaN; RexInterpreter.number also throws on NaN (new BigDecimal(NaN)). Worth a separate JIRA to align RexInterpreter with expandSearch."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-26T19:38:03Z",
+    "body": "I will squash the commits for now and merge after the release.\r\nIn the meantime I recommend filing new issues for the problems you highlighted, so they don't get lost."
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-27T03:05:21Z",
+    "body": "> I will squash the commits for now and merge after the release. In the meantime I recommend filing new issues for the problems you highlighted, so they don't get lost.\r\n\r\nyes, thanks"
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 2,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0xMi0yNlQwNjowOToyNVq0MjAyNi0xMi0yNlQwNjowOToyNVrPAAAAAYQw7R0="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T05:13:57Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "APPROVED",
+    "createdAt": "2026-12-26T06:09:25Z",
+    "body": ""
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 1,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNFQwNToxMzo1N1rOyHKp2g=="
+  },
+  "nodes": [
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/rex/RexProgramTest.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T05:13:57Z",
+       "body": "this was a copy-paste bug; it now matches the comment"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/rex/RexSimplify.java",
+    "additions": 386,
+    "deletions": 60
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rex/RexUtil.java",
+    "additions": 15,
+    "deletions": 3
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/rex/RexProgramTest.java",
+    "additions": 356,
+    "deletions": 39
+   },
+   {
+    "path": "core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml",
+    "additions": 2,
+    "deletions": 2
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-12-24T05:44:16Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-8063": [
+   "body",
+   "title"
+  ]
+ }
+}

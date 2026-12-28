@@ -1,0 +1,264 @@
+diff --git a/babel/src/test/java/org/apache/calcite/test/BabelQuidemTest.java b/babel/src/test/java/org/apache/calcite/test/BabelQuidemTest.java
+index 5aba65385..15edde2c0 100644
+--- a/babel/src/test/java/org/apache/calcite/test/BabelQuidemTest.java
++++ b/babel/src/test/java/org/apache/calcite/test/BabelQuidemTest.java
+@@ -27,6 +27,7 @@ import org.apache.calcite.sql.SqlWriter;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.parser.babel.SqlBabelParserImpl;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.tools.Frameworks;
+ import org.apache.calcite.tools.Planner;
+@@ -112,6 +113,12 @@ class BabelQuidemTest extends QuidemTest {
+               .with(CalciteConnectionProperty.CONFORMANCE,
+                   SqlConformanceEnum.BABEL)
+               .with(CalciteConnectionProperty.LENIENT_OPERATOR_LOOKUP, true)
++              .with(
++                  ConnectionFactories.addType("DATETIME", typeFactory ->
++                  typeFactory.createSqlType(SqlTypeName.TIMESTAMP)))
++              .with(
++                  ConnectionFactories.addType("TIMESTAMP", typeFactory ->
++                  typeFactory.createSqlType(SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE)))
+               .connect();
+         case "scott-postgresql":
+           return CalciteAssert.that()
+diff --git a/babel/src/test/resources/sql/big-query.iq b/babel/src/test/resources/sql/big-query.iq
+index 4b1c4bc50..6d77a32bd 100755
+--- a/babel/src/test/resources/sql/big-query.iq
++++ b/babel/src/test/resources/sql/big-query.iq
+@@ -15,6 +15,18 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ #
++# In this file (due to the use of 'scott-big-query' below, and unlike typical
++# Quidem tests), types are aliased to be consistent with BigQuery's type names,
++# not Calcite's usual type names. # In particular:
++#  * DATETIME is what Calcite calls TIMESTAMP;
++#  * TIMESTAMP is what Calcite calls TIMESTAMP WITH LOCAL TIME ZONE;
++#  * DATE and TIME are the same as Calcite;
++#  * BYTES means VARBINARY(*);
++#  * STRING means VARCHAR(*).
++#
++# The DATETIME() and TIMESTAMP() functions are also substituted so that they
++# produce values that BigQuery would call DATETIME and TIMESTAMP.
++#
+ !use scott-big-query
+ !set outputformat mysql
+ 
+@@ -673,6 +685,25 @@ SELECT
+ !}
+ 
+ 
++# Date-time literals.
++# As for other tests in this script, data type semantics match BigQuery:
++# DATETIME is what Calcite calls TIMESTAMP;
++# TIMESTAMP is what Calcite calls TIMESTAMP WITH LOCAL TIME ZONE;
++# DATE and TIME are the same as Calcite.
++SELECT
++  DATETIME "1969-07-21 02:56:00" AS dt,
++  TIMESTAMP "1969-07-21 02:56:00" AS ts,
++  DATE "1969-07-21" AS d,
++  TIME "02:56:00" AS t;
+++---------------------+---------------------+------------+----------+
++| dt                  | ts                  | d          | t        |
+++---------------------+---------------------+------------+----------+
++| 1969-07-21 02:56:00 | 1969-07-21 02:56:00 | 1969-07-21 | 02:56:00 |
+++---------------------+---------------------+------------+----------+
++(1 row)
++
++!ok
++
+ #####################################################################
+ # DATETIME
+ #
+@@ -1102,7 +1133,7 @@ order by v;
+ 
+ !ok
+ 
+-select unix_date(timestamp '2008-12-25') as d;
++select unix_date(datetime '2008-12-25') as d;
+ +-------+
+ | d     |
+ +-------+
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlLiteral.java b/core/src/main/java/org/apache/calcite/sql/SqlLiteral.java
+index e60c00019..b4e08ed0b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlLiteral.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlLiteral.java
+@@ -881,7 +881,7 @@ public class SqlLiteral extends SqlNode {
+     return createTimestamp(SqlTypeName.TIMESTAMP, ts, precision, pos);
+   }
+ 
+-  /** Creates a TIMESTAMP or TIMESTAMP WITH TIME ZONE literal. */
++  /** Creates a TIMESTAMP or TIMESTAMP WITH LOCAL TIME ZONE literal. */
+   public static SqlTimestampLiteral createTimestamp(
+       SqlTypeName typeName,
+       TimestampString ts,
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlTimestampAddFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlTimestampAddFunction.java
+index 7b96f6e05..ef99638b4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlTimestampAddFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlTimestampAddFunction.java
+@@ -78,27 +78,19 @@ public class SqlTimestampAddFunction extends SqlFunction {
+     final RelDataType type;
+     TimeUnit timeUnit2 = first(timeUnit, TimeUnit.EPOCH);
+     switch (timeUnit2) {
++    case MILLISECOND:
++      type = typeFactory.createSqlType(SqlTypeName.TIMESTAMP,
++          MILLISECOND_PRECISION);
++      break;
++    case MICROSECOND:
++      type = typeFactory.createSqlType(SqlTypeName.TIMESTAMP,
++          MICROSECOND_PRECISION);
++      break;
+     case HOUR:
+     case MINUTE:
+     case SECOND:
+-    case MILLISECOND:
+-    case MICROSECOND:
+-      switch (timeUnit2) {
+-      case MILLISECOND:
+-        type = typeFactory.createSqlType(SqlTypeName.TIMESTAMP,
+-            MILLISECOND_PRECISION);
+-        break;
+-      case MICROSECOND:
+-        type = typeFactory.createSqlType(SqlTypeName.TIMESTAMP,
+-            MICROSECOND_PRECISION);
+-        break;
+-      default:
+-        if (operandType2.getSqlTypeName() == SqlTypeName.TIME) {
+-          type = typeFactory.createSqlType(SqlTypeName.TIME);
+-        } else {
+-          type = typeFactory.createSqlType(SqlTypeName.TIMESTAMP);
+-        }
+-      }
++      final SqlTypeName typeName = sanitize(operandType2.getSqlTypeName());
++      type = typeFactory.createSqlType(typeName);
+       break;
+     default:
+     case EPOCH:
+@@ -108,7 +100,17 @@ public class SqlTimestampAddFunction extends SqlFunction {
+         operandType1.isNullable()
+             || operandType2.isNullable());
+   }
+-
++  private static SqlTypeName sanitize(SqlTypeName typeName) {
++    switch (typeName) {
++    case TIME:
++    case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
++      return typeName;
++    default:
++      // If it is not a TIMESTAMP_WITH_LOCAL_TIME_ZONE, operations involving
++      // HOUR, MINUTE, SECOND with DATE or TIMESTAMP types will result in TIMESTAMP type
++      return SqlTypeName.TIMESTAMP;
++    }
++  }
+   @Override public void validateCall(SqlCall call, SqlValidator validator,
+       SqlValidatorScope scope, SqlValidatorScope operandScope) {
+     super.validateCall(call, validator, scope, operandScope);
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+index 526cad95d..4905348ba 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+@@ -69,8 +69,8 @@ public enum SqlTypeName {
+       SqlTypeFamily.TIME),
+   TIMESTAMP(PrecScale.NO_NO | PrecScale.YES_NO, false, Types.TIMESTAMP,
+       SqlTypeFamily.TIMESTAMP),
+-  TIMESTAMP_WITH_LOCAL_TIME_ZONE(PrecScale.NO_NO | PrecScale.YES_NO, false, Types.OTHER,
+-      SqlTypeFamily.TIMESTAMP),
++  TIMESTAMP_WITH_LOCAL_TIME_ZONE(PrecScale.NO_NO | PrecScale.YES_NO, false,
++      Types.TIMESTAMP, SqlTypeFamily.TIMESTAMP),
+   INTERVAL_YEAR(PrecScale.NO_NO, false, Types.OTHER,
+       SqlTypeFamily.INTERVAL_YEAR_MONTH),
+   INTERVAL_YEAR_MONTH(PrecScale.NO_NO, false, Types.OTHER,
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
+index 9a8bc7e04..eb8cee0ca 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
+@@ -112,6 +112,10 @@ public class SqlNodeToRexConverterImpl implements SqlNodeToRexConverter {
+       return rexBuilder.makeTimestampLiteral(
+           literal.getValueAs(TimestampString.class),
+           ((SqlTimestampLiteral) literal).getPrec());
++    case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
++      return rexBuilder.makeTimestampWithLocalTimeZoneLiteral(
++          literal.getValueAs(TimestampString.class),
++          ((SqlTimestampLiteral) literal).getPrec());
+     case TIME:
+       return rexBuilder.makeTimeLiteral(
+           literal.getValueAs(TimeString.class),
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index e24787b1b..595b655d0 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -1852,6 +1852,9 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+     @Override public RexNode convertCall(SqlRexContext cx, SqlCall call) {
+       // TIMESTAMPADD(unit, count, timestamp)
+       //  => timestamp + count * INTERVAL '1' UNIT
++      // TIMESTAMP_ADD(timestamp, interval)
++      //  => timestamp + interval
++      // "timestamp" may be of type TIMESTAMP or TIMESTAMP WITH LOCAL TIME ZONE.
+       final RexBuilder rexBuilder = cx.getRexBuilder();
+       SqlIntervalQualifier qualifier;
+       final RexNode op1;
+diff --git a/innodb/src/main/java/org/apache/calcite/adapter/innodb/InnodbEnumerator.java b/innodb/src/main/java/org/apache/calcite/adapter/innodb/InnodbEnumerator.java
+index ae5561cfa..3a7bb92ab 100644
+--- a/innodb/src/main/java/org/apache/calcite/adapter/innodb/InnodbEnumerator.java
++++ b/innodb/src/main/java/org/apache/calcite/adapter/innodb/InnodbEnumerator.java
+@@ -97,6 +97,7 @@ class InnodbEnumerator implements Enumerator<Object> {
+     case VARBINARY:
+       return new ByteString((byte[]) obj);
+     case TIMESTAMP:
++    case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+       Timestamp timestamp = Utils.convertDateTime((String) obj,
+           relDataType.getPrecision());
+       return shift(timestamp).getTime();
+diff --git a/testkit/src/main/java/org/apache/calcite/test/ConnectionFactories.java b/testkit/src/main/java/org/apache/calcite/test/ConnectionFactories.java
+index cb02df29e..aa55552b4 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/ConnectionFactories.java
++++ b/testkit/src/main/java/org/apache/calcite/test/ConnectionFactories.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.test;
+ 
+ import org.apache.calcite.avatica.ConnectionProperty;
+ import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.rel.type.RelProtoDataType;
+ import org.apache.calcite.runtime.FlatLists;
+ import org.apache.calcite.schema.Schema;
+ import org.apache.calcite.schema.SchemaPlus;
+@@ -83,6 +84,12 @@ public abstract class ConnectionFactories {
+     return new DefaultSchemaPostProcessor(schema);
+   }
+ 
++  /** Returns a post-processor that adds a type. */
++  public static CalciteAssert.ConnectionPostProcessor addType(String name,
++      RelProtoDataType protoDataType) {
++    return new AddTypePostProcessor(name, protoDataType);
++  }
++
+   /** Connection factory that uses a given map of (name, value) pairs and
+    * optionally an initial schema. */
+   private static class MapConnectionFactory implements ConnectionFactory {
+@@ -162,6 +169,25 @@ public abstract class ConnectionFactories {
+     }
+   }
+ 
++  /** Post-processor that adds a {@link RelProtoDataType} and sets it as default. */
++  private static class AddTypePostProcessor
++      implements CalciteAssert.ConnectionPostProcessor {
++    private final String name;
++    private final RelProtoDataType protoDataType;
++
++    AddTypePostProcessor(String name, RelProtoDataType protoDataType) {
++      this.name = requireNonNull(name, "name");
++      this.protoDataType = requireNonNull(protoDataType, "protoDataType");
++    }
++
++    @Override public Connection apply(Connection connection) throws SQLException {
++      CalciteConnection con = connection.unwrap(CalciteConnection.class);
++      SchemaPlus rootSchema = con.getRootSchema();
++      rootSchema.add(name, protoDataType);
++      return connection;
++    }
++  }
++
+   /** Post-processor that sets a default schema name. */
+   private static class DefaultSchemaPostProcessor
+       implements CalciteAssert.ConnectionPostProcessor {

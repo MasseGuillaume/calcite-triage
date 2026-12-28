@@ -1,0 +1,504 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
+index f5520cb5f..8d077f1c4 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
+@@ -30,13 +30,16 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.core.Union;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexTableInputRef;
+ import org.apache.calcite.rex.RexTableInputRef.RelTableRef;
+ import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.util.BuiltInMethod;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Util;
+@@ -47,6 +50,7 @@ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Multimap;
+ 
++import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+@@ -157,8 +161,12 @@ public class RelMdAllPredicates
+    */
+   public RelOptPredicateList getAllPredicates(Join join, RelMetadataQuery mq) {
+     if (join.getJoinType() != JoinRelType.INNER) {
+-      // We cannot map origin of this expression.
+-      return null;
++      final RexNode pred = join.getCondition();
++      // TODO: for now we only support equals predicates on non-inner joins
++      if (pred instanceof RexCall && ((RexCall) pred).op != SqlStdOperatorTable.EQUALS) {
++        // We cannot map origin of this expression.
++        return null;
++      }
+     }
+ 
+     final RexBuilder rexBuilder = join.getCluster().getRexBuilder();
+@@ -219,23 +227,78 @@ public class RelMdAllPredicates
+     pred.accept(inputFinder);
+     final ImmutableBitSet inputFieldsUsed = inputFinder.inputBitSet.build();
+ 
+-    // Infer column origin expressions for given references
+-    final Map<RexInputRef, Set<RexNode>> mapping = new LinkedHashMap<>();
+-    for (int idx : inputFieldsUsed) {
+-      final RexInputRef inputRef = RexInputRef.of(idx, join.getRowType().getFieldList());
+-      final Set<RexNode> originalExprs = mq.getExpressionLineage(join, inputRef);
+-      if (originalExprs == null) {
+-        // Bail out
+-        return null;
++    if (join.getJoinType() != JoinRelType.INNER) {
++      final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
++      final RelNode leftInput = join.getLeft();
++      final int nLeftColumns = leftInput.getRowType().getFieldList().size();
++      final List<RexNode> orNullPredicates = new ArrayList<>();
++
++      // Infer column origin expressions for given references
++      final Map<RexInputRef, Set<RexNode>> mapping = new LinkedHashMap<>();
++      for (int idx : inputFieldsUsed) {
++        final RexInputRef inputRef = RexInputRef.of(idx, join.getRowType().getFieldList());
++        final Set<RexNode> originalExprs = mq.getExpressionLineage(join, inputRef);
++        if (originalExprs == null) {
++          // Bail out
++          return null;
++        }
++
++        boolean makeNullable = false;
++        if (idx < nLeftColumns) {
++          if (join.getJoinType() != JoinRelType.LEFT) {
++            makeNullable = true;
++            orNullPredicates.add(
++                rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, originalExprs.iterator().next()));
++          }
++        } else {
++          if (join.getJoinType() != JoinRelType.RIGHT) {
++            makeNullable = true;
++            orNullPredicates.add(
++                rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, originalExprs.iterator().next()));
++          }
++        }
++
++        if (makeNullable) {
++          mapping.put(RexInputRef.ofNullable(typeFactory, idx, join.getRowType()), originalExprs);
++        } else {
++          mapping.put(RexInputRef.of(idx, join.getRowType()), originalExprs);
++        }
+       }
+-      final RexInputRef ref = RexInputRef.of(idx, join.getRowType().getFieldList());
+-      mapping.put(ref, originalExprs);
+-    }
+ 
+-    // Replace with new expressions and return union of predicates
+-    return newPreds.union(rexBuilder,
+-        RelOptPredicateList.of(rexBuilder,
+-            RelMdExpressionLineage.createAllPossibleExpressions(rexBuilder, pred, mapping)));
++      // Add empty placeholder
++      orNullPredicates.add(null);
++
++      Set<RexNode> allPossibleExpressions =
++              RelMdExpressionLineage.createAllPossibleExpressions(rexBuilder, pred, mapping);
++      List<RexNode> predList = new ArrayList<>(allPossibleExpressions.size());
++      for (RexNode node : allPossibleExpressions) {
++        // fill placeholder with current possible expression
++        orNullPredicates.set(orNullPredicates.size() - 1, node);
++        RexNode orNode = rexBuilder.makeCall(SqlStdOperatorTable.OR, orNullPredicates);
++        predList.add(orNode);
++      }
++
++      // Replace with new expressions and return union of predicates
++      return newPreds.union(rexBuilder, RelOptPredicateList.of(rexBuilder, predList));
++    } else {
++      // Infer column origin expressions for given references
++      final Map<RexInputRef, Set<RexNode>> mapping = new LinkedHashMap<>();
++      for (int idx : inputFieldsUsed) {
++        final RexInputRef inputRef = RexInputRef.of(idx, join.getRowType().getFieldList());
++        final Set<RexNode> originalExprs = mq.getExpressionLineage(join, inputRef);
++        if (originalExprs == null) {
++          // Bail out
++          return null;
++        }
++        final RexInputRef ref = RexInputRef.of(idx, join.getRowType().getFieldList());
++        mapping.put(ref, originalExprs);
++      }
++
++      // Replace with new expressions and return union of predicates
++      return newPreds.union(rexBuilder,
++          RelOptPredicateList.of(rexBuilder,
++              RelMdExpressionLineage.createAllPossibleExpressions(rexBuilder, pred, mapping)));
++    }
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
+index e7c82fd40..5ba2326c3 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.core.Union;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexInputRef;
+@@ -185,12 +186,8 @@ public class RelMdExpressionLineage
+    */
+   public Set<RexNode> getExpressionLineage(Join rel, RelMetadataQuery mq,
+       RexNode outputExpression) {
+-    if (rel.getJoinType() != JoinRelType.INNER) {
+-      // We cannot map origin of this expression.
+-      return null;
+-    }
+-
+     final RexBuilder rexBuilder = rel.getCluster().getRexBuilder();
++    final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
+     final RelNode leftInput = rel.getLeft();
+     final RelNode rightInput = rel.getRight();
+     final int nLeftColumns = leftInput.getRowType().getFieldList().size();
+@@ -201,7 +198,14 @@ public class RelMdExpressionLineage
+     final Map<RexInputRef, Set<RexNode>> mapping = new LinkedHashMap<>();
+     for (int idx = 0; idx < rel.getRowType().getFieldList().size(); idx++) {
+       if (idx < nLeftColumns) {
+-        final RexInputRef inputRef = RexInputRef.of(idx, leftInput.getRowType().getFieldList());
++        final boolean makeNullable = rel.getJoinType() != JoinRelType.INNER
++          && rel.getJoinType() != JoinRelType.LEFT;
++        final RexInputRef inputRef;
++        if (makeNullable) {
++          inputRef = RexInputRef.ofNullable(typeFactory, idx, leftInput.getRowType());
++        } else {
++          inputRef = RexInputRef.of(idx, leftInput.getRowType());
++        }
+         final Set<RexNode> originalExprs = mq.getExpressionLineage(leftInput, inputRef);
+         if (originalExprs == null) {
+           // Bail out
+@@ -213,11 +217,22 @@ public class RelMdExpressionLineage
+         for (RelTableRef leftRef : tableRefs) {
+           qualifiedNamesToRefs.put(leftRef.getQualifiedName(), leftRef);
+         }
+-        mapping.put(RexInputRef.of(idx, rel.getRowType().getFieldList()), originalExprs);
++        if (makeNullable) {
++          mapping.put(RexInputRef.ofNullable(typeFactory, idx, rel.getRowType()), originalExprs);
++        } else {
++          mapping.put(RexInputRef.of(idx, rel.getRowType().getFieldList()), originalExprs);
++        }
+       } else {
+         // Right input.
+-        final RexInputRef inputRef = RexInputRef.of(idx - nLeftColumns,
+-                rightInput.getRowType().getFieldList());
++        final boolean makeNullable = rel.getJoinType() != JoinRelType.INNER
++          && rel.getJoinType() != JoinRelType.RIGHT;
++        final RexInputRef inputRef;
++        int refIdx = idx - nLeftColumns;
++        if (makeNullable) {
++          inputRef = RexInputRef.ofNullable(typeFactory, refIdx, rightInput.getRowType());
++        } else {
++          inputRef = RexInputRef.of(refIdx, rightInput.getRowType().getFieldList());
++        }
+         final Set<RexNode> originalExprs = mq.getExpressionLineage(rightInput, inputRef);
+         if (originalExprs == null) {
+           // Bail out
+@@ -242,11 +257,21 @@ public class RelMdExpressionLineage
+                 originalExprs,
+                 new Function<RexNode, RexNode>() {
+                   @Override public RexNode apply(RexNode e) {
+-                    return RexUtil.swapTableReferences(rexBuilder, e, currentTablesMapping);
++                    if (makeNullable) {
++                      return RexUtil.swapTableReferencesNullable(
++                        rexBuilder, e, currentTablesMapping);
++                    } else {
++                      return RexUtil.swapTableReferences(rexBuilder, e, currentTablesMapping);
++                    }
+                   }
+                 }
+           ));
+-        mapping.put(RexInputRef.of(idx, rel.getRowType().getFieldList()), updatedExprs);
++        if (makeNullable) {
++          mapping.put(
++            RexInputRef.ofNullable(typeFactory, idx, rel.getRowType()), updatedExprs);
++        } else {
++          mapping.put(RexInputRef.of(idx, rel.getRowType().getFieldList()), updatedExprs);
++        }
+       }
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexInputRef.java b/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
+index 8019ad6b0..a0d891bce 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rex;
+ 
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.util.Pair;
+@@ -85,6 +86,14 @@ public class RexInputRef extends RexSlot {
+     return of(index, rowType.getFieldList());
+   }
+ 
++  /**
++   * Creates a nullable reference to a given field in a row type.
++   */
++  public static RexInputRef ofNullable(RelDataTypeFactory typeFactory,
++     int index, RelDataType rowType) {
++    return ofNullable(typeFactory, index, rowType.getFieldList());
++  }
++
+   /**
+    * Creates a reference to a given field in a list of fields.
+    */
+@@ -92,6 +101,16 @@ public class RexInputRef extends RexSlot {
+     return new RexInputRef(index, fields.get(index).getType());
+   }
+ 
++  /**
++   * Creates a nullable reference to a given field in a list of fields.
++   */
++  public static RexInputRef ofNullable(RelDataTypeFactory typeFactory,
++     int index, List<RelDataTypeField> fields) {
++    RelDataType type = fields.get(index).getType();
++    type = typeFactory.createTypeWithNullability(type, true);
++    return new RexInputRef(index, type);
++  }
++
+   /**
+    * Creates a reference to a given field in a list of fields.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index 03d605136..2d263c9a7 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -1945,6 +1945,16 @@ public class RexUtil {
+     return swapTableColumnReferences(rexBuilder, node, tableMapping, null);
+   }
+ 
++  /**
++   * Given an expression, it will swap the table references contained in its
++   * {@link RexTableInputRef} using the contents in the map.
++   * The type of the {@link RexTableInputRef} is made nullable.
++   */
++  public static RexNode swapTableReferencesNullable(final RexBuilder rexBuilder,
++      final RexNode node, final Map<RelTableRef, RelTableRef> tableMapping) {
++    return swapTableColumnReferencesNullable(rexBuilder, node, tableMapping, null);
++  }
++
+   /**
+    * Given an expression, it will swap its column references {@link RexTableInputRef}
+    * using the contents in the map (in particular, the first element of the set in the
+@@ -1985,6 +1995,41 @@ public class RexUtil {
+     return visitor.apply(node);
+   }
+ 
++  /**
++   * Given an expression, it will swap the table references contained in its
++   * {@link RexTableInputRef} using the contents in the first map, and then
++   * it will swap the column references {@link RexTableInputRef} using the contents
++   * in the second map (in particular, the first element of the set in the map value).
++   * The type of the {@link RexTableInputRef} is made nullable.
++   */
++  public static RexNode swapTableColumnReferencesNullable(final RexBuilder rexBuilder,
++      final RexNode node, final Map<RelTableRef, RelTableRef> tableMapping,
++      final Map<RexTableInputRef, Set<RexTableInputRef>> ec) {
++    RexShuttle visitor =
++        new RexShuttle() {
++          @Override public RexNode visitTableInputRef(RexTableInputRef inputRef) {
++            if (tableMapping != null) {
++              RelTableRef relTableRef = tableMapping.get(inputRef.getTableRef());
++              RelDataType type = relTableRef.getTable().getRowType().getFieldList()
++                .get(inputRef.getIndex()).getType();
++              type = rexBuilder.getTypeFactory().createTypeWithNullability(type, true);
++              inputRef = RexTableInputRef.of(
++                tableMapping.get(inputRef.getTableRef()),
++                inputRef.getIndex(),
++                type);
++            }
++            if (ec != null) {
++              Set<RexTableInputRef> s = ec.get(inputRef);
++              if (s != null) {
++                inputRef = s.iterator().next();
++              }
++            }
++            return inputRef;
++          }
++        };
++    return visitor.apply(node);
++  }
++
+   /**
+    * Given an expression, it will swap the column references {@link RexTableInputRef}
+    * using the contents in the first map (in particular, the first element of the set
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializationTest.java b/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
+index a5ffc5802..d1904a125 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
+@@ -1690,6 +1690,99 @@ public class MaterializationTest {
+           "expr#5=[10], expr#6=[>($t0, $t5)], expr#7=[30], expr#8=[<=($t0, $t7)]"));
+   }
+ 
++  @Test public void testJoinMaterialization11() {
++    checkMaterialize(
++      "select \"empid\" \"deptno\" from \"emps\"\n"
++              + "left join \"depts\" using (\"deptno\")",
++      "select \"empid\" \"deptno\" from \"emps\"\n"
++              + "left join \"depts\" using (\"deptno\") where \"empid\" = 1",
++      HR_FKUK_MODEL,
++      CalciteAssert.checkResultContains(
++          "EnumerableCalc(expr#0=[{inputs}], expr#1=[CAST($t0):INTEGER NOT NULL], expr#2=[1], "
++                + "expr#3=[=($t1, $t2)], deptno=[$t0], $condition=[$t3])\n"
++                + "  EnumerableTableScan(table=[[hr, m0]])"));
++  }
++
++  @Test public void testJoinMaterialization12() {
++    checkMaterialize(
++      "select \"depts\".\"deptno\", \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "left join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "left join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")",
++      "select \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "left join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "left join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")\n"
++              + "where \"dependents\".\"empid\" = 1",
++      HR_FKUK_MODEL,
++      CalciteAssert.checkResultContains(
++          "EnumerableCalc(expr#0..1=[{inputs}], expr#2=[CAST($t1):INTEGER], expr#3=[1], "
++                  + "expr#4=[=($t2, $t3)], empid=[$t1], $condition=[$t4])\n"
++                  + "  EnumerableTableScan(table=[[hr, m0]])"));
++  }
++
++  @Test public void testJoinMaterialization13() {
++    checkMaterialize(
++      "select \"depts\".\"deptno\", \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "left join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "inner join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")",
++      "select \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "inner join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "left join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")\n"
++              + "where \"dependents\".\"empid\" = 1",
++      HR_FKUK_MODEL,
++      CalciteAssert.checkResultContains(
++          "EnumerableCalc(expr#0..2=[{inputs}], empid=[$t1])\n" +
++                  "  EnumerableJoin(condition=[=($0, $2)], joinType=[left])\n" +
++                  "    EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t2], empid=[$t0])\n" +
++                  "      EnumerableJoin(condition=[=($1, $3)], joinType=[inner])\n" +
++                  "        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[CAST($t1):VARCHAR " +
++                  "CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], " +
++                  "expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[1], expr#5=[=($t3, $t4)], " +
++                  "empid=[$t0], name0=[$t2], $condition=[$t5])\n" +
++                  "          EnumerableTableScan(table=[[hr, dependents]])\n" +
++                  "        EnumerableCalc(expr#0..3=[{inputs}], expr#4=[CAST($t1):VARCHAR " +
++                  "CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], " +
++                  "deptno=[$t0], name0=[$t4])\n" +
++                  "          EnumerableTableScan(table=[[hr, depts]])\n" +
++                  "    EnumerableCalc(expr#0..4=[{inputs}], deptno=[$t1])\n" +
++                  "      EnumerableTableScan(table=[[hr, emps]])"));
++  }
++
++  @Test public void testJoinMaterialization14() {
++    checkMaterialize(
++      "select \"depts\".\"deptno\", \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "inner join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "left join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")",
++      "select \"dependents\".\"empid\"\n"
++              + "from \"depts\"\n"
++              + "left join \"dependents\" on (\"depts\".\"name\" = \"dependents\".\"name\")\n"
++              + "inner join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")\n"
++              + "where \"dependents\".\"empid\" = 1",
++      HR_FKUK_MODEL,
++      CalciteAssert.checkResultContains(
++      "EnumerableCalc(expr#0..2=[{inputs}], empid=[$t2])\n" +
++              "  EnumerableJoin(condition=[=($0, $1)], joinType=[inner])\n" +
++              "    EnumerableCalc(expr#0..4=[{inputs}], deptno=[$t1])\n" +
++              "      EnumerableTableScan(table=[[hr, emps]])\n" +
++              "    EnumerableCalc(expr#0..3=[{inputs}], " +
++              "expr#4=[CAST($t0):JavaType(class java.lang.Integer)], " +
++              "deptno=[$t2], empid=[$t4])\n" +
++              "      EnumerableJoin(condition=[=($1, $3)], joinType=[inner])\n" +
++              "        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[CAST($t1):VARCHAR " +
++              "CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], " +
++              "expr#3=[CAST($t0):INTEGER], expr#4=[1], expr#5=[=($t3, $t4)], empid=[$t0], " +
++              "name0=[$t2], $condition=[$t5])\n" +
++              "          EnumerableTableScan(table=[[hr, dependents]])\n" +
++              "        EnumerableCalc(expr#0..3=[{inputs}], expr#4=[CAST($t1):VARCHAR " +
++              "CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], deptno=[$t0], " +
++              "name0=[$t4])\n" +
++              "          EnumerableTableScan(table=[[hr, depts]])"));
++  }
++
+   @Test public void testJoinMaterializationUKFK1() {
+     checkMaterialize(
+       "select \"a\".\"empid\" \"deptno\" from\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 3109b899d..d11996766 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -160,6 +160,7 @@ public class RelMetadataTest extends SqlToRelTestBase {
+   private static final double DEPT_SIZE = 4d;
+ 
+   private static final List<String> EMP_QNAME = ImmutableList.of("CATALOG", "SALES", "EMP");
++  private static final List<String> DEPT_QNAME = ImmutableList.of("CATALOG", "SALES", "DEPT");
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+@@ -1651,11 +1652,16 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     // lineage cannot be determined
+     final RelNode rel = convertSql("select name as dname from emp left outer join dept"
+         + " on emp.deptno = dept.deptno");
++    final RelNode tableRel = convertSql("select * from dept");
+     final RelMetadataQuery mq = RelMetadataQuery.instance();
+ 
+     final RexNode ref = RexInputRef.of(0, rel.getRowType().getFieldList());
+     final Set<RexNode> r = mq.getExpressionLineage(rel, ref);
+-    assertNull(r);
++    final String inputRef = RexInputRef.of(1, tableRel.getRowType().getFieldList()).toString();
++    assertThat(r.size(), is(1));
++    final String resultString = r.iterator().next().toString();
++    assertThat(resultString, startsWith(DEPT_QNAME.toString()));
++    assertThat(resultString, endsWith(inputRef));
+   }
+ 
+   @Test public void testExpressionLineageFilter() {
+@@ -1856,6 +1862,32 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     assertThat(constant.toString(), is("5"));
+   }
+ 
++  @Test public void testAllPredicatesLeftJoin1() {
++    final String sql = "select e.empno, d.name from emp e left join dept d on e.deptno = d.deptno";
++    final RelNode rel = convertSql(sql);
++    final RelMetadataQuery mq = RelMetadataQuery.instance();
++    RelOptPredicateList inputSet = mq.getAllPredicates(rel);
++    ImmutableList<RexNode> pulledUpPredicates = inputSet.pulledUpPredicates;
++    assertThat(pulledUpPredicates.size(), is(1));
++    RexCall call = (RexCall) pulledUpPredicates.get(0);
++    assertThat(call.getOperands().size(), is(2));
++
++    final RexCall isNullCall = (RexCall) call.getOperands().get(0);
++    final RexTableInputRef inputRef0 = (RexTableInputRef) isNullCall.getOperands().get(0);
++    assertTrue(inputRef0.getQualifiedName().equals(DEPT_QNAME));
++    assertThat(inputRef0.getIndex(), is(0));
++
++    final RexCall eqCall = (RexCall) call.getOperands().get(1);
++
++    final RexTableInputRef inputRef1 = (RexTableInputRef) eqCall.getOperands().get(0);
++    assertTrue(inputRef1.getQualifiedName().equals(EMP_QNAME));
++    assertThat(inputRef1.getIndex(), is(7));
++    final RexTableInputRef inputRef2 = (RexTableInputRef) eqCall.getOperands().get(1);
++    assertTrue(inputRef2.getQualifiedName().equals(DEPT_QNAME));
++    assertThat(inputRef2.getIndex(), is(0));
++    assertThat(inputRef2.getType().isNullable(), is(true));
++  }
++
+   @Test public void testAllPredicatesAggregate2() {
+     final String sql = "select * from (select a, max(b) from (\n"
+         + "  select empno as a, sal as b from emp)subq\n"

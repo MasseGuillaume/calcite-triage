@@ -1,0 +1,318 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java b/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
+index 1787ed759..6397a0784 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/AggChecker.java
+@@ -25,6 +25,7 @@ import org.apache.calcite.sql.SqlWindow;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.util.SqlBasicVisitor;
+ import org.apache.calcite.util.Litmus;
++import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.Iterables;
+ 
+@@ -53,6 +54,10 @@ class AggChecker extends SqlBasicVisitor<@Nullable Void> {
+   private final boolean distinct;
+   private final SqlValidatorImpl validator;
+ 
++  /** Scope of the query whose expressions are being checked, before
++   * aggregation. */
++  private final @Nullable SelectScope selectScope;
++
+   //~ Constructors -----------------------------------------------------------
+ 
+   /**
+@@ -81,6 +86,7 @@ class AggChecker extends SqlBasicVisitor<@Nullable Void> {
+     this.groupExprs = groupExprs;
+     this.distinct = distinct;
+     this.scopes.push(scope);
++    this.selectScope = SqlValidatorUtil.getEnclosingSelectScope(scope);
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -274,8 +280,7 @@ class AggChecker extends SqlBasicVisitor<@Nullable Void> {
+     }
+ 
+     if (call.isA(SqlKind.QUERY)) {
+-      // Allow queries for now, even though they may contain
+-      // references to forbidden columns.
++      checkSubQuery(call);
+       return null;
+     }
+ 
+@@ -292,4 +297,83 @@ class AggChecker extends SqlBasicVisitor<@Nullable Void> {
+     return null;
+   }
+ 
++  /** Checks the references from inside a sub-query to columns of the aggregate
++   * query. Such a column must be a group expression, because the sub-query is
++   * evaluated once for each group.
++   *
++   * <p>An aggregate function in the sub-query whose arguments are all columns
++   * of the aggregate query belongs to the aggregate query. Therefore its
++   * arguments need not be group expressions.
++   *
++   * <p>Throws if there is a reference to a column that is not grouped. */
++  private void checkSubQuery(SqlCall query) {
++    final SelectScope selectScope = this.selectScope;
++    if (distinct || selectScope == null) {
++      // SELECT DISTINCT accepts any correlated sub-query in ORDER BY
++      return;
++    }
++    query.accept(new SqlBasicVisitor<@Nullable Void>() {
++      @Override public @Nullable Void visit(SqlCall call) {
++        switch (call.getKind()) {
++        case OVER:
++          // A window function is evaluated in the sub-query. Visit its
++          // arguments, so that it is not mistaken for an aggregate function.
++          super.visit((SqlCall) call.operand(0));
++          return call.operand(1).accept(this);
++        case FILTER:
++        case WITHIN_GROUP:
++        case WITHIN_DISTINCT:
++        case RESPECT_NULLS:
++        case IGNORE_NULLS:
++          return hasOnlyColumnsOf(selectScope, call) ? null : super.visit(call);
++        default:
++          return call.getOperator().isAggregator()
++              && hasOnlyColumnsOf(selectScope, call)
++              ? null
++              : super.visit(call);
++        }
++      }
++
++      @Override public @Nullable Void visit(SqlIdentifier id) {
++        final SqlQualified fqId = selectScope.getColumnReference(id);
++        if (fqId != null && !isGroupColumn(fqId)) {
++          final SqlNode originalExpr = validator.getOriginal(id);
++          throw validator.newValidationError(originalExpr,
++              RESOURCE.notGroupExpr(originalExpr.toString()));
++        }
++        return null;
++      }
++    });
++  }
++
++  /** Returns whether every identifier in a call to an aggregate function is a
++   * column of a given scope. */
++  private static boolean hasOnlyColumnsOf(SelectScope selectScope,
++      SqlCall call) {
++    try {
++      call.accept(new SqlBasicVisitor<@Nullable Void>() {
++        @Override public @Nullable Void visit(SqlIdentifier id) {
++          if (selectScope.getColumnReference(id) == null) {
++            throw new Util.FoundOne(id);
++          }
++          return null;
++        }
++      });
++      return true;
++    } catch (Util.FoundOne e) {
++      return false;
++    }
++  }
++
++  /** Returns whether a column, or the structured column that contains it, is a
++   * group expression. */
++  private boolean isGroupColumn(SqlQualified fqId) {
++    final SqlIdentifier id = fqId.identifier;
++    for (int i = id.names.size(); i > fqId.prefixLength; i--) {
++      if (isGroupExpr(id.getComponent(0, i))) {
++        return true;
++      }
++    }
++    return false;
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java b/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
+index 7763478a9..5cca92205 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
+@@ -31,6 +31,7 @@ import org.apache.calcite.util.Pair;
+ import org.jspecify.annotations.Nullable;
+ 
+ import java.util.ArrayList;
++import java.util.IdentityHashMap;
+ import java.util.List;
+ 
+ import static java.util.Objects.requireNonNull;
+@@ -106,6 +107,13 @@ public class SelectScope extends ListScope {
+   /** Scope to use to resolve windows. */
+   private final SqlValidatorScope windowParent;
+ 
++  /** Identifiers that refer to columns of this scope, and the fully-qualified
++   * form of each. The keys are compared by identity.
++   *
++   * @see #addColumnReference */
++  private final IdentityHashMap<SqlIdentifier, SqlQualified> columnReferences =
++      new IdentityHashMap<>();
++
+   //~ Constructors -----------------------------------------------------------
+ 
+   /**
+@@ -132,6 +140,22 @@ public class SelectScope extends ListScope {
+     return select;
+   }
+ 
++  /** Records that an identifier refers to a column of this scope.
++   *
++   * <p>The identifier may be inside a sub-query. Validation then resolves it in
++   * the scope of the sub-query, and does not know whether the column may be
++   * used in the place where the sub-query occurs. If this is an aggregate
++   * query, {@link AggChecker} checks that later. */
++  void addColumnReference(SqlIdentifier id, SqlQualified qualified) {
++    columnReferences.put(id, qualified);
++  }
++
++  /** Returns the fully-qualified form of an identifier that was passed to
++   * {@link #addColumnReference}, or null if there is no such identifier. */
++  @Nullable SqlQualified getColumnReference(SqlIdentifier id) {
++    return columnReferences.get(id);
++  }
++
+   @Override public @Nullable SqlWindow lookupWindow(String name) {
+     @SuppressWarnings({"unchecked", "rawtypes"})
+     final List<SqlWindow> windowList =
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 22b5ed6d3..8abce6071 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -4163,8 +4163,26 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       // NOTE jvs 9-Apr-2007: this doesn't cover ORDER BY, which has its
+       // own ideas about qualification.
+       id.assignNamesFrom(fqId.identifier);
+-    } else {
+-      Util.discard(fqId);
++    }
++    recordColumnReference(id, fqId, scope);
++  }
++
++  /** If a column reference occurs in an aggregate query, or in a sub-query of
++   * one, tells the scope that contains the column.
++   *
++   * @see SelectScope#addColumnReference */
++  private void recordColumnReference(SqlIdentifier id, SqlQualified fqId,
++      SqlValidatorScope scope) {
++    if (fqId.prefixLength <= 0
++        || SqlValidatorUtil.getEnclosingAggregateSelectScope(scope) == null) {
++      return;
++    }
++    final SqlValidatorScope.ResolvedImpl resolved =
++        new SqlValidatorScope.ResolvedImpl();
++    scope.resolve(fqId.prefix(), catalogReader.nameMatcher(), false, resolved);
++    if (resolved.count() == 1
++        && resolved.only().scope instanceof SelectScope) {
++      ((SelectScope) resolved.only().scope).addColumnReference(id, fqId);
+     }
+   }
+ 
+@@ -6273,6 +6291,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       throw newValidationError(having, RESOURCE.havingMustBeBoolean());
+     }
+ 
++    // Check again, now that sub-queries have been validated and the columns
++    // that they reference are known.
++    havingScope.checkAggregateExpr(having, true);
++
+     // Sub-queries used as expressions cannot forward must-filter
+     // requirements to the enclosing query; enforce them here (fail-closed).
+     validateSubQueriesFilterRequirement(having);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 365756499..f65afb294 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -9103,6 +9103,95 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql(sql).ok();
+   }
+ 
++  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-8096">[CALCITE-8096] Validator does
++   * not reject an ungrouped column of the outer query that is used in a sub-query</a>. */
++  @Test void testUngroupedColumnInSubQuery() {
++    final String message = "Expression 'DEPT\\.DEPTNO' is not being grouped";
++    final String maxSal =
++        "(select max(sal) from emp where emp.deptno = ^dept.deptno^)";
++
++    // The sub-query occurs in each clause that is evaluated after GROUP BY
++    sql("select name, " + maxSal + " as r from dept group by name")
++        .fails(message);
++    sql("select count(*), " + maxSal + " from dept")
++        .fails(message);
++    sql("select name, " + maxSal + " + 1 from dept group by rollup(name)")
++        .fails(message);
++    sql("select name from dept group by name having " + maxSal + " > 10")
++        .fails(message);
++    sql("select name from dept group by name order by " + maxSal)
++        .fails(message);
++
++    // The column occurs in various places in the sub-query
++    final List<String> subQueries =
++        ImmutableList.of("(select ^dept.deptno^)",
++            "exists (select 1 from emp where emp.deptno = ^dept.deptno^)",
++            "10 in (select sal from emp where emp.deptno = ^dept.deptno^)",
++            "array(select sal from emp where emp.deptno = ^dept.deptno^)",
++            "(select max(sal) from emp group by ^dept.deptno^)",
++            "(select max(sal) from emp having max(sal) > ^dept.deptno^)",
++            "(select sal from emp order by sal + ^dept.deptno^ limit 1)",
++            "(select max(emp.sal) from emp join dept as d\n"
++                + "on emp.deptno = d.deptno and d.deptno = ^dept.deptno^)",
++            "(select max(x) from unnest(array[^dept.deptno^]) as t(x))",
++            "(select max(x) from (values (^dept.deptno^)) as t(x))",
++            "(with q as (select * from emp where emp.deptno = ^dept.deptno^)\n"
++                + "select max(sal) from q)",
++            "(select max(sal) from emp where emp.deptno in (\n"
++                + "select d.deptno from dept as d where d.deptno = ^dept.deptno^))",
++            // The aggregate function belongs to the sub-query because it has
++            // an argument that is a column of the sub-query
++            "(select sum(emp.sal + ^dept.deptno^) from emp)",
++            // A window function belongs to the sub-query
++            "(select sum(^dept.deptno^) over () from emp limit 1)");
++    for (String subQuery : subQueries) {
++      sql("select name, " + subQuery + " from dept group by name")
++          .fails(message);
++    }
++
++    // "deptno + 1" is grouped, but "deptno" is not
++    sql("select deptno + 1, (select max(sal) from emp\n"
++        + "  where emp.deptno = ^dept.deptno^ + 1)\n"
++        + "from dept group by deptno + 1")
++        .fails(message);
++  }
++
++  /** As {@link #testUngroupedColumnInSubQuery()}, but the queries are valid. */
++  @Test void testGroupedColumnInSubQuery() {
++    final String maxSal =
++        "(select max(sal) from emp where emp.deptno = dept.deptno)";
++
++    // The column is grouped
++    sql("select deptno, " + maxSal + " from dept group by deptno").ok();
++    sql("select deptno, " + maxSal + " from dept\n"
++        + "group by grouping sets ((deptno, name), (name))").ok();
++    sql("select deptno from dept group by deptno\n"
++        + "having " + maxSal + " > 10 order by " + maxSal).ok();
++
++    // The sub-query is evaluated before GROUP BY
++    sql("select name, sum(" + maxSal + ") from dept group by name").ok();
++    sql("select name, count(*) filter (where " + maxSal + " > 10)\n"
++        + "from dept group by name").ok();
++    sql("select count(*) from dept group by " + maxSal).ok();
++
++    // The whole sub-query is grouped
++    sql("select " + maxSal + " + 1 from dept group by " + maxSal + "\n"
++        + "having " + maxSal + " > 10 order by " + maxSal).ok();
++
++    // The aggregate function belongs to the outer query
++    sql("select name from dept group by name\n"
++        + "having exists (select sum(dept.deptno) > 10 from (values (true)))")
++        .ok();
++
++    // The column belongs to the sub-query, or to a query that encloses the
++    // aggregate query
++    sql("select name, (select max(deptno) from emp) from dept group by name").ok();
++    sql("select empno from emp where exists (\n"
++        + "  select name, (select count(*) from dept as d\n"
++        + "    where d.deptno = emp.deptno)\n"
++        + "  from dept group by name)").ok();
++  }
++
+   @Test void testGroupExpressionEquivalence() {
+     // operator equivalence
+     sql("select empno + 1 from emp group by empno + 1").ok();

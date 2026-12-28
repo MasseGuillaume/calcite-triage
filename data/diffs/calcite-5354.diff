@@ -1,0 +1,288 @@
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 00e7667f8..e7702e43d 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -728,6 +728,9 @@ public interface CalciteResource {
+   @Property(name = "FeatureDefinition", value = "Eigenbase-defined")
+   ExInst<CalciteException> sQLConformance_MultipleActiveAutocommitStatements();
+ 
++  @BaseMessage("Correlated subqueries in ON clause are not supported")
++  ExInst<CalciteException> correlatedSubqueryInOnClauseNotSupported();
++
+   @BaseMessage("Descending sort (ORDER BY DESC) not supported")
+   @Property(name = "FeatureDefinition", value = "Eigenbase-defined")
+   Feature sQLConformance_OrderByDesc();
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index f380de8d8..4c0c2b90c 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -3709,7 +3709,8 @@ public class SqlToRelConverter {
+           return;
+         }
+         Pair<RexNode, RelNode> conditionAndRightNode =
+-            convertOnCondition(fromBlackboard, sqlCondition, leftRel, tempRightRel);
++            convertOnCondition(fromBlackboard, sqlCondition, leftRel, tempRightRel,
++                convertJoinType(joinType));
+         condition = conditionAndRightNode.left;
+         rightRel = conditionAndRightNode.right;
+         break;
+@@ -3725,7 +3726,8 @@ public class SqlToRelConverter {
+           requireNonNull(((SqlAsofJoin) join).getMatchCondition(),
+               () -> "getCondition for join " + join);
+       Pair<RexNode, RelNode> conditionAndRightNode =
+-          convertOnCondition(fromBlackboard, sqlMatchCondition, leftRel, tempRightRel);
++          convertOnCondition(fromBlackboard, sqlMatchCondition, leftRel, tempRightRel,
++              convertJoinType(joinType));
+       RexNode matchCondition = conditionAndRightNode.left;
+       matchCondition = simplifyPredicate(matchCondition);
+       rightRel = conditionAndRightNode.right;
+@@ -3851,10 +3853,25 @@ public class SqlToRelConverter {
+       Blackboard bb,
+       SqlNode condition,
+       RelNode leftRel,
+-      RelNode rightRel) {
++      RelNode rightRel,
++      JoinRelType joinType) {
+     bb.setRoot(ImmutableList.of(leftRel, rightRel), leftRel,
+         leftRel instanceof LogicalJoin);
+     replaceSubQueries(bb, condition, RelOptUtil.Logic.UNKNOWN_AS_FALSE);
++    if (bb.registered.size() == 1
++        && bb.subQueryList.size() == 1
++        && bb.subQueryList.get(0).node.getKind() == SqlKind.SCALAR_QUERY
++        && (joinType == JoinRelType.INNER || joinType == JoinRelType.LEFT)
++        && !isSubQueryNonCorrelated(bb.registered.get(0).rel, bb)) {
++      return convertCorrelatedScalarSubqueryInOn(
++          bb, condition, leftRel, rightRel, bb.registered.get(0), bb.subQueryList.get(0));
++    }
++    for (RegisterArgs reg : bb.registered) {
++      if (!isSubQueryNonCorrelated(reg.rel, bb)) {
++        throw SqlUtil.newContextException(condition.getParserPosition(),
++            RESOURCE.correlatedSubqueryInOnClauseNotSupported());
++      }
++    }
+     final RelNode newRightRel =
+         bb.root == null || bb.registered.isEmpty()
+             ? rightRel
+@@ -3873,6 +3890,45 @@ public class SqlToRelConverter {
+     return Pair.of(conditionExp, newRightRel);
+   }
+ 
++  /**
++   * Handles a single correlated scalar sub-query in the ON clause of an
++   * INNER or LEFT join.
++   *
++   * <p>The sub-query is attached to the right input. Because the right input
++   * still references correlated variables from the left input, the outer
++   * {@link #createJoin} will rewrite the join as a {@link LogicalCorrelate}
++   * and push the ON condition into a filter on the right side.
++   */
++  private Pair<RexNode, RelNode> convertCorrelatedScalarSubqueryInOn(
++      Blackboard bb,
++      SqlNode condition,
++      RelNode leftRel,
++      RelNode rightRel,
++      RegisterArgs reg,
++      SubQuery subQuery) {
++    final RelNode subqRel = reg.rel;
++    final int leftFieldCount = leftRel.getRowType().getFieldCount();
++    final int rightFieldCount = rightRel.getRowType().getFieldCount();
++
++    final RelNode newRightRel =
++        LogicalJoin.create(rightRel, subqRel, ImmutableList.of(),
++            rexBuilder.makeLiteral(true), ImmutableSet.of(), JoinRelType.LEFT);
++
++    // Rewrite the sub-query expression so that convertExpression references
++    // the sub-query result in the combined leftRel + newRightRel row.
++    subQuery.expr =
++        rexBuilder.makeRangeReference(
++            subqRel.getRowType(),
++            leftFieldCount + rightFieldCount,
++            JoinRelType.LEFT.generatesNullsOnRight());
++
++    bb.setRoot(ImmutableList.of(leftRel, newRightRel), leftRel,
++        leftRel instanceof LogicalJoin);
++    final RexNode conditionExp = bb.convertExpression(condition);
++
++    return Pair.of(conditionExp, newRightRel);
++  }
++
+   /**
+    * Returns an expression for matching columns of a USING clause or inferred
+    * from NATURAL JOIN. "a JOIN b USING (x, y)" becomes "a.x = b.x AND a.y =
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index 2e6e56fb6..0b6b6b844 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -410,4 +410,5 @@ DescriptorMustBeIdentifier=The argument of DESCRIPTOR must be an identifier
+ MeasureAliasDuplicate=Duplicate name ''{0}'' in MATCH_RECOGNIZE MEASURE alias list
+ LambdaClosureNotAllowed=Lambda closure is not allowed in this conformance: reference to ''{0}'' from enclosing scope
+ DuplicateLambdaParameter=Duplicate lambda parameter ''{0}''
++CorrelatedSubqueryInOnClauseNotSupported=Correlated subqueries in ON clause are not supported
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 74da0946d..46910c3d2 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -6812,6 +6812,33 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  /**
++   * Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4340">[CALCITE-4340]
++   * Correlated Queries in ON clause do not work when referring to left side</a>.
++   */
++  @Test void testOnClauseCorrelatedScalarSubquery() {
++    final String sql = "select *\n"
++        + "from dept\n"
++        + "left join bonus on bonus.job = (\n"
++        + "  select emp.job\n"
++        + "  from emp\n"
++        + "  where emp.deptno = dept.deptno\n"
++        + ")";
++    sql(sql).ok();
++  }
++
++  @Test void testOnClauseCorrelatedScalarSubqueryInner() {
++    final String sql = "select *\n"
++        + "from dept\n"
++        + "join bonus on bonus.job = (\n"
++        + "  select emp.job\n"
++        + "  from emp\n"
++        + "  where emp.deptno = dept.deptno\n"
++        + ")";
++    sql(sql).ok();
++  }
++
+   /** Test case of
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5597">[CALCITE-5597]
+    * SELECT DISTINCT query with ORDER BY column will get error result</a>. */
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index b793a776b..c2a6e8b72 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -7140,6 +7140,53 @@ LogicalSort(offset=[?0])
+ LogicalSort(offset=[+(1, ABS(-2))])
+   LogicalProject(EMPNO=[$0])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testOnClauseCorrelatedScalarSubquery">
++    <Resource name="sql">
++      <![CDATA[select *
++from dept
++left join bonus on bonus.job = (
++  select emp.job
++  from emp
++  where emp.deptno = dept.deptno
++)]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], ENAME=[$2], JOB=[$3], SAL=[$4], COMM=[$5])
++  LogicalJoin(condition=[=($0, $6)], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalJoin(condition=[=($1, $5)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, BONUS]])
++      LogicalAggregate(group=[{0}], agg#0=[SINGLE_VALUE($1)])
++        LogicalProject(DEPTNO=[$7], JOB=[$2])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testOnClauseCorrelatedScalarSubqueryInner">
++    <Resource name="sql">
++      <![CDATA[select *
++from dept
++join bonus on bonus.job = (
++  select emp.job
++  from emp
++  where emp.deptno = dept.deptno
++)]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], ENAME=[$2], JOB=[$3], SAL=[$4], COMM=[$5])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], ENAME=[$2], JOB=[$3], SAL=[$4], COMM=[$5], DEPTNO0=[CAST($6):INTEGER], $f1=[CAST($7):VARCHAR(10)])
++    LogicalJoin(condition=[AND(=($0, $6), =($3, $7))], joinType=[inner])
++      LogicalJoin(condition=[true], joinType=[inner])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++        LogicalTableScan(table=[[CATALOG, SALES, BONUS]])
++      LogicalAggregate(group=[{0}], agg#0=[SINGLE_VALUE($1)])
++        LogicalProject(DEPTNO=[$7], JOB=[$2])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index 6ea649280..9f4a8e3f8 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -11003,3 +11003,66 @@ from t;
+ (2 rows)
+ 
+ !ok
++
++# [CALCITE-4340] Correlated Queries in ON clause do not work when referring to
++# Result had been validated in postgresql
++# left side. The scalar sub-query is correlated with the left side of the
++# join. BONUS is empty, so every dept row is null-extended.
++!set expand true
++
++select *
++from dept
++left join bonus on bonus.job = (
++  select max(emp.job)
++  from emp
++  where emp.deptno = dept.deptno)
++order by deptno;
+++--------+------------+----------+-------+-----+-----+------+
++| DEPTNO | DNAME      | LOC      | ENAME | JOB | SAL | COMM |
+++--------+------------+----------+-------+-----+-----+------+
++|     10 | ACCOUNTING | NEW YORK |       |     |     |      |
++|     20 | RESEARCH   | DALLAS   |       |     |     |      |
++|     30 | SALES      | CHICAGO  |       |     |     |      |
++|     40 | OPERATIONS | BOSTON   |       |     |     |      |
+++--------+------------+----------+-------+-----+-----+------+
++(4 rows)
++
++!ok
++
++# [CALCITE-4340] Correlated Queries in ON clause do not work when referring to
++# left side. Inner join variant. BONUS is empty, so the result is empty.
++select *
++from dept
++join bonus on bonus.job = (
++  select max(emp.job)
++  from emp
++  where emp.deptno = dept.deptno);
+++--------+-------+-----+-------+-----+-----+------+
++| DEPTNO | DNAME | LOC | ENAME | JOB | SAL | COMM |
+++--------+-------+-----+-------+-----+-----+------+
+++--------+-------+-----+-------+-----+-----+------+
++(0 rows)
++
++!ok
++
++# [CALCITE-4340] Correlated Queries in ON clause do not work when referring to
++# left side. The sub-query returns at most one row per dept, so only dept 10
++# (containing emp 7782) finds a match.
++select *
++from dept d
++left join emp e on e.sal = (
++  select e2.sal
++  from emp e2
++  where e2.empno = 7782 and e2.deptno = d.deptno)
++order by d.deptno, e.empno;
+++--------+------------+----------+-------+-------+---------+------+------------+---------+------+---------+
++| DEPTNO | DNAME      | LOC      | EMPNO | ENAME | JOB     | MGR  | HIREDATE   | SAL     | COMM | DEPTNO0 |
+++--------+------------+----------+-------+-------+---------+------+------------+---------+------+---------+
++|     10 | ACCOUNTING | NEW YORK |  7782 | CLARK | MANAGER | 7839 | 1981-06-09 | 2450.00 |      |      10 |
++|     20 | RESEARCH   | DALLAS   |       |       |         |      |            |         |      |         |
++|     30 | SALES      | CHICAGO  |       |       |         |      |            |         |      |         |
++|     40 | OPERATIONS | BOSTON   |       |       |         |      |            |         |      |         |
+++--------+------------+----------+-------+-------+---------+------+------------+---------+------+---------+
++(4 rows)
++
++!ok

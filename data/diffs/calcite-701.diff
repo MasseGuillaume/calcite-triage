@@ -1,0 +1,390 @@
+diff --git a/core/pom.xml b/core/pom.xml
+index 0da66e6f0..c834edaee 100644
+--- a/core/pom.xml
++++ b/core/pom.xml
+@@ -62,6 +62,10 @@ limitations under the License.
+     <dependency>
+       <groupId>org.apache.commons</groupId>
+       <artifactId>commons-pool2</artifactId>
++    </dependency>
++    <dependency>
++      <groupId>org.apache.httpcomponents</groupId>
++      <artifactId>httpcore</artifactId>
+       <scope>test</scope>
+     </dependency>
+     <dependency>
+diff --git a/core/src/main/java/org/apache/calcite/model/ModelHandler.java b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+index afd11f46e..167f06162 100644
+--- a/core/src/main/java/org/apache/calcite/model/ModelHandler.java
++++ b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+@@ -53,6 +53,10 @@ import com.google.common.collect.ImmutableMap;
+ import java.io.File;
+ import java.io.IOException;
+ import java.lang.reflect.Field;
++import java.net.MalformedURLException;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.net.URL;
+ import java.sql.SQLException;
+ import java.util.ArrayDeque;
+ import java.util.Collections;
+@@ -71,7 +75,6 @@ public class ModelHandler {
+       .configure(JsonParser.Feature.ALLOW_SINGLE_QUOTES, true)
+       .configure(JsonParser.Feature.ALLOW_COMMENTS, true);
+   private static final ObjectMapper YAML_MAPPER = new YAMLMapper();
+-
+   private final CalciteConnection connection;
+   private final Deque<Pair<String, SchemaPlus>> schemaStack = new ArrayDeque<>();
+   private final String modelUri;
+@@ -82,11 +85,10 @@ public class ModelHandler {
+       throws IOException {
+     super();
+     this.connection = connection;
+-    this.modelUri = uri;
+-
+     JsonRoot root;
+     ObjectMapper mapper;
+     if (uri.startsWith("inline:")) {
++      this.modelUri = uri;
+       // trim here is to correctly autodetect if it is json or not in case of leading spaces
+       String inline = uri.substring("inline:".length()).trim();
+       mapper = (inline.startsWith("/*") || inline.startsWith("{"))
+@@ -95,11 +97,20 @@ public class ModelHandler {
+       root = mapper.readValue(inline, JsonRoot.class);
+     } else {
+       mapper = uri.endsWith(".yaml") || uri.endsWith(".yml") ? YAML_MAPPER : JSON_MAPPER;
+-      root = mapper.readValue(new File(uri), JsonRoot.class);
++      URL model = parseModelUrl(uri);
++      this.modelUri = model.toString();
++      root = mapper.readValue(model, JsonRoot.class);
+     }
+     visit(root);
+   }
+ 
++  private URL parseModelUrl(String uri) throws MalformedURLException {
++    if (URI.create(uri).getScheme() == null) {
++      uri = "file://" + new File(uri).getAbsolutePath();
++    }
++    return new URL(uri);
++  }
++
+   /** @deprecated Use {@link #addFunctions}. */
+   @Deprecated
+   public static void create(SchemaPlus schema, String functionName,
+@@ -290,7 +301,7 @@ public class ModelHandler {
+ 
+   /** Adds extra entries to an operand to a custom schema. */
+   protected Map<String, Object> operandMap(JsonSchema jsonSchema,
+-      Map<String, Object> operand) {
++      Map<String, Object> operand) throws URISyntaxException {
+     if (operand == null) {
+       return ImmutableMap.of();
+     }
+@@ -303,13 +314,12 @@ public class ModelHandler {
+           builder.put(extraOperand.camelName, modelUri);
+           break;
+         case BASE_DIRECTORY:
+-          File f = null;
++          URI f;
+           if (!modelUri.startsWith("inline:")) {
+-            final File file = new File(modelUri);
+-            f = file.getParentFile();
+-          }
+-          if (f == null) {
+-            f = new File("");
++            f = URI.create(modelUri).resolve(".");
++          } else {
++            final File file = new File("");
++            f = URI.create("file://" + file.getAbsolutePath());
+           }
+           builder.put(extraOperand.camelName, f);
+           break;
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 3491b5360..480272acb 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -93,6 +93,12 @@ import org.apache.calcite.util.Smalls;
+ import org.apache.calcite.util.TryThreadLocal;
+ import org.apache.calcite.util.Util;
+ 
++import org.apache.http.HttpStatus;
++import org.apache.http.entity.ContentType;
++import org.apache.http.entity.StringEntity;
++import org.apache.http.impl.bootstrap.HttpServer;
++import org.apache.http.impl.bootstrap.ServerBootstrap;
++
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.LinkedListMultimap;
+ import com.google.common.collect.Multimap;
+@@ -102,10 +108,17 @@ import org.hsqldb.jdbcDriver;
+ import org.junit.Ignore;
+ import org.junit.Test;
+ 
++import java.io.ByteArrayInputStream;
+ import java.io.File;
+ import java.io.IOException;
++import java.io.InputStream;
+ import java.io.PrintWriter;
+ import java.math.BigDecimal;
++import java.net.URL;
++import java.net.URLConnection;
++import java.net.URLStreamHandler;
++import java.net.URLStreamHandlerFactory;
++import java.nio.charset.Charset;
+ import java.sql.Array;
+ import java.sql.Connection;
+ import java.sql.DatabaseMetaData;
+@@ -133,6 +146,7 @@ import java.util.Objects;
+ import java.util.Properties;
+ import java.util.Set;
+ import java.util.TimeZone;
++import java.util.concurrent.TimeUnit;
+ import java.util.function.Consumer;
+ import java.util.regex.Pattern;
+ import javax.sql.DataSource;
+@@ -5077,6 +5091,119 @@ public class JdbcTest {
+         .throws_("Object 'EMPLOYEES' not found within 'adhoc'");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2209">[CALCITE-2209]
++   * Model defined using built-in http scheme handler</a>. */
++  @Test public void testHTTPSchemeInModel() throws SQLException {
++    String modelPayload = "{\n"
++        + "  \"version\": \"1.0\",\n"
++        + "  \"defaultSchema\": \"adhoc\",\n"
++        + "  \"schemas\": [\n"
++        + "    {\n"
++        + "      \"name\": \"empty\"\n"
++        + "    },\n"
++        + "    {\n"
++        + "      \"name\": \"adhoc\",\n"
++        + "      \"type\": \"custom\",\n"
++        + "      \"factory\": \"" + MySchemaFactory.class.getName() + "\",\n"
++        + "      \"operand\": {\n"
++        + "        \"tableName\": \"ELVIS\"\n"
++        + "      }\n"
++        + "    }\n"
++        + "  ]\n"
++        + "}";
++    String path = "/json/model";
++    try {
++      HttpServer server = createHttpServer(modelPayload, path);
++      int port = server.getLocalPort();
++      final String url = "jdbc:calcite:model=" + "http://" + "localhost:" + port + path;
++      try (Connection c = DriverManager.getConnection(url);
++           Statement s = c.createStatement();
++           ResultSet r = s.executeQuery("values 1")) {
++        assertThat(r.next(), is(true));
++      } catch (Exception e) {
++        throw new SQLException(e);
++      } finally {
++        server.shutdown(5, TimeUnit.SECONDS);
++      }
++    } catch (IOException e) {
++      throw new RuntimeException(e);
++      // http server not able to start, not necessarily a bug
++    }
++  }
++
++  private HttpServer createHttpServer(String jsonContent, String path)
++      throws IOException {
++    final HttpServer server = ServerBootstrap.bootstrap()
++            .setServerInfo("Test/1.1")
++            .registerHandler(path, (httpRequest, httpResponse, httpContext) -> {
++              httpResponse.setStatusCode(HttpStatus.SC_OK);
++              StringEntity body = new StringEntity(jsonContent, ContentType.APPLICATION_JSON);
++              httpResponse.setEntity(body);
++            })
++            .create();
++
++    server.start();
++
++    return server;
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2209">[CALCITE-2209]
++   * Model defined using custom scheme handler</a>. */
++  @Test public void testCustomURLStreamHandlerInModel() throws SQLException {
++    URL.setURLStreamHandlerFactory(new CustomURLStreamHandlerFactory());
++    final String url = "jdbc:calcite:model=custom://some_path";
++    try (Connection c = DriverManager.getConnection(url);
++         Statement s = c.createStatement();
++         ResultSet r = s.executeQuery("values 1")) {
++      assertThat(r.next(), is(true));
++    } catch (Exception e) {
++      throw new SQLException(e);
++    }
++  }
++
++  /**
++   * Custom scheme handler factory for creating dummy URLStreamHandler.
++   */
++  private class CustomURLStreamHandlerFactory implements URLStreamHandlerFactory {
++    private final String modelPayload = "{\n"
++        + "  \"version\": \"1.0\",\n"
++        + "  \"defaultSchema\": \"adhoc\",\n"
++        + "  \"schemas\": [\n"
++        + "    {\n"
++        + "      \"name\": \"empty\"\n"
++        + "    },\n"
++        + "    {\n"
++        + "      \"name\": \"adhoc\",\n"
++        + "      \"type\": \"custom\",\n"
++        + "      \"factory\": \"" + MySchemaFactory.class.getName() + "\",\n"
++        + "      \"operand\": {\n"
++        + "        \"tableName\": \"ELVIS\"\n"
++        + "      }\n"
++        + "    }\n"
++        + "  ]\n"
++        + "}";
++    @Override public URLStreamHandler createURLStreamHandler(String protocol) {
++      if (protocol.equals("custom")) {
++        return new URLStreamHandler() {
++          @Override protected URLConnection openConnection(URL u) throws IOException {
++            return new URLConnection(u) {
++              @Override public void connect() throws IOException {
++                return;
++              }
++              @Override public InputStream getInputStream() throws IOException {
++                return new ByteArrayInputStream(modelPayload.getBytes(Charset.defaultCharset()));
++              }
++            };
++          }
++        };
++      } else {
++        return null;
++      }
++    }
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1360">[CALCITE-1360]
+    * Custom schema in file in current directory</a>. */
+diff --git a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvSchemaFactory.java b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvSchemaFactory.java
+index b544b16cf..f1757b021 100644
+--- a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvSchemaFactory.java
++++ b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvSchemaFactory.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.schema.SchemaFactory;
+ import org.apache.calcite.schema.SchemaPlus;
+ 
+ import java.io.File;
++import java.net.URI;
+ import java.util.Locale;
+ import java.util.Map;
+ 
+@@ -46,10 +47,11 @@ public class CsvSchemaFactory implements SchemaFactory {
+   public Schema create(SchemaPlus parentSchema, String name,
+       Map<String, Object> operand) {
+     final String directory = (String) operand.get("directory");
+-    final File base =
+-        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    final URI uri = (URI) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++
+     File directoryFile = new File(directory);
+-    if (base != null && !directoryFile.isAbsolute()) {
++    if (uri != null && !directoryFile.isAbsolute()) {
++      final File base = new File(uri);
+       directoryFile = new File(base, directory);
+     }
+     String flavorName = (String) operand.get("flavor");
+diff --git a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvStreamTableFactory.java b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvStreamTableFactory.java
+index 159b61da4..862673e14 100644
+--- a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvStreamTableFactory.java
++++ b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvStreamTableFactory.java
+@@ -26,6 +26,7 @@ import org.apache.calcite.util.Source;
+ import org.apache.calcite.util.Sources;
+ 
+ import java.io.File;
++import java.net.URI;
+ import java.util.Map;
+ 
+ /**
+@@ -44,9 +45,9 @@ public class CsvStreamTableFactory implements TableFactory<CsvTable> {
+       Map<String, Object> operand, RelDataType rowType) {
+     String fileName = (String) operand.get("file");
+     File file = new File(fileName);
+-    final File base =
+-        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
+-    if (base != null && !file.isAbsolute()) {
++    final URI uri = (URI) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    if (uri != null && !file.isAbsolute()) {
++      final File base = new File(uri);
+       file = new File(base, fileName);
+     }
+     final Source source = Sources.of(file);
+diff --git a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvTableFactory.java b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvTableFactory.java
+index 048753ef2..afaba2cfd 100644
+--- a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvTableFactory.java
++++ b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvTableFactory.java
+@@ -26,6 +26,7 @@ import org.apache.calcite.util.Source;
+ import org.apache.calcite.util.Sources;
+ 
+ import java.io.File;
++import java.net.URI;
+ import java.util.Map;
+ 
+ /**
+@@ -43,8 +44,8 @@ public class CsvTableFactory implements TableFactory<CsvTable> {
+   public CsvTable create(SchemaPlus schema, String name,
+       Map<String, Object> operand, RelDataType rowType) {
+     String fileName = (String) operand.get("file");
+-    final File base =
+-        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    final URI uri = (URI) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    final File base = new File(uri);
+     final Source source = Sources.file(base, fileName);
+     final RelProtoDataType protoRowType =
+         rowType != null ? RelDataTypeImpl.proto(rowType) : null;
+diff --git a/file/src/main/java/org/apache/calcite/adapter/file/FileSchemaFactory.java b/file/src/main/java/org/apache/calcite/adapter/file/FileSchemaFactory.java
+index 4fae38243..76d5817b7 100644
+--- a/file/src/main/java/org/apache/calcite/adapter/file/FileSchemaFactory.java
++++ b/file/src/main/java/org/apache/calcite/adapter/file/FileSchemaFactory.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.schema.SchemaFactory;
+ import org.apache.calcite.schema.SchemaPlus;
+ 
+ import java.io.File;
++import java.net.URI;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -41,8 +42,11 @@ public class FileSchemaFactory implements SchemaFactory {
+       Map<String, Object> operand) {
+     @SuppressWarnings("unchecked") List<Map<String, Object>> tables =
+         (List) operand.get("tables");
+-    final File baseDirectory =
+-        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    File baseDirectory = null;
++    final URI uri = (URI) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    if (uri != null) {
++      baseDirectory = new File(uri);
++    }
+     File directoryFile = baseDirectory;
+     final String directory = (String) operand.get("directory");
+     if (baseDirectory != null && directory != null) {
+diff --git a/pig/src/main/java/org/apache/calcite/adapter/pig/PigTableFactory.java b/pig/src/main/java/org/apache/calcite/adapter/pig/PigTableFactory.java
+index 51b39cbbe..b85975568 100644
+--- a/pig/src/main/java/org/apache/calcite/adapter/pig/PigTableFactory.java
++++ b/pig/src/main/java/org/apache/calcite/adapter/pig/PigTableFactory.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.TableFactory;
+ 
+ import java.io.File;
++import java.net.URI;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -40,9 +41,9 @@ public class PigTableFactory implements TableFactory<PigTable> {
+       Map<String, Object> operand, RelDataType rowType) {
+     String fileName = (String) operand.get("file");
+     File file = new File(fileName);
+-    final File base =
+-        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
+-    if (base != null && !file.isAbsolute()) {
++    final URI uri = (URI) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    if (uri != null && !file.isAbsolute()) {
++      final File base = new File(uri);
+       file = new File(base, fileName);
+     }
+     final List<String> fieldNames = (List<String>) operand.get("columns");

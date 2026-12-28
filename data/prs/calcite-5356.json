@@ -1,0 +1,561 @@
+{
+ "number": 5356,
+ "title": "[CALCITE-7882] JOIN ON condition with an uncorrelated sub-query followed by a correlated EXISTS fails with \"Unable to implement\"",
+ "state": "OPEN",
+ "isDraft": false,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-10-24T03:50:54Z",
+ "updatedAt": "2026-12-27T06:34:51Z",
+ "reviewDecision": "APPROVED",
+ "mergeable": "MERGEABLE",
+ "additions": 694,
+ "deletions": 185,
+ "changedFiles": 3,
+ "url": "https://github.com/apache/calcite/pull/5356",
+ "body": "CALCITE-7882\r\n\r\n### 1. Symptom\r\n\r\nWith `expand=false`, a `JOIN ... ON` condition containing multiple sub-queries can fail with \"Unable to implement\":\r\n\r\n```sql\r\nSELECT e.ename\r\nFROM emp e JOIN dept d\r\n  ON e.deptno = d.deptno\r\n  AND e.sal < (SELECT max(s.sal) FROM emp s)\r\n  AND EXISTS (SELECT 1 FROM emp s WHERE s.mgr = e.empno)\r\n```\r\n\r\nThe scalar sub-query is uncorrelated, while the `EXISTS` references the current join scope. Both remain in the ON condition as `RexSubQuery`, and the Join declares the correlation variable used by the `EXISTS`, for example `variablesSet=[$cor0]`.\r\n\r\n### 2. Root cause: rewriting one sub-query loses the scope of the remaining ones\r\n\r\n`SubQueryRemoveRule.matchJoin` rewrites one sub-query per invocation and relies on repeated rule application. Sub-queries equal to the selected one are replaced together.\r\n\r\nIn the original implementation:\r\n\r\n1. The first selected sub-query is the uncorrelated scalar query. It uses no correlation variable, so the rule takes the right-input branch.\r\n2. That branch rebuilds the Join with the two-argument `RelBuilder.join` overload, which supplies an empty `variablesSet`.\r\n3. The rebuilt Join no longer declares `$cor0`, although its ON condition still contains the correlated `EXISTS` referencing `$cor0.EMPNO`.\r\n4. On the next invocation, the rule intersects the variables used by the `EXISTS` with the rebuilt Join's now-empty `variablesSet`. The result is empty, so the sub-query is wrongly treated as uncorrelated.\r\n5. The rewrite creates a plain Join instead of a Correlate. The correlation reference survives into the executable plan without a binding, and implementation fails.\r\n\r\nThe underlying problem is the **loss of correlation-variable scope across incremental sub-query rewrites**, not an incorrectly computed scalar expression.\r\n\r\n### 3. Fix: preserve the scope and remap correlation references\r\n\r\n#### (a) Keep declaring the variables that the remaining sub-queries use\r\n\r\n`matchJoin` splits the Join's variables into two sets:\r\n\r\n- `subQueryVariables`: used by the selected sub-query, bound by its rewrite;\r\n- `remainingVariables`: used by the other sub-queries still in the ON condition, which the replacement relational expression must keep declaring.\r\n\r\nThe remaining sub-queries are collected by walking the ON condition (`collectRemainingSubQueries`): every other sub-query, the sub-queries inside their operands, and the operands of the selected sub-query itself. `ReplaceSubQueryShuttle` replaces only the occurrences it visits and never looks inside another sub-query, so a copy of the selected sub-query inside such an operand stays in the condition; SOME also writes the operands of the selected sub-query back into the rewritten condition, and IN uses them in the join that implements the rewrite.\r\n\r\nThe two single-side branches rebuild the Join through a new helper, `rebuildJoin`. When `remainingVariables` is non-empty, it creates the Join with `RelBuilder.joinNoCorrelate`, which keeps a `Join` from the configured join factory and preserves hints and `semiJoinDone`. It does not use:\r\n\r\n- the three-argument `RelBuilder.join` with a non-empty variable set, because that may turn one correlation variable into a `Correlate`, which has no ON clause and cannot represent a condition that references both inputs;\r\n- `Join.copy`, because that would keep the original, now stale, variable set.\r\n\r\nWhen `remainingVariables` is empty, the ordinary `RelBuilder.join` is used as before. In the cross-product branch (INNER joins whose selected sub-query depends on both inputs), the remaining variables are declared on the replacement Filter.\r\n\r\n#### (b) Update both the correlation row type and the field indexes\r\n\r\nA correlation variable declared by the Join references the combined input row. Rewriting a sub-query appends auxiliary fields, which changes the shape of that row. `remapCorrelationVariables` builds a `Mapping` and applies `RelOptUtil.RexCorrelVariableMapShuttle` to update the row type and field-access indexes, including references inside nested sub-queries.\r\n\r\n| Branch | Auxiliary fields appended | Remapping of the remaining variables |\r\n|---|---|---|\r\n| Cross-product + Filter | After both original inputs | Retype only |\r\n| Left-input rewrite | Between the original left and right fields | Retype, and shift right-side indexes |\r\n| Right-input rewrite | After the original right fields | Retype only |\r\n\r\nThe selected sub-query's own correlation references are also adapted to the input it is rewritten against:\r\n\r\n- Left-side rewrite: retyped to the left input; indexes unchanged.\r\n- Right-side rewrite: retyped to the right input, and indexes shifted by `-nFieldsLeft`.\r\n\r\nIndexes that a negative shift pushes outside the target row type are left unmapped, so an invalid reference fails instead of silently resolving to the wrong field.\r\n\r\nIn `rebuildJoin`, the correlation row type is built from **both inputs** with `SqlValidatorUtil.createJoinType`, not from the Join's output type. This matters for SEMI and ANTI joins, whose ON condition can reference the right input even though their output does not contain it.\r\n\r\n#### (c) Separate correlation ids shared by the selected and remaining sub-queries\r\n\r\nPreserving `remainingVariables` is not enough when several correlated sub-queries share an id. For example, two `EXISTS` sub-queries may both use `$cor0`. Rewriting one moves its binding to an auxiliary Correlate over a single input, while the other still needs `$cor0` to be defined by the Join over the joint row. Reusing `$cor0` would define the same id twice with different row types.\r\n\r\n`withNewIds` gives the selected sub-query fresh ids **only for the variables it shares with the remaining sub-queries**. Non-shared variables and variables bound by an outer scope are left unchanged, and the variable set of the selected sub-query is updated in place.\r\n\r\nThe uncorrelated scalar query in the original example shares no id with the `EXISTS`: it demonstrates scope preservation, while shared-id handling covers an additional case.\r\n\r\n### 4. Rename only the relational expression of the sub-query\r\n\r\nThe rename applies to `e.rel` alone, through `CorrelationIdRenamer.renameFreeIds`. The operands of the sub-query are not renamed: they stay in the join condition, where the join still declares the original ids, so renaming them would leave the new ids undefined. A sub-query that stays in an operand therefore keeps the join's original variable, which is exactly what `remainingVariables` declares.\r\n\r\n### 5. Tests\r\n\r\n`sub-query.iq`, all validated against PostgreSQL 18.6:\r\n\r\n- the example above, and the same query with the correlated `EXISTS` first;\r\n- a variant that combines a scalar sub-query, a correlated `EXISTS` and a `NOT IN` in one ON condition;\r\n- a LEFT JOIN whose `IN` is rewritten against the left input, so the `EXISTS` must see the shifted index of the right-side column;\r\n- two `EXISTS` clauses that share one join variable, in both rewrite orders, including the case that returns 336 rows when the second reference is left undefined;\r\n- a correlated scalar sub-query as the operand of `SOME`, and one that occurs both by itself and inside the operand of `SOME`.\r\n\r\n### 6. Scope and limitations\r\n\r\nThis change preserves correlation scope, binding identity and field geometry across incremental rewrites. It does not change which cases are rewritten:\r\n\r\n- A sub-query that depends on both inputs of a non-INNER join is still not rewritten, because flattening to a cross-product plus Filter is valid only for INNER joins.\r\n- A sub-query that uses more than one of the join's correlation variables is rejected with an `IllegalArgumentException`, because the right-hand rewrite maps one correlation row onto one input.\r\n- The selection of the `Logic` for single-side ANTI and LEFT_MARK joins is not changed.\r\n",
+ "author": {
+  "login": "iwanttobepowerful"
+ },
+ "labels": {
+  "nodes": []
+ },
+ "comments": {
+  "totalCount": 14,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAeOfzps="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-24T17:19:56Z",
+    "body": "I see this is still a draft. Should I wait with the review?"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-10-25T04:50:42Z",
+    "body": "> I see this is still a draft. Should I wait with the review?\r\n\r\nI'd like more time to consider the most appropriate implementation approach."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-26T23:57:17Z",
+    "body": "The high-level plan makes sense, but this won't be easy to review.\r\nI hope that unsupported constructs will provide a clear error message."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-27T05:00:13Z",
+    "body": "While looking at [CALCITE-7894] I came up with this test which seems to be fixed by this PR:\r\n```sql\r\nselect (select count(*) from (values (0, 1), (1, 2), (2, 3)) as l(k, a)\r\n        where exists (select 1 from (values (0), (1), (2)) as s(v) where s.v = l.k)) as c1,\r\n       (select count(*) from (values (0, 1), (1, 2), (5, 3)) as r(k, b)\r\n        where exists (select 1 from (values (0), (1), (2)) as s(v) where s.v = r.k)) as c2;\r\n```"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-10-27T06:29:29Z",
+    "body": "> While looking at [[CALCITE-7894](https://issues.apache.org/jira/browse/CALCITE-7894)] I came up with this test which seems to be fixed by this PR:\r\n> \r\n> ```sql\r\n> select (select count(*) from (values (0, 1), (1, 2), (2, 3)) as l(k, a)\r\n>         where exists (select 1 from (values (0), (1), (2)) as s(v) where s.v = l.k)) as c1,\r\n>        (select count(*) from (values (0, 1), (1, 2), (5, 3)) as r(k, b)\r\n>         where exists (select 1 from (values (0), (1), (2)) as s(v) where s.v = r.k)) as c2;\r\n> ```\r\n\r\nThis case was already working before; it is not affected by this change."
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-10-27T06:31:47Z",
+    "body": "> The high-level plan makes sense, but this won't be easy to review. I hope that unsupported constructs will provide a clear error message.\r\n\r\nSorry, I've bundled several fixes into one commit. I'll split them into multiple smaller PRs later so they're easier to review."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-27T17:45:51Z",
+    "body": "checkstyle is unhappy"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-10-29T04:13:03Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5356) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [2 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5356&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5356&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5356&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [83.1% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5356&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5356&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5356)\n\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-11-13T18:29:35Z",
+    "body": "what is the status of this PR?\r\n"
+   },
+   {
+    "author": {
+     "login": "github-actions"
+    },
+    "createdAt": "2026-12-15T03:42:11Z",
+    "body": "This pull request has been marked as stale due to 30 days of inactivity. It will be closed in 90 days if no further activity occurs. If you think that’s incorrect or this pull request requires a review, please simply write any comment. If closed, you can revive the PR at any time and @mention a reviewer or discuss it on the dev@calcite.apache.org list. Thank you for your contributions."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-26T00:30:23Z",
+    "body": "There's a merge code freeze, so let's merge this when the freeze is over"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-26T01:48:15Z",
+    "body": "> Here is one more test:\r\n> \r\n> ```sql\r\n> select e.ename, d.dname\r\n> from emp e join dept d\r\n> on exists (select 1 from emp s where s.mgr = e.empno and s.deptno = d.deptno)\r\n>   and exists (select 1 from emp s where s.mgr = e.empno)\r\n> ```\r\n\r\ndone"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-12-27T03:21:44Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5356) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5356&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5356&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5356&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [97.6% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5356&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5356&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5356)\n\n"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-27T06:29:18Z",
+    "body": "@mihaibudiu I refactored some code, could you review it again?"
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 13,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0xMi0yN1QwNjozNDo1MVq0MjAyNi0xMi0yN1QwNjozNDo1MVrPAAAAAYSavjg="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-26T23:59:13Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "zzwqqq"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-27T03:55:40Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-27T06:33:48Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-27T06:34:03Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-15T04:57:16Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-27T01:12:33Z",
+    "body": "This is pretty complicated, I left some comments, but I will need more time to review this.\nIf someone more familiar with this code can do it, even better."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-25T00:56:22Z",
+    "body": "The approach makes sense, and it fixes the reported query. I tested the PR on top of current main: `sub-query.iq` passes, and the new examples give the same results as Postgres.\n\nSome conditions still lose a correlation variable, so the fix is not complete. See the inline comments. The main ones are:\n\n1. A correlated sub-query inside an operand of `SOME`.\n2. A sub-query that occurs both alone and inside an operand of another sub-query.\n3. A join with two correlation variables, which now gives an invalid plan and no error.\n"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-25T05:19:16Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-25T05:28:02Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-25T05:28:45Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-25T05:30:15Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "APPROVED",
+    "createdAt": "2026-12-26T00:30:00Z",
+    "body": "Here is one more test:\n```sql\nselect e.ename, d.dname\nfrom emp e join dept d\non exists (select 1 from emp s where s.mgr = e.empno and s.deptno = d.deptno)\n  and exists (select 1 from emp s where s.mgr = e.empno)\n```"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-27T06:34:51Z",
+    "body": "I am traveling next week. I will see whether I can find some time.\nThis is already approved.\nOther people know this part of the code better than I do."
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 13,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNVQwMTowMDowOFrOyMYPPg=="
+  },
+  "nodes": [
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/resources/sql/sub-query.iq",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-10-26T23:59:13Z",
+       "body": "Please describe how these results were validated in a comment."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-10-27T01:12:33Z",
+       "body": "from?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "zzwqqq"
+       },
+       "createdAt": "2026-10-27T03:55:40Z",
+       "body": "Should we also consider non-repeatable Sample inputs? Reading them twice can produce different samples and incorrect results."
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-10-27T06:34:03Z",
+       "body": "Thx. I'll look into it later."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "zzwqqq"
+       },
+       "createdAt": "2026-10-27T04:02:02Z",
+       "body": "Should we use the configured JoinFactory here to support custom join types?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "zzwqqq"
+       },
+       "createdAt": "2026-10-27T04:04:29Z",
+       "body": "Should we use the configured JoinFactory here as well?"
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-10-27T06:33:48Z",
+       "body": "I'll look into it later."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/resources/sql/sub-query.iq",
+    "comments": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-12-15T04:57:16Z",
+       "body": "https://onecompiler.com/postgresql/45c639mnu"
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-15T08:08:21Z",
+       "body": "This is not a comment. Please add a comment to every validated example stating that it was validated against postgres."
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-12-25T05:30:15Z",
+       "body": "done"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/sql2rel/DeduplicateCorrelateVariables.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-15T08:10:53Z",
+       "body": "Is this doing what #7340 is attempting to do as well?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T00:56:22Z",
+       "body": "This also renames the operands of `e`. The operands go back into the ON condition, where the join declares only the original id. This query fails with \"$cor2 is used in LogicalFilter, which is not in the scope of LogicalCorrelate\":\n\n```sql\nselect e.ename\nfrom emp e join dept d\non e.deptno = d.deptno\n  and (select max(s.sal) from emp s where s.mgr = e.empno)\n    > some (select t.sal from emp t where t.deptno = e.deptno)\n```\n\nThe same predicate works in WHERE. The query gives the correct result if only `e.rel` is renamed and the operands keep the original ids. The Javadoc of `renameSharedVariables` says the opposite, with `IN` as the reason in the PR description. But `IN` with such an operand still fails with this PR, and it also fails in WHERE on main.\n\nPlease add this query as a test."
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-12-25T05:19:16Z",
+       "body": "> Please add this query as a test.\r\n\r\ndone"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T00:56:38Z",
+       "body": "This skips all sub-queries equal to `e`, but `ReplaceSubQueryShuttle` does not visit operands. A copy of `e` inside an operand stays in the condition, and its variable is lost:\n\n```sql\nselect e.ename\nfrom emp e join dept d\non e.deptno = d.deptno\n  and (select max(s.sal) from emp s where s.mgr = e.empno) > 100\n  and (select max(s.sal) from emp s where s.mgr = e.empno)\n    > some (select t.sal from emp t where t.job = 'CLERK')\n```\n\nCan you compute `remainingVariables` from the sub-queries that are still in the condition after the replacement?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T00:57:20Z",
+       "body": "The old code called `Iterables.getOnlyElement(variablesSet)` here, so it threw for two variables. Now the result is a plain Join whose right input uses variables that are out of scope, with no error. \n\nPlease throw if `variablesSet` has more than one element. The left branch needs the same check."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T00:58:56Z",
+       "body": "Main now has `withNewIds` in this class. It uses `CorrelationIdRenamer.renameFreeIds` and does not change the operands. After the rebase, can you use it here and remove the new `DeduplicateCorrelateVariables.go` overload?"
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-12-25T05:28:02Z",
+       "body": "done"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/tools/RelBuilder.java",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T00:59:32Z",
+       "body": "This public overload never creates a Correlate, but the three-argument `join` can. The same name for two behaviors is easy to misuse. Can it have a different name, or not be public?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/test/resources/sql/sub-query.iq",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-25T01:00:08Z",
+       "body": "The comment says DNAME, but the EXISTS uses `d.deptno`."
+      },
+      {
+       "author": {
+        "login": "iwanttobepowerful"
+       },
+       "createdAt": "2026-12-25T05:28:45Z",
+       "body": "done"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java",
+    "additions": 341,
+    "deletions": 167
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/tools/RelBuilder.java",
+    "additions": 54,
+    "deletions": 18
+   },
+   {
+    "path": "core/src/test/resources/sql/sub-query.iq",
+    "additions": 299,
+    "deletions": 0
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-12-27T03:08:06Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-7882": [
+   "body",
+   "title"
+  ]
+ }
+}

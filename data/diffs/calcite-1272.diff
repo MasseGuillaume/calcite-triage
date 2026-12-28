@@ -1,0 +1,591 @@
+diff --git a/core/src/main/java/org/apache/calcite/DataContext.java b/core/src/main/java/org/apache/calcite/DataContext.java
+index 576c9e55c..d906dba68 100644
+--- a/core/src/main/java/org/apache/calcite/DataContext.java
++++ b/core/src/main/java/org/apache/calcite/DataContext.java
+@@ -122,7 +122,13 @@ public interface DataContext {
+      *
+      * <p>Default value is "user.name" from
+      * {@link System#getProperty(String)}. */
+-    SYSTEM_USER("systemUser", String.class);
++    SYSTEM_USER("systemUser", String.class),
++
++    /** The sql mode.
++     *
++     * <p>Default value is "" from
++     * {@link System#getProperty(String)}. */
++    SQL_MODE("sqlMode", String.class);
+ 
+     public final String camelName;
+     public final Class clazz;
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 24fd420d4..91ef35ac3 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -100,9 +100,11 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_DEPTH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_KEYS;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_LENGTH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_PRETTY;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_QUOTE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_REMOVE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_STORAGE_SIZE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_TYPE;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_UNQUOTE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.LEFT;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.MONTHNAME;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.REPEAT;
+@@ -511,6 +513,10 @@ public class RexImpTable {
+     defineMethod(JSON_STORAGE_SIZE, BuiltInMethod.JSON_STORAGE_SIZE.method, NullPolicy.ARG0);
+     defineMethod(JSON_OBJECT, BuiltInMethod.JSON_OBJECT.method, NullPolicy.NONE);
+     defineMethod(JSON_ARRAY, BuiltInMethod.JSON_ARRAY.method, NullPolicy.NONE);
++    defineMethod(JSON_QUOTE, BuiltInMethod.JSON_QUOTE.method, NullPolicy.ARG0);
++    defineImplementor(JSON_UNQUOTE, NullPolicy.STRICT,
++        new SqlModeImplementor("jsonUnQuote",
++        BuiltInMethod.JSON_UNQUOTE), false);
+     aggMap.put(JSON_OBJECTAGG.with(SqlJsonConstructorNullClause.ABSENT_ON_NULL),
+         JsonObjectAggImplementor
+             .supplierFor(BuiltInMethod.JSON_OBJECTAGG_ADD.method));
+@@ -2088,6 +2094,34 @@ public class RexImpTable {
+     }
+   }
+ 
++  /**
++   * Implementor for the {@code JSON_UNQUOTE} functions.
++   * private static class SqlModeImplementor extends MethodNameImplementor {
++   * Each takes a "sqlMode" argument.
++   */
++  private static class SqlModeImplementor extends MethodNameImplementor {
++    private final BuiltInMethod sqlModeMethod;
++
++    SqlModeImplementor(String methodName, BuiltInMethod sqlModeMethod) {
++      super(methodName);
++      this.sqlModeMethod = sqlModeMethod;
++    }
++
++    @Override public Expression implement(RexToLixTranslator translator,
++        RexCall call, List<Expression> translatedOperands) {
++      Expression operand = translatedOperands.get(0);
++      return getExpression(translator, operand, sqlModeMethod);
++    }
++
++    protected Expression getExpression(RexToLixTranslator translator,
++        Expression operand, BuiltInMethod builtInMethod) {
++      final MethodCallExpression locale =
++          Expressions.call(BuiltInMethod.SQL_MODE.method, translator.getRoot());
++      return Expressions.call(builtInMethod.method.getDeclaringClass(),
++          builtInMethod.method.getName(), operand, locale);
++    }
++  }
++
+   /** Implementor for the {@code FLOOR} and {@code CEIL} functions. */
+   private static class FloorImplementor extends MethodNameImplementor {
+     final Method timestampMethod;
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+index f977e7b31..308b80f64 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+@@ -74,6 +74,8 @@ public interface CalciteConnectionConfig extends ConnectionConfig {
+   @Override String timeZone();
+   /** @see CalciteConnectionProperty#LOCALE */
+   String locale();
++  /** @see CalciteConnectionProperty#SQL_MODE */
++  String sqlMode();
+ }
+ 
+ // End CalciteConnectionConfig.java
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+index 6ede95ab8..1bc209146 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+@@ -169,6 +169,11 @@ public class CalciteConnectionConfigImpl extends ConnectionConfigImpl
+     return CalciteConnectionProperty.LOCALE.wrap(properties)
+         .getString();
+   }
++
++  @Override public String sqlMode() {
++    return CalciteConnectionProperty.SQL_MODE.wrap(properties)
++        .getString();
++  }
+ }
+ 
+ // End CalciteConnectionConfigImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+index d3b9cad0d..89e95053c 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+@@ -151,7 +151,10 @@ public enum CalciteConnectionProperty implements ConnectionProperty {
+   TYPE_SYSTEM("typeSystem", Type.PLUGIN, null, false),
+ 
+   /** SQL conformance level. */
+-  CONFORMANCE("conformance", Type.ENUM, SqlConformanceEnum.DEFAULT, false);
++  CONFORMANCE("conformance", Type.ENUM, SqlConformanceEnum.DEFAULT, false),
++
++  /** SQL mode. */
++  SQL_MODE("sql_mode", Type.STRING, "", false);
+ 
+   private final String camelName;
+   private final Type type;
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+index 232f73374..099f0fac8 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+@@ -419,6 +419,7 @@ abstract class CalciteConnectionImpl
+       final String localeName = connection.config().locale();
+       final Locale locale = localeName != null
+           ? Util.parseLocale(localeName) : Locale.ROOT;
++      final String sqlMode = connection.config().sqlMode();
+ 
+       // Give a hook chance to alter standard input, output, error streams.
+       final Holder<Object[]> streamHolder =
+@@ -435,7 +436,8 @@ abstract class CalciteConnectionImpl
+           .put(Variable.LOCALE.camelName, locale)
+           .put(Variable.STDIN.camelName, streamHolder.get()[0])
+           .put(Variable.STDOUT.camelName, streamHolder.get()[1])
+-          .put(Variable.STDERR.camelName, streamHolder.get()[2]);
++          .put(Variable.STDERR.camelName, streamHolder.get()[2])
++          .put(Variable.SQL_MODE.camelName, sqlMode);
+       for (Map.Entry<String, Object> entry : parameters.entrySet()) {
+         Object e = entry.getValue();
+         if (e == null) {
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index c830eb2d4..4f2e06158 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -891,6 +891,12 @@ public interface CalciteResource {
+ 
+   @BaseMessage("Not a valid input for JSON_STORAGE_SIZE: ''{0}''")
+   ExInst<CalciteException> invalidInputForJsonStorageSize(String value);
++
++  @BaseMessage("Invalid input for JSON_QUOTE: jsonDoc: ''{0}''")
++  ExInst<CalciteException> invalidInputForJsonQuote(String value);
++
++  @BaseMessage("Invalid input for JSON_UNQUOTE: jsonDoc: ''{0}''")
++  ExInst<CalciteException> invalidInputForJsonUnQuote(String value);
+ }
+ 
+ // End CalciteResource.java
+diff --git a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+index f77b87eca..9d4d8af98 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+@@ -644,6 +644,47 @@ public class JsonFunctions {
+     }
+   }
+ 
++  public static String jsonQuote(String input) {
++    return jsonQuote(jsonValueExpression(input));
++  }
++
++  public static String jsonQuote(JsonValueContext input) {
++    try {
++      return input.obj == null ? null : "\"" + JSON_PATH_JSON_PROVIDER.getObjectMapper()
++          .writeValueAsString(input.obj) + "\"";
++    } catch (Exception e) {
++      throw RESOURCE.invalidInputForJsonQuote(Objects.toString(input.obj)).ex();
++    }
++  }
++
++  public static String jsonUnQuote(String input, String sqlMode) {
++    return jsonUnQuote(jsonValueExpression(input), sqlMode);
++  }
++
++  public static String jsonUnQuote(JsonValueContext input, String sqlMode) {
++    try {
++      return input.obj == null ? null
++          : getJsonUnQuoteString(JSON_PATH_JSON_PROVIDER.getObjectMapper()
++          .writeValueAsString(input.obj), sqlMode);
++    } catch (Exception e) {
++      throw RESOURCE.invalidInputForJsonUnQuote(Objects.toString(input.obj)).ex();
++    }
++  }
++
++  private static String getJsonUnQuoteString(String input, String sqlMode) {
++    if ("NO_BACKSLASH_ESCAPES".equals(sqlMode)) {
++      return input.replace("\"", "")
++          .replace("\\b", "")
++          .replace("\\f", "")
++          .replace("\\n", "")
++          .replace("\\r", "")
++          .replace("\\t", "")
++          .replace("\\\\", "");
++    } else {
++      return input.replace("\"", "");
++    }
++  }
++
+   public static boolean isJsonValue(String input) {
+     try {
+       dejsonize(input);
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 68f6d94d9..c7cc2fabb 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -2300,6 +2300,11 @@ public class SqlFunctions {
+     return (b == null) ? null : !b;
+   }
+ 
++  @NonDeterministic
++  public static String sqlMode(DataContext root) {
++    return DataContext.Variable.SQL_MODE.get(root);
++  }
++
+   /** Converts a JDBC array to a list. */
+   public static List arrayToList(final java.sql.Array a) {
+     if (a == null) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonQuoteFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonQuoteFunction.java
+new file mode 100644
+index 000000000..f29b768d9
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonQuoteFunction.java
+@@ -0,0 +1,63 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlOperandCountRange;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
++import org.apache.calcite.sql.type.SqlTypeTransforms;
++import org.apache.calcite.sql.validate.SqlValidator;
++
++/**
++ * The <code>JSON_QUOTE</code> function.
++ */
++public class SqlJsonQuoteFunction extends SqlFunction {
++  public SqlJsonQuoteFunction() {
++    super("JSON_QUOTE",
++        SqlKind.OTHER_FUNCTION,
++        ReturnTypes.cascade(ReturnTypes.VARCHAR_2000,
++            SqlTypeTransforms.FORCE_NULLABLE),
++        null,
++        OperandTypes.ANY,
++        SqlFunctionCategory.SYSTEM);
++  }
++
++  @Override public SqlOperandCountRange getOperandCountRange() {
++    return SqlOperandCountRanges.of(1);
++  }
++
++  @Override protected void checkOperandCount(SqlValidator validator,
++      SqlOperandTypeChecker argType, SqlCall call) {
++    assert call.operandCount() == 1;
++  }
++
++  @Override public SqlCall createCall(SqlLiteral functionQualifier,
++      SqlParserPos pos, SqlNode... operands) {
++    return super.createCall(functionQualifier, pos, operands);
++  }
++}
++
++// End SqlJsonQuoteFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonUnQuoteFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonUnQuoteFunction.java
+new file mode 100644
+index 000000000..c854f831d
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonUnQuoteFunction.java
+@@ -0,0 +1,63 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlOperandCountRange;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
++import org.apache.calcite.sql.type.SqlTypeTransforms;
++import org.apache.calcite.sql.validate.SqlValidator;
++
++/**
++ * The <code>JSON_UNQUOTE</code> function.
++ */
++public class SqlJsonUnQuoteFunction extends SqlFunction {
++  public SqlJsonUnQuoteFunction() {
++    super("JSON_UNQUOTE",
++        SqlKind.OTHER_FUNCTION,
++        ReturnTypes.cascade(ReturnTypes.VARCHAR_2000,
++            SqlTypeTransforms.FORCE_NULLABLE),
++        null,
++        OperandTypes.ANY,
++        SqlFunctionCategory.SYSTEM);
++  }
++
++  @Override public SqlOperandCountRange getOperandCountRange() {
++    return SqlOperandCountRanges.of(1);
++  }
++
++  @Override protected void checkOperandCount(SqlValidator validator,
++      SqlOperandTypeChecker argType, SqlCall call) {
++    assert call.operandCount() == 1;
++  }
++
++  @Override public SqlCall createCall(SqlLiteral functionQualifier,
++      SqlParserPos pos, SqlNode... operands) {
++    return super.createCall(functionQualifier, pos, operands);
++  }
++}
++
++// End SqlJsonUnQuoteFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index 93dc462fb..e5b26f381 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -154,6 +154,7 @@ public abstract class SqlLibraryOperators {
+   @LibraryOperator(libraries = {MYSQL})
+   public static final SqlFunction JSON_STORAGE_SIZE = new SqlJsonStorageSizeFunction();
+ 
++
+   /** The "MONTHNAME(datetime)" function; returns the name of the month,
+    * in the current locale, of a TIMESTAMP or DATE argument. */
+   @LibraryOperator(libraries = {MYSQL})
+@@ -170,6 +171,12 @@ public abstract class SqlLibraryOperators {
+           ReturnTypes.VARCHAR_2000, null, OperandTypes.DATETIME,
+           SqlFunctionCategory.TIMEDATE);
+ 
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlFunction JSON_QUOTE = new SqlJsonQuoteFunction();
++
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlFunction JSON_UNQUOTE = new SqlJsonUnQuoteFunction();
++
+   @LibraryOperator(libraries = {MYSQL, POSTGRESQL})
+   public static final SqlFunction LEFT =
+       new SqlFunction("LEFT", SqlKind.OTHER_FUNCTION,
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index d803beb1b..3e8326c6e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -1333,6 +1333,12 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   @Deprecated // to be removed before 2.0
+   public static final SqlFunction JSON_STORAGE_SIZE = SqlLibraryOperators.JSON_STORAGE_SIZE;
+ 
++  @Deprecated // to be removed before 2.0
++  public static final SqlFunction JSON_QUOTE = SqlLibraryOperators.JSON_QUOTE;
++
++  @Deprecated // to be removed before 2.0
++  public static final SqlFunction JSON_UNQUOTE = SqlLibraryOperators.JSON_UNQUOTE;
++
+   public static final SqlJsonArrayAggAggFunction JSON_ARRAYAGG =
+       new SqlJsonArrayAggAggFunction(SqlKind.JSON_ARRAYAGG,
+           SqlJsonConstructorNullClause.ABSENT_ON_NULL);
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 6b4d35eec..23509cdb1 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -308,6 +308,8 @@ public enum BuiltInMethod {
+   JSON_LENGTH(JsonFunctions.class, "jsonLength", String.class),
+   JSON_REMOVE(JsonFunctions.class, "jsonRemove", String.class),
+   JSON_STORAGE_SIZE(JsonFunctions.class, "jsonStorageSize", String.class),
++  JSON_QUOTE(JsonFunctions.class, "jsonQuote", String.class),
++  JSON_UNQUOTE(JsonFunctions.class, "jsonUnQuote", String.class, String.class),
+   JSON_OBJECTAGG_ADD(JsonFunctions.class, "jsonObjectAggAdd", Map.class,
+       String.class, Object.class, SqlJsonConstructorNullClause.class),
+   JSON_ARRAY(JsonFunctions.class, "jsonArray",
+@@ -431,6 +433,7 @@ public enum BuiltInMethod {
+   USER(SqlFunctions.class, "user", DataContext.class),
+   SYSTEM_USER(SqlFunctions.class, "systemUser", DataContext.class),
+   LOCALE(SqlFunctions.class, "locale", DataContext.class),
++  SQL_MODE(SqlFunctions.class, "sqlMode", DataContext.class),
+   BOOLEAN_TO_STRING(SqlFunctions.class, "toString", boolean.class),
+   JDBC_ARRAY_TO_LIST(SqlFunctions.class, "arrayToList", java.sql.Array.class),
+   OBJECT_TO_STRING(Object.class, "toString"),
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index d77353ad4..e11cbf363 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -290,4 +290,6 @@ InvalidInputForJsonLength=Not a valid input for JSON_LENGTH: ''{0}''
+ InvalidInputForJsonKeys=Not a valid input for JSON_KEYS: ''{0}''
+ InvalidInputForJsonRemove=Invalid input for JSON_REMOVE: document: ''{0}'', jsonpath expressions: ''{1}''
+ InvalidInputForJsonStorageSize=Not a valid input for JSON_STORAGE_SIZE: ''{0}''
++InvalidInputForJsonQuote=Invalid input for JSON_QUOTE: jsonDoc: ''{0}''
++InvalidInputForJsonUnQuote=Invalid input for JSON_UNQUOTE: jsonDoc: ''{0}''
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index d24913709..025862a32 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -3533,6 +3533,20 @@ public class RelToSqlConverterTest {
+     assertTrue(postgresqlDialect.supportsDataType(integerDataType));
+   }
+ 
++  @Test public void testJsonQuote() {
++    String query = "select json_quote(\"product_name\") from \"product\"";
++    final String expected = "SELECT JSON_QUOTE(\"product_name\")\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testJsonUnQuote() {
++    String query = "select json_unquote(\"product_name\") from \"product\"";
++    final String expected = "SELECT JSON_UNQUOTE(\"product_name\")\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).ok(expected);
++  }
++
+   /** Fluid interface to run tests. */
+   static class Sql {
+     private final SchemaPlus schema;
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index aa161247d..914f318b2 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -8669,6 +8669,14 @@ public class SqlParserTest {
+             "JSON_DEPTH('{\"foo\": \"100\"}')");
+   }
+ 
++  @Test public void testJsonQuote() {
++    checkExp("json_quote('\"foo\"')", "JSON_QUOTE('\"foo\"')");
++  }
++
++  @Test public void testJsonUnQuote() {
++    checkExp("json_unquote('\"foo\"')", "JSON_UNQUOTE('\"foo\"')");
++  }
++
+   @Test public void testJsonLength() {
+     checkExp("json_length('{\"foo\": \"bar\"}')",
+             "JSON_LENGTH('{\"foo\": \"bar\"}')");
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+index ee0ed1f95..d1d44b4f2 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+@@ -4932,6 +4932,38 @@ public abstract class SqlOperatorBaseTest {
+     tester.checkNull("json_remove(cast(null as varchar), '$')");
+   }
+ 
++  @Test public void testJsonQuote() {
++    final SqlTester tester = tester(SqlLibrary.MYSQL);
++    tester.setFor(SqlLibraryOperators.JSON_QUOTE);
++    tester.checkString("json_quote('null')",
++        null, "VARCHAR(2000)");
++    tester.checkString("json_quote('\"null\"')",
++        "\"\"null\"\"", "VARCHAR(2000)");
++    tester.checkString("json_quote('[1, 2, 3]')",
++        "\"[1,2,3]\"", "VARCHAR(2000)");
++
++    // nulls
++    tester.checkFails("json_quote(^null^)",
++        "(?s).*Illegal use of 'NULL'.*", false);
++    tester.checkNull("json_quote(cast(null as varchar))");
++  }
++
++  @Test public void testJsonUnQuote() {
++    final SqlTester tester = tester(SqlLibrary.MYSQL);
++    tester.setFor(SqlLibraryOperators.JSON_UNQUOTE);
++    tester.checkString("json_unquote('\"abc\"')",
++        "abc", "VARCHAR(2000)");
++    tester.checkString("json_unquote('[1, 2, 3]')",
++        "[1,2,3]", "VARCHAR(2000)");
++    tester.checkString("json_unquote('\"\\t\\u0032\"')",
++        "\\t2", "VARCHAR(2000)");
++
++    // nulls
++    tester.checkFails("json_unquote(^null^)",
++        "(?s).*Illegal use of 'NULL'.*", false);
++    tester.checkNull("json_unquote(cast(null as varchar))");
++  }
++
+   @Test public void testJsonObject() {
+     tester.checkString("json_object()", "{}", "VARCHAR(2000) NOT NULL");
+     tester.checkString("json_object('foo': 'bar')",
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 9f6254090..ffcabb12d 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -5874,6 +5874,32 @@ public class JdbcTest {
+     });
+   }
+ 
++  /**
++   * Test for JsonUnQuote.
++   */
++  @Test public void testJsonUnQuote() throws Exception {
++    final String sql = "SELECT * FROM (VALUES(\n"
++        + " json_unquote('\"abc\"'),\n"
++        + " json_unquote('[1, 2, 3]'),\n"
++        + " json_unquote('\"\\t\\r\\b\\n\\u0032\"\\f') \n"
++        + ")) AS t(ts0, ts1, ts2)";
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.SQL_MODE, "NO_BACKSLASH_ESCAPES")
++        .with(CalciteConnectionProperty.FUN, "mysql")
++        .doWithConnection(connection -> {
++          try (Statement statement = connection.createStatement()) {
++            try (ResultSet rs = statement.executeQuery(sql)) {
++              assertThat(rs.next(), is(true));
++              assertEquals("abc", rs.getString(1));
++              assertEquals("[1,2,3]", rs.getString(2));
++              assertEquals("2", rs.getString(3));
++            }
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++        });
++  }
++
+   /** Tests accessing a column in a JDBC source whose type is DATE. */
+   @Test
+   public void testGetDate() throws Exception {
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index d6f8a31c2..0218f3c3b 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2099,6 +2099,8 @@ semantics.
+ | m | JSON_KEYS(jsonValue [, path ])                 | Returns a string indicating the keys of a JSON *jsonValue*
+ | m | JSON_REMOVE(jsonValue, path[, path])           | Removes data from *jsonValue* using a series of *path* expressions and returns the result
+ | m | JSON_STORAGE_SIZE(jsonValue)                   | Returns the number of bytes used to store the binary representation of a *jsonValue*
++| m | JSON_QUOTE(jsonValue)                          | Returns a string to add double quote of a *jsonValue*
++| m | JSON_UNQUOTE(jsonValue)                        | Returns a string to remove quote of a *jsonValue*
+ | o | LEAST(expr [, expr ]* )                        | Returns the least of the expressions
+ | m p | LEFT(string, length)                         | Returns the leftmost *length* characters from the *string*
+ | m | TO_BASE64(string)                              | Converts the *string* to base-64 encoded form and returns a encoded string
+@@ -2119,7 +2121,7 @@ semantics.
+ Note:
+ 
+ * `JSON_TYPE` / `JSON_DEPTH` / `JSON_PRETTY` / `JSON_STORAGE_SIZE` return null if the argument is null
+-* `JSON_LENGTH` / `JSON_KEYS` / `JSON_REMOVE` return null if the first argument is null
++* `JSON_LENGTH` / `JSON_KEYS` / `JSON_REMOVE` / `JSON_QUOTE` / `JSON_UNQUOTE` return null if the first argument is null
+ * `JSON_TYPE` generally returns an upper-case string flag indicating the type of the JSON input. Currently supported supported type flags are:
+   * INTEGER
+   * STRING

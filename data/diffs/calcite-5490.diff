@@ -1,0 +1,130 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index cec561afb..c0bd234c4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -3541,6 +3541,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+           SqlSelect.HAVING_OPERAND);
+       registerSubQueries(selectScope2,
+           SqlNonNullableAccessors.getSelectList(select));
++      registerSubQueries(selectScope2, select.getWindowList());
+       final SqlNodeList orderList = select.getOrderList();
+       if (orderList != null) {
+         // If the query is 'SELECT DISTINCT', restrict the columns
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 2e2d2780b..47242a4ed 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -5498,7 +5498,10 @@ public class SqlToRelConverter {
+     final SqlNodeList selectList =
+         validator().expandStar(select.getSelectList(), select, false);
+ 
+-    Iterables.concat(selectList, orderList, extraList).forEach(e ->
++    // Sub-queries in a named WINDOW clause are referenced by OVER <name>
++    // in the select list, so they must be replaced here too.
++    final SqlNodeList windowList = select.getWindowList();
++    Iterables.concat(selectList, orderList, extraList, windowList).forEach(e ->
+         replaceSubQueries(bb, e, RelOptUtil.Logic.TRUE_FALSE_UNKNOWN));
+ 
+     final List<String> fieldNames = new ArrayList<>();
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 17342e6cb..e40691f68 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -117,6 +117,23 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+ 
+   /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-6350">[CALCITE-6350]
+    * Unexpected result from UNION with literals expression</a>. */
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8005">[CALCITE-8005]
++   * Sub-query in a named WINDOW clause throws NPE during validation</a>. */
++  @Test void testSubQueryInNamedWindowExpand() {
++    final String sql = "select empno, rank() over w from emp\n"
++        + "window w as (order by\n"
++        + "  (select count(*) from dept where dept.deptno = emp.deptno))";
++    sql(sql).withExpand(true).ok();
++  }
++
++  @Test void testSubQueryInNamedWindowNoExpand() {
++    final String sql = "select empno, rank() over w from emp\n"
++        + "window w as (order by\n"
++        + "  (select count(*) from dept where dept.deptno = emp.deptno))";
++    sql(sql).withExpand(false).ok();
++  }
++
+   @Test void testUnionLiterals() {
+     final String sql = "select * from (select 'word' i union all select 'w' i) t1 where i='w'";
+     sql(sql).ok();
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index ab3167f2a..96565f8a0 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -4619,6 +4619,18 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .fails("Column 'HIREDATE' not found in any table");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8005">[CALCITE-8005]
++   * Sub-query in a named WINDOW clause throws NPE during validation</a>. */
++  @Test void testWindowClauseWithScalarSubQuery() {
++    sql("select empno, rank() over w from emp\n"
++        + "window w as (order by\n"
++        + "  (select count(*) from dept where dept.deptno = emp.deptno))").ok();
++    sql("select empno, rank() over w from emp\n"
++        + "window w as (partition by emp.deptno + (select count(*) from dept)\n"
++        + "  order by empno)").ok();
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-754">[CALCITE-754]
+    * Validator error when resolving OVER clause of JOIN query</a>. */
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index ba71b11cc..4955df711 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -9726,6 +9726,46 @@ LogicalProject(DEPTNO=[$7])
+         LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+           LogicalProject(DEPTNO=[$7])
+             LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSubQueryInNamedWindowExpand">
++    <Resource name="sql">
++      <![CDATA[select empno, rank() over w from emp
++window w as (order by
++  (select count(*) from dept where dept.deptno = emp.deptno))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], EXPR$1=[RANK() OVER (ORDER BY CASE(IS NULL($10), 0:BIGINT, $10))])
++  LogicalJoin(condition=[=($7, $9)], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$0], EXPR$0=[CASE(IS NOT NULL($2), $2, 0)])
++      LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])
++        LogicalAggregate(group=[{0}])
++          LogicalProject(DEPTNO=[$7])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalAggregate(group=[{0}], EXPR$0=[COUNT()])
++          LogicalProject(DEPTNO=[$0], $f0=[0])
++            LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSubQueryInNamedWindowNoExpand">
++    <Resource name="sql">
++      <![CDATA[select empno, rank() over w from emp
++window w as (order by
++  (select count(*) from dept where dept.deptno = emp.deptno))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(variablesSet=[[$cor0]], EMPNO=[$0], EXPR$1=[RANK() OVER (ORDER BY $SCALAR_QUERY({
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++  LogicalProject($f0=[0])
++    LogicalFilter(condition=[=($0, $cor0.DEPTNO)])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++}))])
++  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

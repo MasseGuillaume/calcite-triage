@@ -1,0 +1,3791 @@
+diff --git a/core/src/main/codegen/default_config.fmpp b/core/src/main/codegen/default_config.fmpp
+index 9cb054233..2ea299b29 100644
+--- a/core/src/main/codegen/default_config.fmpp
++++ b/core/src/main/codegen/default_config.fmpp
+@@ -354,6 +354,7 @@ parser: {
+     "UTF16"
+     "UTF32"
+     "UTF8"
++    "VECTOR"
+     "VERSION"
+     "VIEW"
+     "WEEK"
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 11c352cf9..ef9d959c7 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -103,6 +103,7 @@ import org.apache.calcite.sql.SqlUnpivot;
+ import org.apache.calcite.sql.SqlUpdate;
+ import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
+ import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.SqlVectorTypeNameSpec;
+ import org.apache.calcite.sql.SqlWindow;
+ import org.apache.calcite.sql.SqlWith;
+ import org.apache.calcite.sql.SqlWithItem;
+@@ -6506,6 +6507,9 @@ SqlTypeNameSpec TypeName() :
+     |
+         LOOKAHEAD(2)
+         typeNameSpec = MapTypeName()
++    |
++        LOOKAHEAD(2)
++        typeNameSpec = VectorTypeName()
+     |
+         typeName = CompoundIdentifier() {
+             typeNameSpec = new SqlUserDefinedTypeNameSpec(typeName, s.end(this));
+@@ -6828,6 +6832,32 @@ SqlTypeNameSpec MapTypeName() :
+     }
+ }
+ 
++/**
++* Parses a VECTOR type, for example "VECTOR(3)" or "VECTOR(3, TINYINT)".
++* The element type is optional; if not specified, it is REAL.
++* The validator checks the dimension and element type.
++*/
++SqlTypeNameSpec VectorTypeName() :
++{
++    final Span s;
++    final int dimension;
++    SqlTypeNameSpec elementTypeName = null;
++}
++{
++    <VECTOR> { s = span(); }
++    <LPAREN>
++    dimension = UnsignedIntLiteral()
++    [
++        <COMMA>
++        elementTypeName = SqlTypeName(Span.of())
++    ]
++    <RPAREN>
++    {
++        return new SqlVectorTypeNameSpec(dimension, elementTypeName,
++            s.end(this));
++    }
++}
++
+ /**
+ * Parse character types: char, varchar.
+ */
+@@ -9444,6 +9474,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < VARCHAR: "VARCHAR" >
+ |   < VARIANT: "VARIANT" >
+ |   < VARYING: "VARYING" >
++|   < VECTOR: "VECTOR" >
+ |   < VERSION: "VERSION" >
+ |   < VERSIONING: "VERSIONING" >
+ |   < VIEW: "VIEW" >
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+index 90437caa7..8664019d2 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+@@ -56,6 +56,7 @@ import org.apache.calcite.rex.RexTableInputRef;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.rex.RexVisitor;
+ import org.apache.calcite.runtime.SpatialTypeFunctions;
++import org.apache.calcite.runtime.SqlFunctions;
+ import org.apache.calcite.runtime.rtti.RuntimeTypeInformation;
+ import org.apache.calcite.runtime.variant.VariantValue;
+ import org.apache.calcite.schema.FunctionContext;
+@@ -405,6 +406,108 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     return Expressions.call(BuiltInMethod.ARRAY.method, fields);
+   }
+ 
++  /** Converts each element of a list (the value of an ARRAY, MULTISET or
++   * VECTOR) from one type to another. */
++  private Expression getElementConvertExpression(
++      RelDataType sourceElementType,
++      RelDataType targetElementType,
++      Expression list,
++      ConstantExpression format) {
++    return Expressions.call(BuiltInMethod.LIST_TRANSFORM.method, list,
++        getElementConverter(sourceElementType, targetElementType, format));
++  }
++
++  /** Returns a function that converts a value from one type to another; used
++   * to convert the elements of a collection. */
++  private Expression getElementConverter(
++      RelDataType sourceElementType,
++      RelDataType targetElementType,
++      ConstantExpression format) {
++    final Type sourceComponentClass = typeFactory.getJavaClass(sourceElementType);
++    final ParameterExpression parameter =
++        Expressions.parameter(sourceComponentClass, "root");
++    // A NULL component type maps to java.lang.Void. Such elements are always null,
++    // so convert to a null constant instead of the parameter.
++    final Expression element =
++        sourceComponentClass == Void.class ? Expressions.constant(null) : parameter;
++    final Expression convert =
++        getConvertExpression(sourceElementType, targetElementType, element,
++            format);
++    return Expressions.lambda(Function1.class, convert, parameter);
++  }
++
++  /** Converts a value of an ARRAY, VECTOR or character string type to a
++   * VECTOR.
++   *
++   * <p>Checks that the number of elements is the dimension of the vector, and
++   * that no element is null, then converts each element to the element type
++   * of the vector. */
++  private Expression getVectorConvertExpression(
++      RelDataType sourceType,
++      RelDataType targetType,
++      Expression operand,
++      ConstantExpression format) {
++    if (valueIsAlwaysNull(sourceType)) {
++      return Expressions.constant(null);
++    }
++    final RelDataType targetElementType =
++        requireNonNull(targetType.getComponentType(),
++            () -> "componentType of " + targetType);
++    final Expression dimension =
++        Expressions.constant(targetType.getPrecision());
++    final Expression list;
++    final RelDataType sourceElementType;
++    if (SqlTypeUtil.isCharacter(sourceType)) {
++      // Split a string such as "[1, 2.5, 3]" into element strings, then
++      // convert each as "CAST(element AS REAL)" would.
++      list =
++          Expressions.call(BuiltInMethod.VECTOR_FROM_STRING.method, operand,
++              dimension);
++      sourceElementType = typeFactory.createSqlType(SqlTypeName.VARCHAR);
++    } else {
++      list = operand;
++      sourceElementType =
++          requireNonNull(sourceType.getComponentType(),
++              () -> "componentType of " + sourceType);
++    }
++    final Expression converter;
++    if (valueIsAlwaysNull(sourceElementType)) {
++      // Every element is null (or there are no elements), so the conversion
++      // fails at run time before it calls the converter.
++      final ParameterExpression parameter =
++          Expressions.parameter(Object.class, "root");
++      converter = Expressions.lambda(Function1.class, parameter, parameter);
++    } else if (sourceElementType.getSqlTypeName() == SqlTypeName.ANY) {
++      // For example, the value of a dynamic parameter (see
++      // translateVectorDynamicParam), whose elements may be numbers of any
++      // Java type, or strings. Convert a REAL element using
++      // SqlFunctions.toFloat(Object); convert a TINYINT element via DECIMAL,
++      // which checks that the value is in range.
++      final ParameterExpression parameter =
++          Expressions.parameter(Object.class, "root");
++      final Expression convert;
++      if (SqlTypeUtil.isExactNumeric(targetElementType)) {
++        convert =
++            getConvertExpression(
++                typeFactory.createSqlType(SqlTypeName.DECIMAL),
++                targetElementType,
++                Expressions.call(SqlFunctions.class, "toBigDecimal",
++                    parameter),
++                format);
++      } else {
++        convert =
++            getConvertExpression(sourceElementType, targetElementType,
++                parameter, format);
++      }
++      converter = Expressions.lambda(Function1.class, convert, parameter);
++    } else {
++      converter =
++          getElementConverter(sourceElementType, targetElementType, format);
++    }
++    return Expressions.call(BuiltInMethod.TO_VECTOR.method, list, dimension,
++        converter);
++  }
++
+   private Expression getConvertExpression(
+       RelDataType sourceType,
+       RelDataType targetType,
+@@ -443,17 +546,12 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+       final RelDataType targetDataType = targetType.getComponentType();
+       assert sourceDataType != null;
+       assert targetDataType != null;
+-      final Type sourceComponentClass = typeFactory.getJavaClass(sourceDataType);
+-      final ParameterExpression parameter =
+-          Expressions.parameter(sourceComponentClass, "root");
+-      // A NULL component type maps to java.lang.Void. Such elements are always null,
+-      // so convert to a null constant instead of the parameter.
+-      final Expression element =
+-          sourceComponentClass == Void.class ? Expressions.constant(null) : parameter;
+-      Expression convert =
+-          getConvertExpression(sourceDataType, targetDataType, element, format);
+-      return Expressions.call(BuiltInMethod.LIST_TRANSFORM.method, operand,
+-          Expressions.lambda(Function1.class, convert, parameter));
++      return getElementConvertExpression(sourceDataType, targetDataType,
++          operand, format);
++
++    case VECTOR:
++      return getVectorConvertExpression(sourceType, targetType, operand,
++          format);
+ 
+     case VARIANT:
+       // Converting any type to a VARIANT invokes the Variant constructor
+@@ -558,6 +656,15 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+       switch (sourceType.getSqlTypeName()) {
+       case UUID:
+         return Expressions.call(BuiltInMethod.UUID_TO_STRING.method, operand);
++      case VECTOR:
++        // Convert each element to a string, as "CAST(element AS VARCHAR)"
++        // would, then format the strings as "[e0, e1, ...]".
++        return Expressions.call(BuiltInMethod.VECTOR_TO_STRING.method,
++            getElementConvertExpression(
++                requireNonNull(sourceType.getComponentType(),
++                    () -> "componentType of " + sourceType),
++                typeFactory.createSqlType(SqlTypeName.VARCHAR),
++                operand, format));
+       // If format string is supplied, return formatted date/time/timestamp
+       case DATE:
+         return RexImpTable.optimize2(operand, Expressions.isConstantNull(format)
+@@ -1822,6 +1929,10 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     final Type valueType = typeFactory.getJavaClass(dynamicParam.getType());
+     final Type storageType = currentStorageType != null ? currentStorageType : valueType;
+ 
++    if (SqlTypeUtil.isVector(dynamicParam.getType())) {
++      return translateVectorDynamicParam(dynamicParam, storageType, key);
++    }
++
+     final boolean isNumeric = SqlTypeFamily.NUMERIC.contains(dynamicParam.getType());
+ 
+     // For numeric types, use java.lang.Number to prevent cast exception
+@@ -1858,6 +1969,52 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     return result;
+   }
+ 
++  /** Translates a dynamic parameter whose type is {@code VECTOR}.
++   *
++   * <p>The value that the application binds is a list whose elements may be
++   * numbers of any Java type, or strings. Like
++   * {@code CAST(value AS VECTOR(n))}, the translated code checks that the list
++   * has {@code n} elements, none of them null, and converts each element to the
++   * element type of the vector. A null value remains null. The check applies
++   * wherever the parameter occurs; for example, in
++   * {@code INSERT INTO t (v) VALUES (?)}, the parameter has the type of the
++   * column, and there is no cast. */
++  private Result translateVectorDynamicParam(RexDynamicParam dynamicParam,
++      Type storageType, Pair<RexNode, @Nullable Type> key) {
++    final ParameterExpression rawVariable =
++        Expressions.parameter(List.class, list.newName("raw_dynamic_param"));
++    list.add(
++        Expressions.declare(Modifier.FINAL, rawVariable,
++            EnumUtils.convert(
++                Expressions.call(root, BuiltInMethod.DATA_CONTEXT_GET.method,
++                    Expressions.constant("?" + dynamicParam.getIndex())),
++                List.class)));
++    final RelDataType anyArrayType =
++        typeFactory.createArrayType(
++            typeFactory.createTypeWithNullability(
++                typeFactory.createSqlType(SqlTypeName.ANY), true), -1);
++    final Expression vector =
++        getVectorConvertExpression(anyArrayType, dynamicParam.getType(),
++            rawVariable, RexImpTable.NULL_EXPR);
++    final ParameterExpression valueVariable =
++        Expressions.parameter(storageType, list.newName("value_dynamic_param"));
++    list.add(
++        Expressions.declare(Modifier.FINAL, valueVariable,
++            EnumUtils.convert(
++                Expressions.condition(
++                    Expressions.equal(rawVariable, RexImpTable.NULL_EXPR),
++                    RexImpTable.NULL_EXPR, vector),
++                storageType)));
++    final ParameterExpression isNullVariable =
++        Expressions.parameter(Boolean.TYPE, list.newName("isNull_dynamic_param"));
++    list.add(
++        Expressions.declare(Modifier.FINAL, isNullVariable,
++            checkNull(valueVariable)));
++    final Result result = new Result(isNullVariable, valueVariable);
++    rexWithStorageTypeResultMap.put(key, result);
++    return result;
++  }
++
+   @Override public Result visitFieldAccess(RexFieldAccess fieldAccess) {
+     final Pair<RexNode, @Nullable Type> key =
+         Pair.of(fieldAccess, currentStorageType);
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+index 9a35cf7cc..346479efd 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+@@ -63,6 +63,7 @@ import org.apache.calcite.schema.ModifiableTable;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+@@ -495,7 +496,9 @@ public class JdbcRules {
+           .withConversion(Project.class, project ->
+                   (out.dialect.supportsWindowFunctions()
+                       || !project.containsOver())
+-                      && !userDefinedFunctionInProject(project),
++                      && !userDefinedFunctionInProject(project)
++                      && !containsUnsupportedVector(project.getProjects(),
++                          out.dialect),
+               Convention.NONE, out, "JdbcProjectRule")
+           .withRuleFactory(JdbcProjectRule::new)
+           .toRule(JdbcProjectRule.class);
+@@ -585,7 +588,10 @@ public class JdbcRules {
+     /** Creates a JdbcFilterRule. */
+     public static JdbcFilterRule create(JdbcConvention out) {
+       return Config.INSTANCE
+-          .withConversion(Filter.class, r -> !userDefinedFunctionInFilter(r),
++          .withConversion(Filter.class,
++              r -> !userDefinedFunctionInFilter(r)
++                  && !containsUnsupportedVector(
++                      ImmutableList.of(r.getCondition()), out.dialect),
+               Convention.NONE, out, "JdbcFilterRule")
+           .withRuleFactory(JdbcFilterRule::new)
+           .toRule(JdbcFilterRule.class);
+@@ -1101,6 +1107,30 @@ public class JdbcRules {
+     }
+   }
+ 
++  /** Returns whether any of a list of expressions, or any of their operands,
++   * has a {@code VECTOR} type that a dialect cannot write in SQL (see
++   * {@link SqlDialect#supportsDataType}). Such expressions are evaluated by
++   * Calcite rather than pushed down to the database.
++   *
++   * <p>Other types are not checked; for example, the Oracle dialect reports
++   * that it does not support {@code BOOLEAN}, but it can write boolean
++   * conditions. */
++  private static boolean containsUnsupportedVector(
++      List<? extends RexNode> nodes, SqlDialect dialect) {
++    for (RexNode node : nodes) {
++      if (SqlTypeUtil.isVector(node.getType())
++          && !dialect.supportsDataType(node.getType())) {
++        return true;
++      }
++      if (node instanceof RexCall
++          && containsUnsupportedVector(((RexCall) node).getOperands(),
++              dialect)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   /** Visitor that checks whether part of a projection is a user-defined
+    * function (UDF). */
+   private static class CheckingUserDefinedFunctionVisitor
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/JavaTypeFactoryImpl.java b/core/src/main/java/org/apache/calcite/jdbc/JavaTypeFactoryImpl.java
+index 8162f255e..f35bb57fd 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/JavaTypeFactoryImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/JavaTypeFactoryImpl.java
+@@ -259,6 +259,7 @@ public class JavaTypeFactoryImpl
+       return Map.class;
+     case ARRAY:
+     case MULTISET:
++    case VECTOR:
+       return List.class;
+     default:
+       break;
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+index c6137565d..662d3a792 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+@@ -433,6 +433,13 @@ public class RelJson {
+       componentType = toType(typeFactory, component);
+       return typeFactory.createMultisetType(componentType, -1);
+ 
++    case VECTOR:
++      component = requireNonNull(map.get("component"), "component");
++      componentType = toType(typeFactory, component);
++      final Integer dimension =
++          requireNonNull((Integer) map.get("dimension"), "dimension");
++      return typeFactory.createVectorType(componentType, dimension);
++
+     default:
+       final Integer precision = (Integer) map.get("precision");
+       final Integer scale = (Integer) map.get("scale");
+@@ -641,6 +648,9 @@ public class RelJson {
+       if (node.getSqlTypeName().allowsPrec()) {
+         map.put("precision", node.getPrecision());
+       }
++      if (node.getSqlTypeName() == SqlTypeName.VECTOR) {
++        map.put("dimension", node.getPrecision());
++      }
+       if (node.getSqlTypeName().allowsScale()) {
+         map.put("scale", node.getScale());
+       }
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
+index 5912f78ac..0b622b680 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
+@@ -165,6 +165,21 @@ public interface RelDataTypeFactory {
+       RelDataType elementType,
+       long maxCardinality);
+ 
++  /**
++   * Creates a vector type. A vector is a list of exactly {@code dimension}
++   * elements, none of which is null.
++   *
++   * @param elementType type of the elements of the vector; only its type name
++   *                    is used, and that must be allowed by
++   *                    {@link org.apache.calcite.sql.type.VectorSqlType#isValidElementType}
++   * @param dimension   number of elements of the vector; must be positive
++   * @return canonical vector type descriptor
++   *
++   * @throws IllegalArgumentException if the element type or dimension is not
++   * valid
++   */
++  RelDataType createVectorType(RelDataType elementType, int dimension);
++
+   /**
+    * Duplicates a type, making a deep copy. Normally, this is a no-op, since
+    * canonical type objects are returned. However, it is useful when copying a
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactoryImpl.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactoryImpl.java
+index c0d90578f..137a67b21 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactoryImpl.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactoryImpl.java
+@@ -262,7 +262,11 @@ public abstract class RelDataTypeFactoryImpl implements RelDataTypeFactory {
+     assert sqlTypeName == SqlTypeName.ARRAY || sqlTypeName == SqlTypeName.MULTISET;
+     boolean isNullable = false;
+     for (RelDataType type : types) {
+-      if (type.getComponentType() == null) {
++      if (type.getComponentType() == null
++          || type.getSqlTypeName() == SqlTypeName.VECTOR) {
++        // A VECTOR has a component type, but is not an ARRAY or MULTISET.
++        // (ARRAY and MULTISET may be mixed; the result has the type of the
++        // first.)
+         return null;
+       }
+       isNullable |= type.isNullable();
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index 3ea6b63fc..603058699 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -1023,6 +1023,7 @@ public class RexBuilder {
+     if (sqlType == SqlTypeName.MEASURE
+         || sqlType == SqlTypeName.VARIANT
+         || sqlType == SqlTypeName.UUID
++        || sqlType == SqlTypeName.VECTOR
+         || SqlTypeName.UNSIGNED_TYPES.contains(sqlType)) {
+       return false;
+     }
+@@ -2353,6 +2354,21 @@ public class RexBuilder {
+             makeLiteral(entry, arrayType.getComponentType(), allowCast));
+       }
+       return makeCall(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands);
++    case VECTOR:
++      // There are no literals of VECTOR type; a constant vector is
++      // represented as a cast of an array constructor, for example
++      // "CAST(ARRAY[1.0E0, 2.0E0] AS VECTOR(2, REAL))".
++      final RelDataType elementType =
++          requireNonNull(type.getComponentType(), "componentType");
++      @SuppressWarnings("unchecked")
++      final List<Object> vectorValue = (List) value;
++      operands = new ArrayList<>();
++      for (Object entry : vectorValue) {
++        operands.add(makeLiteral(entry, elementType, allowCast));
++      }
++      return makeAbstractCast(type,
++          makeCall(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands),
++          false);
+     case MULTISET:
+       final MultisetSqlType multisetType = (MultisetSqlType) type;
+       operands = new ArrayList<>();
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 00e7667f8..b103161b4 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -1254,4 +1254,22 @@ public interface CalciteResource {
+ 
+   @BaseMessage("Duplicate name ''{0}'' in MATCH_RECOGNIZE MEASURE alias list")
+   ExInst<CalciteException> measureAliasDuplicate(String aliasName);
++
++  @BaseMessage("Dimension of VECTOR must be a positive integer, but was {0,number,#}")
++  ExInst<CalciteException> invalidVectorDimension(int dimension);
++
++  @BaseMessage("Element type of VECTOR must be REAL or TINYINT, but was ''{0}''")
++  ExInst<CalciteException> invalidVectorElementType(String type);
++
++  @BaseMessage("Cannot convert a value with {0,number,#} elements to VECTOR of dimension {1,number,#}")
++  ExInst<CalciteException> vectorDimensionMismatch(int elementCount, int dimension);
++
++  @BaseMessage("Elements of a VECTOR must not be NULL")
++  ExInst<CalciteException> vectorElementNull();
++
++  @BaseMessage("Invalid VECTOR value ''{0}''; expected numbers separated by commas and enclosed in square brackets, such as ''[1.5, -2, 3]''")
++  ExInst<CalciteException> invalidVectorString(String value);
++
++  @BaseMessage("Values of type ''{0}'' are not comparable, so they cannot be used in {1}")
++  ExInst<SqlValidatorException> typeNotComparableInClause(String type, String clause);
+ }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 4dfc4f542..2469ef00c 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -7432,6 +7432,83 @@ public class SqlFunctions {
+     }
+   }
+ 
++  /** Support for {@code CAST(list AS VECTOR(dimension, ...))}.
++   *
++   * <p>Checks that a list (the value of an {@code ARRAY} or {@code VECTOR},
++   * or the element strings of a character string) has {@code dimension}
++   * elements, none of which is null, and returns a new list whose elements
++   * are the result of applying {@code convert} to each element. */
++  public static <E, T> List<T> toVector(List<E> list, int dimension,
++      Function1<E, T> convert) {
++    if (list.size() != dimension) {
++      throw RESOURCE.vectorDimensionMismatch(list.size(), dimension).ex();
++    }
++    final List<T> vector = new ArrayList<>(dimension);
++    for (E e : list) {
++      if (e == null) {
++        throw RESOURCE.vectorElementNull().ex();
++      }
++      vector.add(convert.apply(e));
++    }
++    return vector;
++  }
++
++  /** Support for {@code CAST(string AS VECTOR(dimension, ...))}.
++   *
++   * <p>Splits a string such as {@code '[1.5, -2, 3]'} into the strings of its
++   * elements, {@code ["1.5", "-2", "3"]}, and checks that there are
++   * {@code dimension} of them. The caller converts each element string to the
++   * element type of the vector.
++   *
++   * @see #parseVector(String) */
++  public static List<String> vectorFromString(String s, int dimension) {
++    final List<String> elements = parseVector(s);
++    if (elements == null) {
++      throw RESOURCE.invalidVectorString(s).ex();
++    }
++    if (elements.size() != dimension) {
++      throw RESOURCE.vectorDimensionMismatch(elements.size(), dimension).ex();
++    }
++    return elements;
++  }
++
++  /** Splits the string representation of a vector into the strings of its
++   * elements; returns null if the string is not a valid representation.
++   *
++   * <p>A valid representation consists of zero or more elements separated
++   * by commas and enclosed in square brackets, such as
++   * {@code '[1.5, -2, 3]'}; spaces are allowed around brackets and elements.
++   * This method does not check whether each element is a valid number. */
++  public static @Nullable List<String> parseVector(String s) {
++    final String trimmed = s.trim();
++    if (trimmed.length() < 2
++        || trimmed.charAt(0) != '['
++        || trimmed.charAt(trimmed.length() - 1) != ']') {
++      return null;
++    }
++    final String body = trimmed.substring(1, trimmed.length() - 1).trim();
++    if (body.isEmpty()) {
++      return ImmutableList.of();
++    }
++    final ImmutableList.Builder<String> elements = ImmutableList.builder();
++    for (String element : body.split(",", -1)) {
++      final String trimmedElement = element.trim();
++      if (trimmedElement.isEmpty()) {
++        return null;
++      }
++      elements.add(trimmedElement);
++    }
++    return elements.build();
++  }
++
++  /** Support for {@code CAST(vector AS VARCHAR)}.
++   *
++   * <p>Formats the strings of the elements of a vector, such as
++   * {@code ["1.5", "-2.0", "3.0"]}, as {@code '[1.5, -2.0, 3.0]'}. */
++  public static String vectorToString(List<String> elements) {
++    return "[" + String.join(", ", elements) + "]";
++  }
++
+   /** Transforms a list, applying a function to each element. */
+   public static <F, T> List<T> transform(List<? extends F> list,
+       Function1<? super F, ? extends T> function) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index cfa2bc84e..ef72ac4bf 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -882,9 +882,13 @@ public class SqlDialect {
+     return CalendarPolicy.NULL;
+   }
+ 
+-  /** Returns whether this dialect supports a given type. */
++  /** Returns whether this dialect supports a given type.
++   *
++   * <p>The default implementation returns true for all types except
++   * {@code VECTOR}, which few databases support; dialects that support it
++   * override this method. */
+   public boolean supportsDataType(RelDataType type) {
+-    return true;
++    return type.getSqlTypeName() != SqlTypeName.VECTOR;
+   }
+ 
+  /** Returns SqlNode for type in "cast(column as type)", which might be
+@@ -915,6 +919,12 @@ public class SqlDialect {
+               SqlParserPos.ZERO);
+         }
+         break;
++      case VECTOR:
++        if (!supportsDataType(type)) {
++          throw new UnsupportedOperationException("Dialect for "
++              + databaseProduct + " does not support type " + type);
++        }
++        break;
+       default:
+         break;
+       }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlVectorTypeNameSpec.java b/core/src/main/java/org/apache/calcite/sql/SqlVectorTypeNameSpec.java
+new file mode 100644
+index 000000000..1590a5086
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlVectorTypeNameSpec.java
+@@ -0,0 +1,126 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.type.VectorSqlType;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.util.Litmus;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++import static org.apache.calcite.util.Static.RESOURCE;
++
++/**
++ * A SQL type name specification of the {@code VECTOR} type, for example
++ * {@code VECTOR(3)} or {@code VECTOR(768, TINYINT)}.
++ *
++ * <p>The syntax is
++ *
++ * <blockquote><pre>VECTOR(dimension [, elementType ])</pre></blockquote>
++ *
++ * <p>where {@code dimension} is a positive integer and {@code elementType}
++ * is {@code REAL} (the default) or {@code TINYINT}.
++ *
++ * <p>The {@code VECTOR} type does not belong to standard SQL.
++ *
++ * @see VectorSqlType
++ */
++public class SqlVectorTypeNameSpec extends SqlTypeNameSpec {
++  private final int dimension;
++  private final @Nullable SqlTypeNameSpec elementTypeName;
++
++  /**
++   * Creates a {@code SqlVectorTypeNameSpec}.
++   *
++   * @param dimension       Number of elements
++   * @param elementTypeName Element type, or null if not specified (in which
++   *                        case the element type is {@code REAL})
++   * @param pos             Parser position, must not be null
++   */
++  public SqlVectorTypeNameSpec(int dimension,
++      @Nullable SqlTypeNameSpec elementTypeName, SqlParserPos pos) {
++    super(new SqlIdentifier(SqlTypeName.VECTOR.name(), pos), pos);
++    this.dimension = dimension;
++    this.elementTypeName = elementTypeName;
++  }
++
++  /** Returns the number of elements. */
++  public int getDimension() {
++    return dimension;
++  }
++
++  /** Returns the element type, or null if not specified. */
++  public @Nullable SqlTypeNameSpec getElementTypeName() {
++    return elementTypeName;
++  }
++
++  @Override public RelDataType deriveType(SqlValidator validator) {
++    final RelDataTypeFactory typeFactory = validator.getTypeFactory();
++    if (dimension < 1) {
++      throw SqlUtil.newContextException(getParserPos(),
++          RESOURCE.invalidVectorDimension(dimension));
++    }
++    final RelDataType elementType;
++    if (elementTypeName == null) {
++      elementType =
++          typeFactory.createSqlType(VectorSqlType.DEFAULT_ELEMENT_TYPE_NAME);
++    } else {
++      elementType = elementTypeName.deriveType(validator);
++      if (!VectorSqlType.isValidElementType(elementType.getSqlTypeName())) {
++        throw SqlUtil.newContextException(elementTypeName.getParserPos(),
++            RESOURCE.invalidVectorElementType(elementType.toString()));
++      }
++    }
++    return typeFactory.createVectorType(elementType, dimension);
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec,
++      int rightPrec) {
++    writer.keyword(SqlTypeName.VECTOR.name());
++    final SqlWriter.Frame frame =
++        writer.startList(SqlWriter.FrameTypeEnum.FUN_CALL, "(", ")");
++    writer.print(dimension);
++    if (elementTypeName != null) {
++      writer.sep(",", true);
++      elementTypeName.unparse(writer, leftPrec, rightPrec);
++    }
++    writer.endList(frame);
++  }
++
++  @Override public boolean equalsDeep(SqlTypeNameSpec spec, Litmus litmus) {
++    if (!(spec instanceof SqlVectorTypeNameSpec)) {
++      return litmus.fail("{} != {}", this, spec);
++    }
++    final SqlVectorTypeNameSpec that = (SqlVectorTypeNameSpec) spec;
++    if (this.dimension != that.dimension) {
++      return litmus.fail("{} != {}", this, spec);
++    }
++    if (this.elementTypeName == null || that.elementTypeName == null) {
++      if (this.elementTypeName != that.elementTypeName) {
++        return litmus.fail("{} != {}", this, spec);
++      }
++    } else if (!this.elementTypeName.equalsDeep(that.elementTypeName,
++        litmus)) {
++      return litmus.fail("{} != {}", this, spec);
++    }
++    return litmus.succeed();
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlWindow.java b/core/src/main/java/org/apache/calcite/sql/SqlWindow.java
+index 66c4f8d7b..02a876646 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlWindow.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlWindow.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.sql;
+ 
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rex.RexWindowBound;
+ import org.apache.calcite.rex.RexWindowBounds;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+@@ -637,6 +638,9 @@ public class SqlWindow extends SqlCall {
+       }
+ 
+       partitionItem.validateExpr(validator, operandScope);
++      SqlValidatorUtil.checkComparability(validator, partitionItem,
++          validator.deriveType(operandScope, partitionItem),
++          RelDataTypeComparability.UNORDERED, "PARTITION BY");
+     }
+ 
+     for (SqlNode orderItem : orderList) {
+@@ -652,6 +656,10 @@ public class SqlWindow extends SqlCall {
+ 
+       try {
+         orderItem.validateExpr(validator, scope);
++        final SqlNode orderExpr = SqlUtil.stripOrderModifiers(orderItem);
++        SqlValidatorUtil.checkComparability(validator, orderExpr,
++            validator.deriveType(scope, orderExpr),
++            RelDataTypeComparability.ALL, "ORDER BY");
+       } finally {
+         validator.transform(config ->
+             config.withColumnReferenceExpansion(savedColumnReferenceExpansion));
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java
+index f9c381c92..c80695365 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql.dialect;
+ 
++import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.sql.SqlDialect;
+ 
+ /**
+@@ -39,4 +40,8 @@ public class CalciteSqlDialect extends SqlDialect {
+   public CalciteSqlDialect(Context context) {
+     super(context);
+   }
++
++  @Override public boolean supportsDataType(RelDataType type) {
++    return true;
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+index 19342fa40..b02bbe386 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+@@ -101,6 +101,19 @@ public class PostgresqlSqlDialect extends SqlDialect {
+     return false;
+   }
+ 
++  /** {@inheritDoc}
++   *
++   * <p>Supports {@code VECTOR} with {@code REAL} elements, which the pgvector
++   * extension calls {@code vector(n)}. */
++  @Override public boolean supportsDataType(RelDataType type) {
++    if (type.getSqlTypeName() == SqlTypeName.VECTOR) {
++      final RelDataType elementType = type.getComponentType();
++      return elementType != null
++          && elementType.getSqlTypeName() == SqlTypeName.REAL;
++    }
++    return super.supportsDataType(type);
++  }
++
+   @Override public @Nullable SqlNode getCastSpec(RelDataType type) {
+     String castSpec;
+     switch (type.getSqlTypeName()) {
+@@ -112,6 +125,13 @@ public class PostgresqlSqlDialect extends SqlDialect {
+       // Postgres has a double type but it is named differently
+       castSpec = "double precision";
+       break;
++    case VECTOR:
++      if (!supportsDataType(type)) {
++        return super.getCastSpec(type); // throws
++      }
++      // The pgvector extension's type for vectors of 4-byte floats
++      castSpec = "vector(" + type.getPrecision() + ")";
++      break;
+     default:
+       return super.getCastSpec(type);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
+index 62ce48871..e43a1a397 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
+@@ -19,8 +19,10 @@ package org.apache.calcite.sql.fun;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeFamily;
++import org.apache.calcite.runtime.SqlFunctions;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCallBinding;
++import org.apache.calcite.sql.SqlCharStringLiteral;
+ import org.apache.calcite.sql.SqlDynamicParam;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+@@ -58,6 +60,7 @@ import static org.apache.calcite.sql.type.SqlTypeUtil.isArray;
+ import static org.apache.calcite.sql.type.SqlTypeUtil.isCollection;
+ import static org.apache.calcite.sql.type.SqlTypeUtil.isMap;
+ import static org.apache.calcite.sql.type.SqlTypeUtil.isRow;
++import static org.apache.calcite.sql.type.SqlTypeUtil.isVector;
+ import static org.apache.calcite.util.Static.RESOURCE;
+ 
+ import static java.util.Objects.requireNonNull;
+@@ -155,6 +158,26 @@ public class SqlCastFunction extends SqlFunction {
+       return typeFactory.createTypeWithNullability(targetType, true);
+     }
+ 
++    if (isVector(targetType)) {
++      // The elements of a vector are never null, so only the nullability of
++      // the vector itself is derived from the expression.
++      return typeFactory.createTypeWithNullability(targetType, isNullable);
++    }
++
++    if (isVector(expressionType) && isArray(targetType)) {
++      final RelDataType expressionElementType =
++          requireNonNull(expressionType.getComponentType(),
++              () -> "componentType of " + expressionType);
++      final RelDataType targetElementType =
++          requireNonNull(targetType.getComponentType(),
++              () -> "componentType of " + targetType);
++      final RelDataType newElementType =
++          createTypeWithNullabilityFromExpr(
++              typeFactory, expressionElementType, targetElementType, safe);
++      return SqlTypeUtil.createArrayType(typeFactory, newElementType,
++          isNullable);
++    }
++
+     if (isCollection(expressionType)) {
+       RelDataType expressionElementType = expressionType.getComponentType();
+       RelDataType targetElementType = targetType.getComponentType();
+@@ -246,6 +269,13 @@ public class SqlCastFunction extends SqlFunction {
+       }
+       return false;
+     }
++    // For SAFE_CAST and TRY_CAST, a wrong number of elements (or a malformed
++    // string) gives NULL at run time rather than a validation error.
++    if (isVector(returnType)
++        && kind != SqlKind.SAFE_CAST
++        && !checkVectorDimension(left, returnType, throwOnFailure)) {
++      return false;
++    }
+     if (SqlTypeUtil.areCharacterSetsMismatched(
+         validatedNodeType,
+         returnType)) {
+@@ -264,6 +294,43 @@ public class SqlCastFunction extends SqlFunction {
+         || SqlLiteral.valueMatchesType(format.getValue(), SqlTypeName.CHAR);
+   }
+ 
++  /** Checks that the number of elements of an expression that is being cast
++   * to a {@code VECTOR} matches the dimension of the vector, if the number of
++   * elements is known during validation; that is, if the expression is an
++   * array constructor such as {@code ARRAY[1, 2, 3]} or a character literal
++   * such as {@code '[1, 2, 3]'}. For other expressions, the number of
++   * elements is checked at run time. */
++  private static boolean checkVectorDimension(SqlNode operand,
++      RelDataType vectorType, boolean throwOnFailure) {
++    final int dimension = vectorType.getPrecision();
++    final int elementCount;
++    if (operand.getKind() == SqlKind.ARRAY_VALUE_CONSTRUCTOR) {
++      elementCount = ((SqlCall) operand).operandCount();
++    } else if (operand instanceof SqlCharStringLiteral) {
++      final String value =
++          ((SqlCharStringLiteral) operand).getValueAs(String.class);
++      final List<String> elements = SqlFunctions.parseVector(value);
++      if (elements == null) {
++        if (throwOnFailure) {
++          throw SqlUtil.newContextException(operand.getParserPosition(),
++              RESOURCE.invalidVectorString(value));
++        }
++        return false;
++      }
++      elementCount = elements.size();
++    } else {
++      return true;
++    }
++    if (elementCount != dimension) {
++      if (throwOnFailure) {
++        throw SqlUtil.newContextException(operand.getParserPosition(),
++            RESOURCE.vectorDimensionMismatch(elementCount, dimension));
++      }
++      return false;
++    }
++    return true;
++  }
++
+   @Override public SqlSyntax getSyntax() {
+     return SqlSyntax.SPECIAL;
+   }
+@@ -302,6 +369,9 @@ public class SqlCastFunction extends SqlFunction {
+     if (!Objects.equals(castFromCollator, castToCollator)) {
+       // Cast between types compared with different collators: not monotonic.
+       return SqlMonotonicity.NOT_MONOTONIC;
++    } else if (isVector(castFromType) || isVector(castToType)) {
++      // Vectors are not ordered.
++      return SqlMonotonicity.NOT_MONOTONIC;
+     } else if (castFromFamily instanceof SqlTypeFamily
+         && castToFamily instanceof SqlTypeFamily
+         && nonMonotonicCasts.containsEntry(castFromFamily, castToFamily)) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
+index 28cbf5173..7a5456aa7 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlInOperator.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.sql.fun;
+ 
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.sql.ExplicitOperatorBinding;
+@@ -35,6 +36,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorScope;
++import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.util.Litmus;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -119,6 +121,19 @@ public class SqlInOperator extends SqlBinaryOperator {
+     RelDataType leftType = validator.deriveType(scope, left);
+     RelDataType rightType;
+ 
++    // Values of type VECTOR are not comparable, so cannot be on the left of
++    // IN, whether alone or in a row, as in "(id, v) IN (SELECT ...)".
++    if (left.getKind() == SqlKind.ROW) {
++      for (SqlNode operand : ((SqlCall) left).getOperandList()) {
++        SqlValidatorUtil.checkComparability(validator, operand,
++            validator.deriveType(scope, operand),
++            RelDataTypeComparability.UNORDERED, getName());
++      }
++    } else {
++      SqlValidatorUtil.checkComparability(validator, left, leftType,
++          RelDataTypeComparability.UNORDERED, getName());
++    }
++
+     // Derive type for RHS.
+     if (right instanceof SqlNodeList) {
+       // Handle the 'IN (expr, ...)' form.
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index 174f562a8..186ffa696 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -265,7 +265,10 @@ public abstract class SqlLibraryOperators {
+   @LibraryOperator(libraries = {ORACLE, REDSHIFT, SPARK, HIVE})
+   public static final SqlFunction DECODE =
+       SqlBasicFunction.create(SqlKind.DECODE, DECODE_RETURN_TYPE,
+-          OperandTypes.VARIADIC);
++          // DECODE(expr, search1, result1, ..., [default]) compares expr
++          // with each search value
++          OperandTypes.notVector(OperandTypes.VARIADIC,
++              (i, n) -> i == 0 || i % 2 == 1 && i < n - 1));
+ 
+   /** The "IF(condition, thenValue, elseValue)" function. */
+   @LibraryOperator(libraries = {BIG_QUERY, HIVE, SPARK})
+@@ -496,7 +499,7 @@ public abstract class SqlLibraryOperators {
+   public static final SqlFunction GREATEST =
+       SqlBasicFunction.create(SqlKind.GREATEST,
+           ReturnTypes.LEAST_RESTRICTIVE.andThen(SqlTypeTransforms.TO_NULLABLE),
+-          OperandTypes.SAME_VARIADIC);
++          OperandTypes.SAME_VARIADIC_COMPARABLE);
+ 
+   /** The "GREATEST(value, value)" function. Identical to the standard <code>GREATEST</code>
+    * function except it skips null values and only returns null if all parameters are nulls. */
+@@ -504,14 +507,14 @@ public abstract class SqlLibraryOperators {
+   public static final SqlFunction GREATEST_PG =
+       SqlBasicFunction.create("GREATEST", SqlKind.GREATEST_PG,
+           ReturnTypes.LEAST_RESTRICTIVE.andThen(SqlTypeTransforms.TO_NULLABLE),
+-          OperandTypes.SAME_VARIADIC);
++          OperandTypes.SAME_VARIADIC_COMPARABLE);
+ 
+   /** The "LEAST(value, value)" function. */
+   @LibraryOperator(libraries = {BIG_QUERY, ORACLE, HIVE})
+   public static final SqlFunction LEAST =
+       SqlBasicFunction.create(SqlKind.LEAST,
+           ReturnTypes.LEAST_RESTRICTIVE.andThen(SqlTypeTransforms.TO_NULLABLE),
+-          OperandTypes.SAME_VARIADIC);
++          OperandTypes.SAME_VARIADIC_COMPARABLE);
+ 
+   /** The "LEAST(value, value)" function. Identical to the standard <code>LEAST</code>
+    * function except it skips null values and only returns null if all parameters are nulls. */
+@@ -519,7 +522,7 @@ public abstract class SqlLibraryOperators {
+   public static final SqlFunction LEAST_PG =
+       SqlBasicFunction.create("LEAST", SqlKind.LEAST_PG,
+           ReturnTypes.LEAST_RESTRICTIVE.andThen(SqlTypeTransforms.TO_NULLABLE),
+-          OperandTypes.SAME_VARIADIC);
++          OperandTypes.SAME_VARIADIC_COMPARABLE);
+ 
+   /** The "CEIL(value)" function. Identical to the standard <code>CEIL</code> function
+    * except the return type should be a double if the operand is an integer. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index d50bc7299..d56cc0884 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.sql.fun;
+ 
+ import org.apache.calcite.avatica.util.TimeUnit;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlAsOperator;
+@@ -1111,7 +1112,7 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   public static final SqlAggFunction MODE =
+       SqlBasicAggFunction
+           .create("MODE", SqlKind.MODE, ReturnTypes.ARG0_NULLABLE_IF_EMPTY,
+-              OperandTypes.ANY)
++              OperandTypes.notVector(OperandTypes.ANY, (i, n) -> true))
+           .withGroupOrder(Optionality.FORBIDDEN)
+           .withFunctionType(SqlFunctionCategory.SYSTEM);
+ 
+@@ -1119,7 +1120,12 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+    * <code>APPROX_COUNT_DISTINCT</code> aggregate function.
+    */
+   public static final SqlAggFunction APPROX_COUNT_DISTINCT =
+-      new SqlCountAggFunction("APPROX_COUNT_DISTINCT");
++      new SqlCountAggFunction("APPROX_COUNT_DISTINCT",
++          OperandTypes.notVector(
++              CalciteSystemProperty.STRICT.value()
++                  ? OperandTypes.ANY
++                  : OperandTypes.ONE_OR_MORE,
++              (i, n) -> true));
+ 
+   /**
+    * <code>ARG_MAX</code> aggregate function.
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index e36017ad3..c21343244 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -54,6 +54,7 @@ import java.util.Arrays;
+ import java.util.List;
+ import java.util.Set;
+ import java.util.function.BiFunction;
++import java.util.function.BiPredicate;
+ import java.util.function.Function;
+ import java.util.function.IntFunction;
+ import java.util.function.Predicate;
+@@ -1078,6 +1079,79 @@ public abstract class OperandTypes {
+   public static final SqlOperandTypeChecker SAME_VARIADIC =
+       new SameOperandTypeChecker(-1);
+ 
++  /**
++   * Operand type-checking strategy for functions such as {@code GREATEST} and
++   * {@code LEAST}, which compare their operands: like {@link #SAME_VARIADIC},
++   * but no operand may be a {@code VECTOR}, whose values are not comparable.
++   */
++  public static final SqlOperandTypeChecker SAME_VARIADIC_COMPARABLE =
++      notVector(SAME_VARIADIC, (i, n) -> true);
++
++  /**
++   * Returns an operand type checker that is like {@code checker}, but rejects
++   * an operand of type {@code VECTOR} at a position {@code i} (of {@code n}
++   * operands) for which {@code compared.test(i, n)} is true. Use it for a
++   * function that compares the values of those operands, for equality or
++   * order, because the values of a vector are not comparable.
++   *
++   * <p>Other types whose comparability is
++   * {@link RelDataTypeComparability#NONE} are not rejected.
++   *
++   * @param checker  Operand type checker that checks everything else
++   * @param compared Whether the function compares the values of the operand
++   *                 at a given position, given the number of operands
++   */
++  public static SqlOperandTypeChecker notVector(SqlOperandTypeChecker checker,
++      BiPredicate<Integer, Integer> compared) {
++    return new SqlOperandTypeChecker() {
++      @Override public boolean checkOperandTypes(SqlCallBinding callBinding,
++          boolean throwOnFailure) {
++        final int n = callBinding.getOperandCount();
++        for (int i = 0; i < n; i++) {
++          if (!compared.test(i, n)) {
++            continue;
++          }
++          final RelDataType type = callBinding.getOperandType(i);
++          if (SqlTypeUtil.isVector(type)) {
++            if (throwOnFailure) {
++              throw callBinding.getValidator().newValidationError(
++                  callBinding.operand(i),
++                  RESOURCE.typeNotComparableInClause(type.toString(),
++                      callBinding.getOperator().getName()));
++            }
++            return false;
++          }
++        }
++        return checker.checkOperandTypes(callBinding, throwOnFailure);
++      }
++
++      @Override public SqlOperandCountRange getOperandCountRange() {
++        return checker.getOperandCountRange();
++      }
++
++      @Override public String getAllowedSignatures(SqlOperator op,
++          String opName) {
++        return checker.getAllowedSignatures(op, opName);
++      }
++
++      @Override public Consistency getConsistency() {
++        return checker.getConsistency();
++      }
++
++      @Override public boolean isOptional(int i) {
++        return checker.isOptional(i);
++      }
++
++      @Override public boolean isFixedParameters() {
++        return checker.isFixedParameters();
++      }
++
++      @Override public @Nullable SqlOperandTypeInference typeInference() {
++        return checker.typeInference();
++      }
++    };
++  }
++
+   /**
+    * Operand type-checking strategy where any positive number of operands must all be
+    * in the same type family.
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
+index f90db45d6..6e7e4efde 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
+@@ -259,6 +259,9 @@ public class SqlTypeAssignmentRule implements SqlTypeMappingRule {
+     // UUID is assignable from
+     rules.add(SqlTypeName.UUID, EnumSet.of(SqlTypeName.UUID));
+ 
++    // VECTOR is assignable from ...
++    rules.add(SqlTypeName.VECTOR, EnumSet.of(SqlTypeName.VECTOR));
++
+     // ANY is assignable from ...
+     rule.clear();
+     rule.add(SqlTypeName.TINYINT);
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeCoercionRule.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeCoercionRule.java
+index 91eea17b4..372eabdaa 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeCoercionRule.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeCoercionRule.java
+@@ -187,8 +187,8 @@ public class SqlTypeCoercionRule implements SqlTypeMappingRule {
+             .addAll(SqlTypeName.UNSIGNED_TYPES)
+             .build());
+ 
+-    // VARCHAR is castable from BOOLEAN, DATE, TIME, TIMESTAMP, numeric types, binary, uuid, and
+-    // intervals
++    // VARCHAR is castable from BOOLEAN, DATE, TIME, TIMESTAMP, numeric types, binary, uuid,
++    // intervals, and vectors
+     coerceRules.add(SqlTypeName.VARCHAR,
+         coerceRules.copyValues(SqlTypeName.VARCHAR)
+             .add(SqlTypeName.CHAR)
+@@ -204,10 +204,11 @@ public class SqlTypeCoercionRule implements SqlTypeMappingRule {
+             .addAll(SqlTypeName.NUMERIC_TYPES)
+             .addAll(SqlTypeName.INTERVAL_TYPES)
+             .add(SqlTypeName.UUID)
++            .add(SqlTypeName.VECTOR)
+             .build());
+ 
+-    // CHAR is castable from BOOLEAN, DATE, TIME, TIMESTAMP, numeric types, binary, uuid, and
+-    // intervals
++    // CHAR is castable from BOOLEAN, DATE, TIME, TIMESTAMP, numeric types, binary, uuid,
++    // intervals, and vectors
+     coerceRules.add(SqlTypeName.CHAR,
+         coerceRules.copyValues(SqlTypeName.CHAR)
+             .add(SqlTypeName.VARCHAR)
+@@ -223,6 +224,21 @@ public class SqlTypeCoercionRule implements SqlTypeMappingRule {
+             .addAll(SqlTypeName.NUMERIC_TYPES)
+             .addAll(SqlTypeName.INTERVAL_TYPES)
+             .add(SqlTypeName.UUID)
++            .add(SqlTypeName.VECTOR)
++            .build());
++
++    // VECTOR is castable from VECTOR (of the same dimension), ARRAY (of
++    // numeric elements), and character strings.
++    coerceRules.add(SqlTypeName.VECTOR,
++        coerceRules.copyValues(SqlTypeName.VECTOR)
++            .add(SqlTypeName.ARRAY)
++            .addAll(SqlTypeName.CHAR_TYPES)
++            .build());
++
++    // ARRAY is castable from VECTOR.
++    coerceRules.add(SqlTypeName.ARRAY,
++        coerceRules.copyValues(SqlTypeName.ARRAY)
++            .add(SqlTypeName.VECTOR)
+             .build());
+ 
+     // BOOLEAN is castable from ...
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFactoryImpl.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFactoryImpl.java
+index 544f9ca70..730ae7398 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFactoryImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFactoryImpl.java
+@@ -140,6 +140,19 @@ public class SqlTypeFactoryImpl extends RelDataTypeFactoryImpl {
+     return canonize(newType);
+   }
+ 
++  @Override public RelDataType createVectorType(RelDataType elementType,
++      int dimension) {
++    final SqlTypeName elementTypeName = elementType.getSqlTypeName();
++    checkArgument(VectorSqlType.isValidElementType(elementTypeName),
++        "invalid element type for VECTOR: %s", elementType);
++    // Normalize the element type (which might, for example, be a Java type)
++    // to a NOT NULL SQL type, because the digest of a vector type contains
++    // only the name of its element type.
++    VectorSqlType newType =
++        new VectorSqlType(createSqlType(elementTypeName), dimension, false);
++    return canonize(newType);
++  }
++
+   @Override public RelDataType createFunctionSqlType(
+       RelDataType parameterType,
+       RelDataType returnType) {
+@@ -270,6 +283,8 @@ public class SqlTypeFactoryImpl extends RelDataTypeFactoryImpl {
+       newType = copyIntervalType(type, nullable);
+     } else if (type instanceof ObjectSqlType) {
+       newType = copyObjectType(type, nullable);
++    } else if (type instanceof VectorSqlType) {
++      newType = copyVectorType(type, nullable);
+     } else {
+       return super.createTypeWithNullability(type, nullable);
+     }
+@@ -292,6 +307,8 @@ public class SqlTypeFactoryImpl extends RelDataTypeFactoryImpl {
+       newType = copyIntervalType(type, nullable);
+     } else if (type instanceof ObjectSqlType) {
+       newType = copyObjectType(type, nullable);
++    } else if (type instanceof VectorSqlType) {
++      newType = copyVectorType(type, nullable);
+     } else {
+       return super.enforceTypeWithNullability(type, nullable);
+     }
+@@ -306,6 +323,8 @@ public class SqlTypeFactoryImpl extends RelDataTypeFactoryImpl {
+         : "use createArrayType() instead";
+     assert typeName != SqlTypeName.MAP
+         : "use createMapType() instead";
++    assert typeName != SqlTypeName.VECTOR
++        : "use createVectorType() instead";
+     assert typeName != SqlTypeName.ROW
+         : "use createStructType() instead";
+     assert !SqlTypeName.INTERVAL_TYPES.contains(typeName)
+@@ -635,6 +654,12 @@ public class SqlTypeFactoryImpl extends RelDataTypeFactoryImpl {
+     return new ArraySqlType(elementType, nullable);
+   }
+ 
++  private RelDataType copyVectorType(RelDataType type, boolean nullable) {
++    VectorSqlType vt = (VectorSqlType) type;
++    RelDataType elementType = copyType(vt.getComponentType());
++    return new VectorSqlType(elementType, vt.getDimension(), nullable);
++  }
++
+   private RelDataType copyMapType(RelDataType type, boolean nullable) {
+     MapSqlType mt = (MapSqlType) type;
+     RelDataType keyType = copyType(mt.getKeyType());
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFamily.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFamily.java
+index 396932555..4e128f9fd 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFamily.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeFamily.java
+@@ -81,6 +81,7 @@ public enum SqlTypeFamily implements RelDataTypeFamily {
+   FUNCTION,
+   VARIANT,
+   UUID,
++  VECTOR,
+   /** Like ANY, but do not even validate the operand. It may not be an
+    * expression. */
+   IGNORE;
+@@ -236,6 +237,8 @@ public enum SqlTypeFamily implements RelDataTypeFamily {
+       return ImmutableList.of(SqlTypeName.UUID);
+     case VARIANT:
+       return ImmutableList.of(SqlTypeName.VARIANT);
++    case VECTOR:
++      return ImmutableList.of(SqlTypeName.VECTOR);
+     default:
+       throw new IllegalArgumentException();
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+index 73557737c..849db6c8e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeName.java
+@@ -141,7 +141,13 @@ public enum SqlTypeName {
+   UUID(PrecScale.NO_NO, false, Types.OTHER, SqlTypeFamily.UUID),
+   /** VARIANT data type, a dynamically-typed value that can have at runtime
+    * any of the other data types in this table. */
+-  VARIANT(PrecScale.NO_NO, false, Types.OTHER, SqlTypeFamily.VARIANT);
++  VARIANT(PrecScale.NO_NO, false, Types.OTHER, SqlTypeFamily.VARIANT),
++  /** VECTOR data type, a list of a fixed number of non-null numeric elements,
++   * such as an embedding. The number of elements (the dimension) and the
++   * element type are part of the type, as in {@code VECTOR(3, REAL)}.
++   *
++   * @see VectorSqlType */
++  VECTOR(PrecScale.NO_NO, false, Types.ARRAY, SqlTypeFamily.VECTOR);
+ 
+   public static final int MAX_DATETIME_PRECISION = 3;
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+index c62fd5804..b99d9d941 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+@@ -34,6 +34,7 @@ import org.apache.calcite.sql.SqlMapTypeNameSpec;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlRowTypeNameSpec;
+ import org.apache.calcite.sql.SqlTypeNameSpec;
++import org.apache.calcite.sql.SqlVectorTypeNameSpec;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.validate.SqlNameMatcher;
+ import org.apache.calcite.sql.validate.SqlValidator;
+@@ -1020,6 +1021,16 @@ public abstract class SqlTypeUtil {
+       return canAssignFrom(getComponentTypeOrThrow(toType), getComponentTypeOrThrow(fromType));
+     }
+ 
++    if (isVector(fromType) || isVector(toType)) {
++      // A vector can be assigned only to a vector of the same dimension and
++      // element type; other conversions require a cast.
++      return isVector(fromType)
++          && isVector(toType)
++          && fromType.getPrecision() == toType.getPrecision()
++          && getComponentTypeOrThrow(fromType).getSqlTypeName()
++              == getComponentTypeOrThrow(toType).getSqlTypeName();
++    }
++
+     if (areCharacterSetsMismatched(toType, fromType)) {
+       return false;
+     }
+@@ -1106,6 +1117,9 @@ public abstract class SqlTypeUtil {
+       return canCastFrom(toType, requireNonNull(fromType.getMeasureElementType()),
+                          typeMappingRule);
+     }
++    if (isVector(toType) || isVector(fromType)) {
++      return canCastVector(toType, fromType, typeMappingRule);
++    }
+     if (isAny(toType) || isAny(fromType) || isVariant(toType) || isVariant(fromType)) {
+       return true;
+     }
+@@ -1226,6 +1240,94 @@ public abstract class SqlTypeUtil {
+     return typeMappingRule.canApplyFrom(toTypeName, fromTypeName);
+   }
+ 
++  /** Returns whether a value of type {@code fromType} can be cast to type
++   * {@code toType}, at least one of which is {@code VECTOR}.
++   *
++   * <p>A {@code VECTOR} can be cast to or from another {@code VECTOR} with
++   * the same dimension, to or from an {@code ARRAY} of numeric elements, and to
++   * or from a character string; {@code typeMappingRule} decides which of these
++   * casts are allowed in the current context. The number of elements of an
++   * {@code ARRAY} or character string is checked when the value is cast.
++   *
++   * <p>A {@code VECTOR} can be cast to {@code ANY}, but not from {@code ANY}
++   * (because the run-time representation of an {@code ANY} value is not
++   * known). */
++  private static boolean canCastVector(RelDataType toType,
++      RelDataType fromType, SqlTypeMappingRule typeMappingRule) {
++    final SqlTypeName toTypeName = toType.getSqlTypeName();
++    final SqlTypeName fromTypeName = fromType.getSqlTypeName();
++    if (fromTypeName == SqlTypeName.NULL
++        || fromTypeName == SqlTypeName.UNKNOWN
++        || toTypeName == SqlTypeName.UNKNOWN
++        || isAny(toType)) {
++      return true;
++    }
++    switch (toTypeName) {
++    case VECTOR:
++      switch (fromTypeName) {
++      case VECTOR:
++        final RelDataType toElementType = getComponentTypeOrThrow(toType);
++        final RelDataType fromVectorElementType =
++            getComponentTypeOrThrow(fromType);
++        if (!canApplyFrom(typeMappingRule, toTypeName, fromTypeName)
++            || toType.getPrecision() != fromType.getPrecision()) {
++          return false;
++        }
++        if (toElementType.getSqlTypeName()
++            == fromVectorElementType.getSqlTypeName()) {
++          return true;
++        }
++        // Converting the elements requires a cast. Assignment does not
++        // generate one, so it allows only vectors with the same element type.
++        return !(typeMappingRule instanceof SqlTypeAssignmentRule)
++            && canCastFrom(toElementType, fromVectorElementType,
++                typeMappingRule);
++      case ARRAY:
++        if (!canApplyFrom(typeMappingRule, toTypeName, fromTypeName)) {
++          return false;
++        }
++        final RelDataType fromElementType = getComponentTypeOrThrow(fromType);
++        switch (fromElementType.getSqlTypeName()) {
++        case NULL:
++        case UNKNOWN:
++          // For example, "ARRAY[NULL]" and "ARRAY()"; the cast will fail
++          // at run time
++          return true;
++        default:
++          return isNumeric(fromElementType)
++              && canCastFrom(getComponentTypeOrThrow(toType), fromElementType,
++                  typeMappingRule);
++        }
++      case CHAR:
++      case VARCHAR:
++        return canApplyFrom(typeMappingRule, toTypeName, fromTypeName);
++      default:
++        return false;
++      }
++    case ARRAY:
++      return fromTypeName == SqlTypeName.VECTOR
++          && canApplyFrom(typeMappingRule, toTypeName, fromTypeName)
++          && isNumeric(getComponentTypeOrThrow(toType))
++          && canCastFrom(getComponentTypeOrThrow(toType),
++              getComponentTypeOrThrow(fromType), typeMappingRule);
++    case CHAR:
++    case VARCHAR:
++      return fromTypeName == SqlTypeName.VECTOR
++          && canApplyFrom(typeMappingRule, toTypeName, fromTypeName);
++    default:
++      return false;
++    }
++  }
++
++  /** Returns whether a type mapping rule allows a value of type {@code from}
++   * to be converted to type {@code to}; returns false (rather than throwing)
++   * if the rule has no mapping for {@code to}. */
++  private static boolean canApplyFrom(SqlTypeMappingRule typeMappingRule,
++      SqlTypeName to, SqlTypeName from) {
++    return typeMappingRule.getTypeMapping().containsKey(to)
++        && typeMappingRule.canApplyFrom(to, from);
++  }
++
+   /**
+    * Flattens a record type by recursively expanding any fields which are
+    * themselves record types. For each record type, a representative null
+@@ -1375,6 +1477,13 @@ public abstract class SqlTypeUtil {
+       final SqlDataTypeSpec keyTypeSpec = convertTypeToSpec(keyType);
+       final SqlDataTypeSpec valueTypeSpec = convertTypeToSpec(valueType);
+       typeNameSpec = new SqlMapTypeNameSpec(keyTypeSpec, valueTypeSpec, SqlParserPos.ZERO);
++    } else if (isVector(type)) {
++      final RelDataType elementType = getComponentTypeOrThrow(type);
++      typeNameSpec =
++          new SqlVectorTypeNameSpec(type.getPrecision(),
++              new SqlBasicTypeNameSpec(elementType.getSqlTypeName(),
++                  SqlParserPos.ZERO),
++              SqlParserPos.ZERO);
+     } else {
+       throw new UnsupportedOperationException(
+           "Unsupported type when convertTypeToSpec: " + typeName);
+@@ -1763,6 +1872,17 @@ public abstract class SqlTypeUtil {
+       return isComparable(keyType1, keyType2) && isComparable(valueType1, valueType2);
+     }
+ 
++    if (type1Name == SqlTypeName.VECTOR || type2Name == SqlTypeName.VECTOR) {
++      // Vectors are compatible with vectors of the same dimension. (Whether
++      // they can be compared using "=" is a different matter; see
++      // RelDataType.getComparability.)
++      if (family1 == SqlTypeFamily.ANY || family2 == SqlTypeFamily.ANY) {
++        return true;
++      }
++      return type1Name == type2Name
++          && type1.getPrecision() == type2.getPrecision();
++    }
++
+     if (family1 == family2) {
+       return true;
+     }
+@@ -1990,6 +2110,11 @@ public abstract class SqlTypeUtil {
+         || type.getSqlTypeName() == SqlTypeName.MULTISET;
+   }
+ 
++  /** Returns whether a type is VECTOR. */
++  public static boolean isVector(RelDataType type) {
++    return type.getSqlTypeName() == SqlTypeName.VECTOR;
++  }
++
+   /** Returns whether a type is CHARACTER. */
+   public static boolean isCharacter(RelDataType type) {
+     SqlTypeName typeName = type.getSqlTypeName();
+@@ -2391,6 +2516,15 @@ public abstract class SqlTypeUtil {
+     case VARIANT:
+       builder.append("VARIANT");
+       break;
++    case VECTOR:
++      builder.append("VECTOR(")
++          .append(type.getPrecision())
++          .append(", ")
++          .append(
++              asSqlType(getComponentTypeOrThrow(type),
++                  NullabilityDisplay.DoNotDisplay))
++          .append(")");
++      break;
+     }
+     switch (nullDisplay) {
+     case DoNotDisplay:
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/VectorSqlType.java b/core/src/main/java/org/apache/calcite/sql/type/VectorSqlType.java
+new file mode 100644
+index 000000000..64e4142e9
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/type/VectorSqlType.java
+@@ -0,0 +1,128 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.type;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
++
++import static com.google.common.base.Preconditions.checkArgument;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * SQL vector type.
++ *
++ * <p>A vector is a list of a fixed number of numeric elements, such as an
++ * embedding produced by a machine-learning model. The number of elements
++ * (the <em>dimension</em>) and the element type are part of the type; for
++ * example, {@code VECTOR(3, REAL)} is the type of vectors of 3
++ * single-precision floating-point numbers. The elements of a vector are never
++ * null, but a vector value as a whole may be null.
++ *
++ * <p>The supported element types are {@code REAL} (the default) and
++ * {@code TINYINT}; see {@link #isValidElementType(SqlTypeName)}.
++ *
++ * <p>Vectors are not comparable: they cannot be operands of {@code =} or
++ * {@code <}, nor keys of {@code ORDER BY} or {@code GROUP BY}.
++ *
++ * <p>At run time, a vector is represented, like an {@code ARRAY}, by a
++ * {@link java.util.List} of its elements.
++ *
++ * @see org.apache.calcite.rel.type.RelDataTypeFactory#createVectorType
++ */
++public class VectorSqlType extends AbstractSqlType {
++  /** Element type of a vector whose element type is not specified,
++   * as in {@code VECTOR(3)}. */
++  public static final SqlTypeName DEFAULT_ELEMENT_TYPE_NAME = SqlTypeName.REAL;
++
++  private final RelDataType elementType;
++  private final int dimension;
++
++  /**
++   * Creates a VectorSqlType. This constructor should only be called
++   * from a factory method.
++   *
++   * @param elementType Element type; must be NOT NULL and have a type name
++   *                    that satisfies {@link #isValidElementType}
++   * @param dimension   Number of elements; must be positive
++   * @param isNullable  Whether a value of this type may be null
++   */
++  public VectorSqlType(RelDataType elementType, int dimension,
++      boolean isNullable) {
++    super(SqlTypeName.VECTOR, isNullable, null);
++    this.elementType = requireNonNull(elementType, "elementType");
++    checkArgument(isValidElementType(elementType.getSqlTypeName()),
++        "invalid element type for VECTOR: %s", elementType);
++    checkArgument(!elementType.isNullable(),
++        "element type of VECTOR must not be nullable: %s", elementType);
++    checkArgument(dimension > 0,
++        "dimension of VECTOR must be positive: %s", dimension);
++    this.dimension = dimension;
++    computeDigest();
++  }
++
++  /** Returns whether a type can be the element type of a vector. */
++  public static boolean isValidElementType(SqlTypeName typeName) {
++    switch (typeName) {
++    case REAL:
++    case TINYINT:
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  /** Returns the number of elements of a vector of this type. */
++  public int getDimension() {
++    return dimension;
++  }
++
++  /** {@inheritDoc}
++   *
++   * <p>Returns the dimension, so that, for example, JDBC metadata reports
++   * the dimension of a {@code VECTOR} column as its column size. */
++  @Override public int getPrecision() {
++    return dimension;
++  }
++
++  /** {@inheritDoc}
++   *
++   * <p>Returns the element type, which is never nullable. */
++  @Override public RelDataType getComponentType() {
++    return elementType;
++  }
++
++  /** {@inheritDoc}
++   *
++   * <p>Returns {@link RelDataTypeComparability#NONE}: vectors are not
++   * comparable. */
++  @Override public RelDataTypeComparability getComparability() {
++    return RelDataTypeComparability.NONE;
++  }
++
++  /** {@inheritDoc}
++   *
++   * <p>Generates, for example, {@code VECTOR(3, REAL)}. */
++  @Override protected void generateTypeString(StringBuilder sb,
++      boolean withDetail) {
++    sb.append("VECTOR(")
++        .append(dimension)
++        .append(", ")
++        .append(elementType.getSqlTypeName().getName())
++        .append(')');
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SetopNamespace.java b/core/src/main/java/org/apache/calcite/sql/validate/SetopNamespace.java
+index 58c381e80..b561fbcdb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SetopNamespace.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SetopNamespace.java
+@@ -17,9 +17,12 @@
+ package org.apache.calcite.sql.validate;
+ 
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
++import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlSetOperator;
+ import org.apache.calcite.util.Util;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -112,10 +115,23 @@ public class SetopNamespace extends AbstractNamespace {
+         }
+         validator.validateQuery(operand, scope, targetRowType);
+       }
+-      return call.getOperator().deriveType(
+-          validator,
+-          scope,
+-          call);
++      final RelDataType rowType =
++          call.getOperator().deriveType(
++              validator,
++              scope,
++              call);
++      final boolean all = call.getOperator() instanceof SqlSetOperator
++          && ((SqlSetOperator) call.getOperator()).isAll();
++      if (call.getKind() != SqlKind.UNION || !all) {
++        // UNION (without ALL), INTERSECT and EXCEPT compare rows for
++        // equality.
++        for (RelDataTypeField field : rowType.getFieldList()) {
++          SqlValidatorUtil.checkComparability(validator, call,
++              field.getType(), RelDataTypeComparability.UNORDERED,
++              call.getOperator().getName());
++        }
++      }
++      return rowType;
+     default:
+       throw new AssertionError("Not a query: " + call.getKind());
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 85d7bc8bb..e38f0ec2f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -24,6 +24,7 @@ import org.apache.calcite.prepare.Prepare;
+ import org.apache.calcite.rel.type.DynamicRecordType;
+ import org.apache.calcite.rel.type.RelCrossType;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+@@ -4555,6 +4556,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+           RESOURCE.naturalOrUsingColumnNotCompatible(id.getSimple(),
+               leftColType.toString(), rightColType.toString()));
+     }
++    SqlValidatorUtil.checkComparability(this, id, leftColType,
++        RelDataTypeComparability.UNORDERED, natural ? "NATURAL JOIN" : "USING");
+   }
+ 
+   private RelDataType checkAndDeriveDataType(SqlIdentifier id, SqlNode node) {
+@@ -4685,6 +4688,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     final RelDataType rowType =
+         validateSelectList(selectItems, select, targetRowType);
+     ns.setType(rowType);
++    validateDistinctComparability(select, rowType);
+     validateHavingClause(select);
+ 
+     validateMustFilterRequirements(select, ns);
+@@ -4705,6 +4709,25 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++  /** If a SELECT has the DISTINCT keyword, checks that the values of each
++   * column can be compared for equality. */
++  private void validateDistinctComparability(SqlSelect select,
++      RelDataType rowType) {
++    if (!select.isDistinct() || select.isDistinctOn()) {
++      return;
++    }
++    final List<SqlNode> selectList =
++        getRawSelectScopeNonNull(select).getExpandedSelectList();
++    for (Ord<RelDataTypeField> field : Ord.zip(rowType.getFieldList())) {
++      final SqlNode node =
++          selectList != null && field.i < selectList.size()
++              ? selectList.get(field.i)
++              : select;
++      SqlValidatorUtil.checkComparability(this, node, field.e.getType(),
++          RelDataTypeComparability.UNORDERED, "SELECT DISTINCT");
++    }
++  }
++
+   /**
+    * For each identifier in an expression, resolves it to a qualified name
+    * and calls the provided action.
+@@ -5595,6 +5618,34 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     final SqlValidatorScope groupByScope = getGroupScope(select);
+     validateGroupByExpr(groupByItem, groupByScope);
+     groupByScope.validateExpr(groupByItem);
++    validateGroupByComparability(groupByItem, groupByScope);
++  }
++
++  /** Checks that the values of each expression in a GROUP BY item can be
++   * compared for equality. */
++  private void validateGroupByComparability(SqlNode groupByItem,
++      SqlValidatorScope groupByScope) {
++    if (groupByItem instanceof SqlNodeList) {
++      for (SqlNode node : (SqlNodeList) groupByItem) {
++        validateGroupByComparability(node, groupByScope);
++      }
++      return;
++    }
++    switch (groupByItem.getKind()) {
++    case GROUP_BY_DISTINCT:
++    case GROUPING_SETS:
++    case ROLLUP:
++    case CUBE:
++    case ROW:
++      for (SqlNode operand : ((SqlCall) groupByItem).getOperandList()) {
++        validateGroupByComparability(operand, groupByScope);
++      }
++      break;
++    default:
++      SqlValidatorUtil.checkComparability(this, groupByItem,
++          deriveType(groupByScope, groupByItem),
++          RelDataTypeComparability.UNORDERED, "GROUP BY");
++    }
+   }
+ 
+   private void validateGroupByExpr(SqlNode groupByItem,
+@@ -5639,6 +5690,26 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+ 
+     final SqlValidatorScope orderScope = getOrderScope(select);
+     validateExpr(orderItem, orderScope);
++    final SqlNode orderExpr = SqlUtil.stripOrderModifiers(orderItem);
++    SqlValidatorUtil.checkComparability(this, orderExpr,
++        deriveOrderItemType(select, orderExpr, orderScope),
++        RelDataTypeComparability.ALL, "ORDER BY");
++  }
++
++  /** Derives the type of an item in the ORDER BY clause of a SELECT
++   * statement, which may be an ordinal of a select item. */
++  private RelDataType deriveOrderItemType(SqlSelect select, SqlNode orderItem,
++      SqlValidatorScope orderScope) {
++    if (orderItem instanceof SqlNumericLiteral
++        && config.conformance().isSortByOrdinal()) {
++      final int ordinal = ((SqlLiteral) orderItem).intValue(false);
++      final List<RelDataTypeField> fields =
++          getNamespaceOrThrow(select).getRowType().getFieldList();
++      if (ordinal >= 1 && ordinal <= fields.size()) {
++        return fields.get(ordinal - 1).getType();
++      }
++    }
++    return deriveType(orderScope, orderItem);
+   }
+ 
+   @Override public SqlNode expandOrderExpr(SqlSelect select, SqlNode orderExpr) {
+@@ -7431,6 +7502,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       SqlIdentifier identifier = (SqlIdentifier) node;
+       identifier.validate(this, scope);
+       RelDataType type = deriveType(scope, identifier);
++      SqlValidatorUtil.checkComparability(this, identifier, type,
++          RelDataTypeComparability.UNORDERED, "PARTITION BY");
+       String name = identifier.names.get(1);
+       typeBuilder.add(name, type);
+     }
+@@ -7447,6 +7520,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+                 () -> "order by field is null. All fields: "
+                     + matchRecognize.getOrderList());
+       }
++      SqlValidatorUtil.checkComparability(this, identifier,
++          deriveType(scope, identifier), RelDataTypeComparability.ALL,
++          "ORDER BY");
+ 
+       if (allRows) {
+         RelDataType type = deriveType(scope, identifier);
+@@ -7959,6 +8035,50 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       throw new AssertionError(op);
+     }
+ 
++    // The arguments of an aggregate function with DISTINCT, and the keys of
++    // WITHIN DISTINCT, are compared for equality; the keys of WITHIN GROUP
++    // are ordered.
++    final SqlLiteral quantifier = aggCall.getFunctionQuantifier();
++    if (quantifier != null
++        && quantifier.getValue() == SqlSelectKeyword.DISTINCT) {
++      for (SqlNode param : aggCall.getOperandList()) {
++        // Some operands are not expressions (for example, the ORDER BY list
++        // of MySQL's GROUP_CONCAT); they have no type.
++        final RelDataType type = getValidatedNodeTypeIfKnown(param);
++        if (type != null) {
++          SqlValidatorUtil.checkComparability(this, param, type,
++              RelDataTypeComparability.UNORDERED, "DISTINCT");
++        }
++      }
++    }
++    if (distinctList != null) {
++      for (SqlNode param : distinctList) {
++        SqlValidatorUtil.checkComparability(this, param,
++            deriveType(scope, param), RelDataTypeComparability.UNORDERED,
++            "WITHIN DISTINCT");
++      }
++    }
++    if (orderList != null) {
++      for (SqlNode param : orderList) {
++        final SqlNode orderExpr = SqlUtil.stripOrderModifiers(param);
++        SqlValidatorUtil.checkComparability(this, orderExpr,
++            deriveType(scope, orderExpr), RelDataTypeComparability.ALL,
++            "WITHIN GROUP");
++      }
++    }
++    // In "ARRAY_AGG(x ORDER BY y)" and similar calls to STRING_AGG and
++    // GROUP_CONCAT, the ORDER BY list is an operand.
++    for (SqlNode param : aggCall.getOperandList()) {
++      if (param instanceof SqlNodeList) {
++        for (SqlNode orderItem : (SqlNodeList) param) {
++          final SqlNode orderExpr = SqlUtil.stripOrderModifiers(orderItem);
++          SqlValidatorUtil.checkComparability(this, orderExpr,
++              deriveType(scope, orderExpr), RelDataTypeComparability.ALL,
++              "ORDER BY");
++        }
++      }
++    }
++
+     // Because there are two forms of the PERCENTILE_CONT/PERCENTILE_DISC functions,
+     // they are distinguished by their operand count and then validated accordingly.
+     // For example, the standard single operand form requires group order while the
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+index f907f4ba1..7f514558c 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+@@ -28,6 +28,7 @@ import org.apache.calcite.prepare.CalciteCatalogReader;
+ import org.apache.calcite.prepare.Prepare;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
+@@ -103,6 +104,36 @@ public class SqlValidatorUtil {
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  /**
++   * Throws a validation error if an expression has a type whose values do not
++   * support the comparisons that a clause requires.
++   *
++   * <p>For example, {@code ORDER BY} requires
++   * {@link RelDataTypeComparability#ALL}, and {@code GROUP BY} requires
++   * {@link RelDataTypeComparability#UNORDERED}; neither allows an expression
++   * of type {@code VECTOR}, whose comparability is
++   * {@link RelDataTypeComparability#NONE}.
++   *
++   * <p>Only {@code VECTOR} types are checked, so that the validator continues
++   * to accept other types (such as user-defined structured types) whose
++   * comparability is {@link RelDataTypeComparability#NONE} in these clauses.
++   *
++   * @param validator Validator
++   * @param node      Expression, for the position of the error
++   * @param type      Type of the expression
++   * @param required  Comparability that the clause requires
++   * @param clause    Name of the clause, for the error message,
++   *                  e.g. "ORDER BY"
++   */
++  public static void checkComparability(SqlValidator validator, SqlNode node,
++      RelDataType type, RelDataTypeComparability required, String clause) {
++    if (SqlTypeUtil.isVector(type)
++        && type.getComparability().ordinal() < required.ordinal()) {
++      throw validator.newValidationError(node,
++          RESOURCE.typeNotComparableInClause(type.toString(), clause));
++    }
++  }
++
+   /**
+    * Converts a {@link SqlValidatorScope} into a {@link RelOptTable}. This is
+    * only possible if the scope represents an identifier, such as "sales.emp".
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+index 46dc3af5e..5d2a96da9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+@@ -828,6 +828,11 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+         // Returns early if types not equals and can not do type coercion.
+         return false;
+       }
++      if (SqlTypeUtil.isVector(sourceType) && !SqlTypeUtil.isVector(targetType)) {
++        // A vector is not implicitly converted to another type, such as a
++        // character string or an array; that requires an explicit CAST.
++        return false;
++      }
+     }
+     boolean coerced = false;
+     for (int i = 0; i < sourceFields.size(); i++) {
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 4f4a021c6..f0df58c29 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -427,6 +427,11 @@ public enum BuiltInMethod {
+   LIST_GET(List.class, "get", int.class),
+   LIST_TO_ARRAY(List.class, "toArray"),
+   LIST_TRANSFORM(SqlFunctions.class, "transform", List.class, Function1.class),
++  TO_VECTOR(SqlFunctions.class, "toVector", List.class, int.class,
++      Function1.class),
++  VECTOR_FROM_STRING(SqlFunctions.class, "vectorFromString", String.class,
++      int.class),
++  VECTOR_TO_STRING(SqlFunctions.class, "vectorToString", List.class),
+   ITERATOR_HAS_NEXT(Iterator.class, "hasNext"),
+   ITERATOR_NEXT(Iterator.class, "next"),
+   MATH_MAX(Math.class, "max", int.class, int.class),
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index 2e6e56fb6..77ba42f08 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -408,6 +408,12 @@ SelectByCannotWithGroupBy=SELECT BY cannot be used with GROUP BY
+ SelectByCannotWithOrderBy=SELECT BY cannot be used with ORDER BY
+ DescriptorMustBeIdentifier=The argument of DESCRIPTOR must be an identifier
+ MeasureAliasDuplicate=Duplicate name ''{0}'' in MATCH_RECOGNIZE MEASURE alias list
++InvalidVectorDimension=Dimension of VECTOR must be a positive integer, but was {0,number,#}
++InvalidVectorElementType=Element type of VECTOR must be REAL or TINYINT, but was ''{0}''
++VectorDimensionMismatch=Cannot convert a value with {0,number,#} elements to VECTOR of dimension {1,number,#}
++VectorElementNull=Elements of a VECTOR must not be NULL
++InvalidVectorString=Invalid VECTOR value ''{0}''; expected numbers separated by commas and enclosed in square brackets, such as ''[1.5, -2, 3]''
++TypeNotComparableInClause=Values of type ''{0}'' are not comparable, so they cannot be used in {1}
+ LambdaClosureNotAllowed=Lambda closure is not allowed in this conformance: reference to ''{0}'' from enclosing scope
+ DuplicateLambdaParameter=Duplicate lambda parameter ''{0}''
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+index 4c15a1476..8724b2c8c 100644
+--- a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
++++ b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+@@ -327,7 +327,7 @@ class CalciteRemoteDriverTest {
+     CalciteAssert.hr()
+         .with(CalciteRemoteDriverTest::getRemoteConnection)
+         .metaData(CalciteRemoteDriverTest::getTypeInfo)
+-        .returns(CalciteAssert.checkResultCount(is(49)));
++        .returns(CalciteAssert.checkResultCount(is(50)));
+   }
+ 
+   @Test void testRemoteTableTypes() {
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+index 0fe768c24..9f43ed030 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+@@ -512,6 +512,92 @@ class RelWriterTest {
+     assertThat(i, is(0));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>Tests {@link RelJson#toJson(Object)} and
++   * {@link RelJson#toType(RelDataTypeFactory, Object)} for a record type that
++   * contains {@code VECTOR} fields. */
++  @Test void testVectorTypeJson() {
++    int i = Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
++      final RelDataTypeFactory typeFactory = cluster.getTypeFactory();
++      final RelDataType vectorType =
++          typeFactory.createVectorType(
++              typeFactory.createSqlType(SqlTypeName.REAL), 3);
++      final RelDataType type = typeFactory.builder()
++          .add("v", vectorType)
++          .nullable(true)
++          .add("w",
++              typeFactory.createVectorType(
++                  typeFactory.createSqlType(SqlTypeName.TINYINT), 768))
++          .nullable(false)
++          .build();
++      final JsonBuilder jsonBuilder = new JsonBuilder();
++      final RelJson json = RelJson.create().withJsonBuilder(jsonBuilder);
++      final Object o = json.toJson(type);
++      assertThat(o, notNullValue());
++      final String s = jsonBuilder.toJsonString(o);
++      final String expectedJson = "{\n"
++          + "  \"fields\": [\n"
++          + "    {\n"
++          + "      \"type\": \"VECTOR\",\n"
++          + "      \"nullable\": true,\n"
++          + "      \"component\": {\n"
++          + "        \"type\": \"REAL\",\n"
++          + "        \"nullable\": false\n"
++          + "      },\n"
++          + "      \"dimension\": 3,\n"
++          + "      \"name\": \"v\"\n"
++          + "    },\n"
++          + "    {\n"
++          + "      \"type\": \"VECTOR\",\n"
++          + "      \"nullable\": false,\n"
++          + "      \"component\": {\n"
++          + "        \"type\": \"TINYINT\",\n"
++          + "        \"nullable\": false\n"
++          + "      },\n"
++          + "      \"dimension\": 768,\n"
++          + "      \"name\": \"w\"\n"
++          + "    }\n"
++          + "  ],\n"
++          + "  \"nullable\": false\n"
++          + "}";
++      assertThat(s, is(expectedJson));
++      final RelDataType type2 = json.toType(typeFactory, o);
++      assertThat(type2, is(type));
++      assertThat(type2.getFieldList().get(0).getType().getFullTypeString(),
++          is("VECTOR(3, REAL)"));
++      return 0;
++    });
++    assertThat(i, is(0));
++  }
++
++  /** Tests that a plan that casts to {@code VECTOR} survives a round trip
++   * through JSON. */
++  @Test void testVectorCastRoundTrip() {
++    final Function<RelBuilder, RelNode> relFn = b -> {
++      final RelDataTypeFactory typeFactory = b.getTypeFactory();
++      final RelDataType vectorType =
++          typeFactory.createTypeWithNullability(
++              typeFactory.createVectorType(
++                  typeFactory.createSqlType(SqlTypeName.REAL), 2),
++              true);
++      return b.scan("EMP")
++          .project(
++              b.getRexBuilder().makeCast(vectorType,
++                  b.call(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
++                      b.field("SAL"), b.field("COMM"))))
++          .build();
++    };
++    final String expected = ""
++        + "LogicalProject($f0=[CAST(ARRAY($5, $6)):VECTOR(2, REAL)])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    relFn(relFn)
++        .assertThatPlan(isLinux(expected))
++        .assertThatPlanRoundTrips();
++  }
++
+   /**
+    * Unit test for {@link org.apache.calcite.rel.externalize.RelJsonWriter} on
+    * a simple tree of relational expressions, consisting of a table and a
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 23c30f42b..d60c3259d 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -3302,6 +3302,59 @@ class RelToSqlConverterTest {
+         .withPostgresql().ok(expectedPostgresql);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>The Calcite dialect writes the {@code VECTOR} type with its element
++   * type; PostgreSQL writes the type of the pgvector extension; dialects
++   * that do not support vectors throw. */
++  @Test void testCastToVector() {
++    final String query = "select\n"
++        + "  cast(array[\"product_id\", \"product_class_id\"] as vector(2)) as v,\n"
++        + "  cast(cast('[1, 2, 3]' as varchar(20)) as vector(3)) as w\n"
++        + "from \"foodmart\".\"product\"";
++    // The constant vector "W" is reduced to a cast of an array of literals
++    final String expected = "SELECT"
++        + " CAST(ARRAY[\"product_id\", \"product_class_id\"] AS VECTOR(2, REAL)) AS \"V\","
++        + " CAST(ARRAY[1.0E0, 2.0E0, 3.0E0] AS VECTOR(3, REAL)) AS \"W\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    final String expectedPostgresql = "SELECT"
++        + " CAST(ARRAY[\"product_id\", \"product_class_id\"] AS VECTOR(2)) AS \"V\","
++        + " CAST(ARRAY[1.0E0, 2.0E0, 3.0E0] AS VECTOR(3)) AS \"W\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query)
++        .withRoundTrip().ok(expected)
++        .withPostgresql().ok(expectedPostgresql)
++        .withMysql().throws_("Dialect for MYSQL does not support type VECTOR(2, REAL)")
++        .withOracle().throws_("Dialect for ORACLE does not support type VECTOR(2, REAL)");
++
++    // pgvector's "vector" type has REAL elements; there is no TINYINT vector
++    final String query2 = "select cast(array[\"product_id\"] as vector(1, tinyint)) as v\n"
++        + "from \"foodmart\".\"product\"";
++    final String expected2 = "SELECT"
++        + " CAST(ARRAY[\"product_id\"] AS VECTOR(1, TINYINT)) AS \"V\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query2)
++        .withRoundTrip().ok(expected2)
++        .withPostgresql()
++        .throws_("Dialect for POSTGRESQL does not support type VECTOR(1, TINYINT)");
++  }
++
++  /** Tests casts from the {@code VECTOR} type in generated SQL. */
++  @Test void testCastFromVector() {
++    final String query = "select\n"
++        + "  cast(cast(array[\"product_id\"] as vector(1)) as real array) as a,\n"
++        + "  cast(cast(array[\"product_id\"] as vector(1)) as varchar(20)) as s\n"
++        + "from \"foodmart\".\"product\"";
++    final String expected = "SELECT"
++        + " CAST(CAST(ARRAY[\"product_id\"] AS VECTOR(1, REAL)) AS REAL ARRAY) AS \"A\","
++        + " CAST(CAST(ARRAY[\"product_id\"] AS VECTOR(1, REAL))"
++        + " AS VARCHAR(20) CHARACTER SET \"ISO-8859-1\") AS \"S\"\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).withRoundTrip().ok(expected);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-7056">[CALCITE-7056]
+    * Convert RelNode to Sql failed when the RelNode includes quantify operators</a>.
+diff --git a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeFactoryTest.java b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeFactoryTest.java
+index 68a34eb5b..f187b2562 100644
+--- a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeFactoryTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeFactoryTest.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql.type;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
+@@ -34,10 +35,12 @@ import java.util.Map;
+ import static org.hamcrest.CoreMatchers.instanceOf;
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.CoreMatchers.notNullValue;
++import static org.hamcrest.CoreMatchers.sameInstance;
+ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.Matchers.hasToString;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assertions.fail;
+ 
+@@ -410,6 +413,99 @@ class SqlTypeFactoryTest {
+     assertThat(unknownType2.getFullTypeString(), is("UNKNOWN NOT NULL"));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>. */
++  @Test void testCreateVectorType() {
++    final SqlTypeFixture f = new SqlTypeFixture();
++    final RelDataTypeFactory typeFactory = f.typeFactory;
++    final RelDataType real = typeFactory.createSqlType(SqlTypeName.REAL);
++    final RelDataType vector = typeFactory.createVectorType(real, 3);
++    assertThat(vector, instanceOf(VectorSqlType.class));
++    assertThat(vector.getSqlTypeName(), is(SqlTypeName.VECTOR));
++    assertThat(vector.getFamily(), is(SqlTypeFamily.VECTOR));
++    assertThat(vector, hasToString("VECTOR(3, REAL)"));
++    assertThat(vector.getFullTypeString(), is("VECTOR(3, REAL) NOT NULL"));
++    assertThat(((VectorSqlType) vector).getDimension(), is(3));
++    assertThat(vector.getPrecision(), is(3));
++    assertThat(vector.getComponentType(), is(real));
++    assertThat(vector.getComparability(), is(RelDataTypeComparability.NONE));
++    assertThat(vector.isNullable(), is(false));
++
++    // The nullability of the element type is ignored; elements are never null
++    final RelDataType vector2 =
++        typeFactory.createVectorType(
++            typeFactory.createTypeWithNullability(real, true), 3);
++    assertThat(vector2, sameInstance(vector));
++
++    // Nullability of the vector
++    final RelDataType nullableVector =
++        typeFactory.createTypeWithNullability(vector, true);
++    assertThat(nullableVector.isNullable(), is(true));
++    assertThat(nullableVector.getFullTypeString(), is("VECTOR(3, REAL)"));
++    assertThat(((VectorSqlType) nullableVector).getDimension(), is(3));
++    assertThat(typeFactory.createTypeWithNullability(nullableVector, false),
++        sameInstance(vector));
++    assertThat(typeFactory.enforceTypeWithNullability(vector, true),
++        sameInstance(nullableVector));
++
++    // The element type is normalized to a SQL type; a Java element type
++    // creates the same (canonical) vector type
++    final RelDataType javaFirst =
++        typeFactory.createVectorType(typeFactory.createJavaType(float.class),
++            4);
++    final RelDataType sqlSecond = typeFactory.createVectorType(real, 4);
++    assertThat(sqlSecond, sameInstance(javaFirst));
++    assertThat(javaFirst.getComponentType(), instanceOf(BasicSqlType.class));
++    assertThat(javaFirst.getComponentType(), sameInstance(real));
++
++    final RelDataType tinyintVector =
++        typeFactory.createVectorType(
++            typeFactory.createSqlType(SqlTypeName.TINYINT), 768);
++    assertThat(tinyintVector.getFullTypeString(),
++        is("VECTOR(768, TINYINT) NOT NULL"));
++
++    // Invalid element types and dimensions
++    assertThrows(IllegalArgumentException.class, () ->
++        typeFactory.createVectorType(f.sqlInt, 3));
++    assertThrows(IllegalArgumentException.class, () ->
++        typeFactory.createVectorType(f.sqlVarchar, 3));
++    assertThrows(IllegalArgumentException.class, () ->
++        typeFactory.createVectorType(real, 0));
++    assertThrows(AssertionError.class, () ->
++        typeFactory.createSqlType(SqlTypeName.VECTOR));
++  }
++
++  /** Tests {@link SqlTypeFactoryImpl#leastRestrictive} with VECTOR types. */
++  @Test void testLeastRestrictiveVector() {
++    final SqlTypeFixture f = new SqlTypeFixture();
++    final RelDataTypeFactory typeFactory = f.typeFactory;
++    final RelDataType real = typeFactory.createSqlType(SqlTypeName.REAL);
++    final RelDataType vector3 = typeFactory.createVectorType(real, 3);
++    final RelDataType vector3Nullable =
++        typeFactory.createTypeWithNullability(vector3, true);
++    final RelDataType vector4 = typeFactory.createVectorType(real, 4);
++    final RelDataType tinyintVector3 =
++        typeFactory.createVectorType(
++            typeFactory.createSqlType(SqlTypeName.TINYINT), 3);
++    final RelDataType realArray = typeFactory.createArrayType(real, -1);
++
++    assertThat(typeFactory.leastRestrictive(ImmutableList.of(vector3, vector3)),
++        is(vector3));
++    assertThat(
++        typeFactory.leastRestrictive(ImmutableList.of(vector3, vector3Nullable)),
++        is(vector3Nullable));
++    assertThat(typeFactory.leastRestrictive(ImmutableList.of(vector3, f.sqlNull)),
++        is(vector3Nullable));
++    // No common type for vectors of different element types or dimensions,
++    // nor for a vector and an array
++    assertNull(
++        typeFactory.leastRestrictive(ImmutableList.of(tinyintVector3, vector3)));
++    assertNull(typeFactory.leastRestrictive(ImmutableList.of(vector3, vector4)));
++    assertNull(typeFactory.leastRestrictive(ImmutableList.of(vector3, realArray)));
++    assertNull(typeFactory.leastRestrictive(ImmutableList.of(realArray, vector3)));
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5199">[CALCITE-5199]
+    * The leastRestrictiveStructuredType method should reserve the StructKind instead of
+diff --git a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
+index 1f08bd232..f70f6a27a 100644
+--- a/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/type/SqlTypeUtilTest.java
+@@ -20,8 +20,10 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.sql.SqlBasicTypeNameSpec;
+ import org.apache.calcite.sql.SqlCollectionTypeNameSpec;
++import org.apache.calcite.sql.SqlDataTypeSpec;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlRowTypeNameSpec;
++import org.apache.calcite.sql.SqlVectorTypeNameSpec;
+ import org.apache.calcite.util.TryThreadLocal;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -42,8 +44,10 @@ import static org.apache.calcite.sql.type.SqlTypeUtil.integerBound;
+ import static org.apache.calcite.sql.type.SqlTypeUtil.integerRangeContains;
+ import static org.apache.calcite.test.Matchers.isListOf;
+ 
++import static org.hamcrest.CoreMatchers.instanceOf;
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.hasToString;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ 
+ /**
+@@ -329,6 +333,105 @@ class SqlTypeUtilTest {
+         is(true));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>Tests which casts and assignments involving VECTOR are allowed. */
++  @Test void testVectorCastsAndAssignments() {
++    final RelDataTypeFactory typeFactory = f.typeFactory;
++    final RelDataType real = typeFactory.createSqlType(SqlTypeName.REAL);
++    final RelDataType tinyint = typeFactory.createSqlType(SqlTypeName.TINYINT);
++    final RelDataType vector3 = typeFactory.createVectorType(real, 3);
++    final RelDataType vector3Nullable =
++        typeFactory.createTypeWithNullability(vector3, true);
++    final RelDataType vector4 = typeFactory.createVectorType(real, 4);
++    final RelDataType tinyintVector3 = typeFactory.createVectorType(tinyint, 3);
++    final RelDataType realArray = typeFactory.createArrayType(real, -1);
++    final RelDataType varcharArray =
++        typeFactory.createArrayType(f.sqlVarchar, -1);
++    final SqlTypeCoercionRule cast = SqlTypeCoercionRule.instance();
++    final SqlTypeMappingRule assign = SqlTypeAssignmentRule.instance();
++
++    // Explicit casts
++    assertThat(SqlTypeUtil.canCastFrom(vector3, vector3Nullable, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(tinyintVector3, vector3, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, vector4, cast), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, realArray, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.arrayBigInt, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, varcharArray, cast), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.multisetBigInt, cast), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.sqlVarchar, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.sqlNull, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.sqlInt, cast), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.sqlAny, cast), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(realArray, vector3, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(f.arrayBigInt, vector3, cast), is(true));
++    assertThat(
++        SqlTypeUtil.canCastFrom(typeFactory.createArrayType(f.sqlBoolean, -1),
++            vector3, cast),
++        is(false));
++    assertThat(
++        SqlTypeUtil.canCastFrom(typeFactory.createArrayType(f.sqlVarchar, -1),
++            vector3, cast),
++        is(false));
++    assertThat(SqlTypeUtil.canCastFrom(f.sqlVarchar, vector3, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(f.sqlChar, vector3, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(f.sqlAny, vector3, cast), is(true));
++    assertThat(SqlTypeUtil.canCastFrom(f.sqlInt, vector3, cast), is(false));
++    assertThat(
++        SqlTypeUtil.canCastFrom(typeFactory.createSqlType(SqlTypeName.VARBINARY),
++            vector3, cast),
++        is(false));
++
++    // Assignments allow only vectors of the same dimension and element type
++    assertThat(SqlTypeUtil.canCastFrom(vector3, vector3Nullable, assign),
++        is(true));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, tinyintVector3, assign),
++        is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, vector4, assign), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, realArray, assign), is(false));
++    assertThat(SqlTypeUtil.canCastFrom(vector3, f.sqlVarchar, assign),
++        is(false));
++    assertThat(SqlTypeUtil.canCastFrom(realArray, vector3, assign), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, vector3Nullable), is(true));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, tinyintVector3), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, vector4), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, realArray), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(realArray, vector3), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, f.sqlVarchar), is(false));
++    assertThat(SqlTypeUtil.canAssignFrom(vector3, f.sqlNull), is(true));
++
++    // Vectors of the same dimension are compatible ("comparable" in the
++    // sense of SqlTypeUtil.isComparable) even though they cannot be
++    // compared using "="
++    assertThat(SqlTypeUtil.isComparable(vector3, tinyintVector3), is(true));
++    assertThat(SqlTypeUtil.isComparable(vector3, f.sqlNull), is(true));
++    assertThat(SqlTypeUtil.isComparable(vector3, vector4), is(false));
++    assertThat(SqlTypeUtil.isComparable(vector3, realArray), is(false));
++    assertThat(SqlTypeUtil.isComparable(realArray, vector3), is(false));
++    assertThat(SqlTypeUtil.isComparable(vector3, f.sqlVarchar), is(false));
++  }
++
++  /** Tests {@link SqlTypeUtil#convertTypeToSpec} for VECTOR types. */
++  @Test void testConvertVectorTypeToSpec() {
++    final RelDataTypeFactory typeFactory = f.typeFactory;
++    final RelDataType vector =
++        typeFactory.createVectorType(
++            typeFactory.createSqlType(SqlTypeName.TINYINT), 3);
++    final SqlDataTypeSpec spec = convertTypeToSpec(vector);
++    assertThat(spec.getTypeNameSpec(), instanceOf(SqlVectorTypeNameSpec.class));
++    final SqlVectorTypeNameSpec vectorSpec =
++        (SqlVectorTypeNameSpec) spec.getTypeNameSpec();
++    assertThat(vectorSpec.getDimension(), is(3));
++    assertThat(vectorSpec.getTypeName().getSimple(), is("VECTOR"));
++    assertThat(spec, hasToString("VECTOR(3, TINYINT)"));
++    assertThat(
++        SqlTypeUtil.asSqlType(vector,
++            SqlTypeUtil.NullabilityDisplay.DisplayNonNullability),
++        is("VECTOR(3, TINYINT) NOT NULL"));
++  }
++
+   private static void assertCanCast(RelDataType toType, RelDataType fromType) {
+     final SqlTypeCoercionRule defaultRules = SqlTypeCoercionRule.instance();
+     assertThat(
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+index c8e540dc3..cee3dfc58 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+@@ -160,6 +160,29 @@ class JdbcAdapterTest {
+         .returnsCount(14);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>The dialect of the database (HSQLDB) has no VECTOR type, so Calcite
++   * evaluates the expression that creates a vector, rather than pushing it
++   * down to the database; it still pushes down the filter. */
++  @Test void testVectorExpressionNotPushedDown() {
++    CalciteAssert.model(JdbcTest.SCOTT_MODEL)
++        .query("select empno, cast(array[sal, sal * 2] as vector(2)) as v\n"
++            + "from scott.emp\n"
++            + "where empno < 7600")
++        .explainContains("expr#12=[CAST($t11):VECTOR(2, REAL) NOT NULL]")
++        .explainContains("JdbcToEnumerableConverter\n"
++            + "    JdbcFilter(condition=[<(CAST($0):INTEGER NOT NULL, 7600)])\n"
++            + "      JdbcTableScan(table=[[SCOTT, EMP]])")
++        .enable(CalciteAssert.DB == CalciteAssert.DatabaseInstance.HSQLDB)
++        .returnsUnordered("EMPNO=7369; V=[800.0, 1600.0]",
++            "EMPNO=7499; V=[1600.0, 3200.0]",
++            "EMPNO=7521; V=[1250.0, 2500.0]",
++            "EMPNO=7566; V=[2975.0, 5950.0]");
++  }
++
+   @Test void testUnionPlan() {
+     CalciteAssert.model(FoodmartSchema.FOODMART_MODEL)
+         .query("select * from \"sales_fact_1997\"\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index d975c5a56..dc0954773 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -6565,6 +6565,113 @@ public class JdbcTest {
+         });
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>Binds a vector to a dynamic parameter, as an application does to pass
++   * the query vector of a nearest-neighbor search. The parameter has the
++   * vector type. Reading its value checks the number of elements, and
++   * converts each element (which may be a number of any Java type, or a
++   * string) to the element type. */
++  @Test void testVectorDynamicParameter() throws Exception {
++    CalciteAssert.hr()
++        .doWithConnection(connection -> {
++          final String sql = "select cast(? as vector(3)) as v,\n"
++              + "  cast(cast(? as vector(2, tinyint)) as varchar(20)) as w";
++          try (PreparedStatement p = connection.prepareStatement(sql)) {
++            final ParameterMetaData metaData = p.getParameterMetaData();
++            assertThat(metaData.getParameterType(1), is(Types.ARRAY));
++            assertThat(metaData.getParameterTypeName(1), is("VECTOR"));
++            assertThat(metaData.getPrecision(1), is(3));
++            assertThat(metaData.getPrecision(2), is(2));
++
++            p.setObject(1, Arrays.asList(1f, 2.5f, -3f));
++            p.setObject(2, Arrays.asList(1, 2));
++            try (ResultSet r = p.executeQuery()) {
++              assertThat(CalciteAssert.toString(r),
++                  is("V=[1.0, 2.5, -3.0]; W=[1, 2]\n"));
++            }
++
++            p.setObject(1, Arrays.asList(1, 2L, new BigDecimal("3.5")));
++            p.setObject(2, Arrays.asList(1.5d, "-7"));
++            try (ResultSet r = p.executeQuery()) {
++              assertThat(CalciteAssert.toString(r),
++                  is("V=[1.0, 2.0, 3.5]; W=[1, -7]\n"));
++            }
++
++            p.setNull(1, Types.ARRAY);
++            p.setObject(2, Arrays.asList(1, 2));
++            try (ResultSet r = p.executeQuery()) {
++              assertThat(CalciteAssert.toString(r), is("V=null; W=[1, 2]\n"));
++            }
++
++            // The cast is evaluated when the rows are fetched
++            p.setObject(1, Arrays.asList(1f, 2f));
++            assertThat(fetchError(p),
++                containsString("Cannot convert a value with 2 elements "
++                    + "to VECTOR of dimension 3"));
++
++            p.setObject(1, Arrays.asList(1f, null, 3f));
++            assertThat(fetchError(p),
++                containsString("Elements of a VECTOR must not be NULL"));
++
++            p.setObject(1, Arrays.asList(1f, 2f, 3f));
++            p.setObject(2, Arrays.asList(1, 1000));
++            assertThat(fetchError(p), containsString("out of range"));
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++
++          // Without a cast, the parameter gets the vector type from the
++          // context, and its value is still checked
++          final String sql2 = "select case when \"deptno\" = 10 then ?\n"
++              + "  else cast(array[0, 0, 0] as vector(3)) end as v\n"
++              + "from \"hr\".\"depts\"\n"
++              + "where \"deptno\" in (10, 30)\n"
++              + "order by \"deptno\"";
++          try (PreparedStatement p = connection.prepareStatement(sql2)) {
++            final ParameterMetaData metaData = p.getParameterMetaData();
++            assertThat(metaData.getParameterTypeName(1), is("VECTOR"));
++            assertThat(metaData.getPrecision(1), is(3));
++
++            p.setObject(1, Arrays.asList("1", 2, 3.5d));
++            try (ResultSet r = p.executeQuery()) {
++              assertThat(CalciteAssert.toString(r),
++                  is("V=[1.0, 2.0, 3.5]\nV=[0.0, 0.0, 0.0]\n"));
++            }
++
++            p.setNull(1, Types.ARRAY);
++            try (ResultSet r = p.executeQuery()) {
++              assertThat(CalciteAssert.toString(r),
++                  is("V=null\nV=[0.0, 0.0, 0.0]\n"));
++            }
++
++            p.setObject(1, Arrays.asList(1f, 2f));
++            assertThat(fetchError(p),
++                containsString("Cannot convert a value with 2 elements "
++                    + "to VECTOR of dimension 3"));
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++        });
++  }
++
++  /** Executes a statement, fetches its rows, and returns the messages of the
++   * exception (and its causes) that this throws. */
++  private static String fetchError(PreparedStatement p) {
++    try (ResultSet r = p.executeQuery()) {
++      final String rows = CalciteAssert.toString(r);
++      throw new AssertionError("expected an error, but got " + rows);
++    } catch (SQLException | RuntimeException e) {
++      final StringBuilder b = new StringBuilder();
++      for (Throwable t = e; t != null; t = t.getCause()) {
++        b.append(t.getMessage()).append('\n');
++      }
++      return b.toString();
++    }
++  }
++
+   /**
+    * Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-5048">[CALCITE-5048]
+    * Query with parameterized LIMIT and correlated sub-query throws AssertionError "not a
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 1ab392832..77af69f32 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -864,6 +864,280 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql("SELECT UUID '123e4567-e89b-12d3-a456-426655440000' UNION SELECT NULL").ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>. */
++  @Test void testVectorType() {
++    expr("cast(array[1, 2.5, 3] as vector(3))")
++        .columnType("VECTOR(3, REAL) NOT NULL");
++    expr("cast(array[1, 2, 3] as vector(3, real))")
++        .columnType("VECTOR(3, REAL) NOT NULL");
++    expr("cast(array[1, 2, 3] as vector(3, tinyint))")
++        .columnType("VECTOR(3, TINYINT) NOT NULL");
++    expr("cast('[1, 2, 3]' as vector(3))")
++        .columnType("VECTOR(3, REAL) NOT NULL");
++    expr("cast(null as vector(3))")
++        .columnType("VECTOR(3, REAL)");
++    expr("cast(cast(null as integer array) as vector(3))")
++        .columnType("VECTOR(3, REAL)");
++    expr("cast(array[1, null] as vector(2))")
++        .columnType("VECTOR(2, REAL) NOT NULL");
++
++    // Casts from a vector
++    final String v = "cast(array[1, 2] as vector(2))";
++    expr("cast(" + v + " as vector(2, tinyint))")
++        .columnType("VECTOR(2, TINYINT) NOT NULL");
++    expr("cast(" + v + " as real array)")
++        .columnType("REAL NOT NULL ARRAY NOT NULL");
++    expr("cast(" + v + " as double array)")
++        .columnType("DOUBLE NOT NULL ARRAY NOT NULL");
++    expr("cast(" + v + " as varchar)")
++        .columnType("VARCHAR NOT NULL");
++    expr("cast(" + v + " as char(10))")
++        .columnType("CHAR(10) NOT NULL");
++
++    // Vectors are compatible with vectors of the same dimension
++    expr("coalesce(cast(null as vector(2)), " + v + ")")
++        .columnType("VECTOR(2, REAL) NOT NULL");
++    expr("case when true then " + v + " else null end")
++        .columnType("VECTOR(2, REAL)");
++    sql("select " + v + " from emp union all select null from emp")
++        .type("RecordType(VECTOR(2, REAL) EXPR$0) NOT NULL");
++    expr("^coalesce(cast(null as vector(3)), " + v + ")^")
++        .fails("Illegal mixing of types in CASE or COALESCE statement");
++    expr("^case when true then cast(null as vector(3)) else " + v + " end^")
++        .fails("Illegal mixing of types in CASE or COALESCE statement");
++  }
++
++  /** Tests invalid {@code VECTOR} types and casts. */
++  @Test void testVectorTypeInvalid() {
++    expr("cast(array[1] as ^vector(0)^)")
++        .fails("Dimension of VECTOR must be a positive integer, but was 0");
++    expr("cast(array[1] as vector(1, ^double^))")
++        .fails("Element type of VECTOR must be REAL or TINYINT, but was 'DOUBLE'");
++    expr("cast(array[1] as vector(1, ^varchar(10)^))")
++        .fails("Element type of VECTOR must be REAL or TINYINT, but was 'VARCHAR\\(10\\)'");
++
++    // The number of elements of an array constructor or character literal
++    // is checked during validation
++    expr("cast(^array[1, 2]^ as vector(3))")
++        .fails("Cannot convert a value with 2 elements to VECTOR of dimension 3");
++    expr("cast(^'[1, 2, 3, 4]'^ as vector(3))")
++        .fails("Cannot convert a value with 4 elements to VECTOR of dimension 3");
++    expr("cast(^'1, 2, 3'^ as vector(3))")
++        .fails("Invalid VECTOR value '1, 2, 3'; expected numbers separated by "
++            + "commas and enclosed in square brackets, such as '\\[1.5, -2, 3\\]'");
++    expr("cast(^'[1, , 3]'^ as vector(3))")
++        .fails("Invalid VECTOR value .*");
++
++    final String v = "cast(array[1, 2] as vector(2))";
++    expr("^cast(" + v + " as vector(3))^")
++        .fails("Cast function cannot convert value of type VECTOR\\(2, REAL\\) NOT NULL "
++            + "to type VECTOR\\(3, REAL\\) NOT NULL");
++    expr("^cast(" + v + " as integer)^")
++        .fails("Cast function cannot convert value of type VECTOR\\(2, REAL\\) NOT NULL "
++            + "to type INTEGER NOT NULL");
++    expr("^cast(" + v + " as varbinary)^")
++        .fails("Cast function cannot convert value of type .* to type VARBINARY NOT NULL");
++    expr("^cast(" + v + " as variant)^")
++        .fails("Cast function cannot convert value of type .* to type VARIANT NOT NULL");
++    expr("^cast(1 as vector(1))^")
++        .fails("Cast function cannot convert value of type INTEGER NOT NULL "
++            + "to type VECTOR\\(1, REAL\\) NOT NULL");
++    expr("^cast(array['a'] as vector(1))^")
++        .fails("Cast function cannot convert value of type CHAR\\(1\\) NOT NULL ARRAY NOT NULL "
++            + "to type VECTOR\\(1, REAL\\) NOT NULL");
++    expr("^cast(multiset[1] as vector(1))^")
++        .fails("Cast function cannot convert value of type .* MULTISET NOT NULL "
++            + "to type VECTOR\\(1, REAL\\) NOT NULL");
++    expr("^cast(cast(1 as variant) as vector(1))^")
++        .fails("Cast function cannot convert value of type VARIANT NOT NULL "
++            + "to type VECTOR\\(1, REAL\\) NOT NULL");
++    // A vector converts only to an array of numbers
++    expr("^cast(" + v + " as boolean array)^")
++        .fails("Cast function cannot convert value of type .* "
++            + "to type BOOLEAN ARRAY NOT NULL");
++    expr("^cast(" + v + " as timestamp array)^")
++        .fails("Cast function cannot convert value of type .* "
++            + "to type TIMESTAMP\\(0\\) ARRAY NOT NULL");
++    expr("^cast(" + v + " as vector(2) array)^")
++        .fails("Cast function cannot convert value of type .* "
++            + "to type VECTOR\\(2, REAL\\) ARRAY NOT NULL");
++
++    // SAFE_CAST and TRY_CAST do not check the number of elements during
++    // validation; they return NULL at run time
++    expr("safe_cast('[1, 2]' as vector(3))")
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .columnType("VECTOR(3, REAL)");
++    expr("safe_cast(array[1, 2] as vector(3))")
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .columnType("VECTOR(3, REAL)");
++    expr("try_cast('junk' as vector(3))")
++        .withOperatorTable(operatorTableFor(SqlLibrary.MSSQL))
++        .columnType("VECTOR(3, REAL)");
++  }
++
++  /** Tests that values of type {@code VECTOR} are not comparable. */
++  @Test void testVectorNotComparable() {
++    final String v = "cast(array[1, 2] as vector(2))";
++    final String t = "(select " + v + " as v, deptno from emp) as t";
++    final String notComparable = "Values of type 'VECTOR\\(2, REAL\\)' are not "
++        + "comparable, so they cannot be used in ";
++    sql("select * from " + t + " where ^v = v^")
++        .fails("(?s)Cannot apply '=' to arguments of type "
++            + "'<VECTOR\\(2, REAL\\)> = <VECTOR\\(2, REAL\\)>'.*");
++    sql("select * from " + t + " where ^v < v^")
++        .fails("(?s)Cannot apply '<' to arguments of type .*");
++    sql("select * from " + t + " where ^v <> " + v + "^")
++        .fails("(?s)Cannot apply '<>' to arguments of type .*");
++    sql("select * from " + t + " where ^v is distinct from v^")
++        .fails("(?s)Cannot apply 'IS DISTINCT FROM' to arguments of type .*");
++    // NULLIF(a, b) is rewritten to CASE WHEN a = b ...
++    sql("select ^nullif(v, v)^ from " + t)
++        .fails("(?s)Cannot apply '=' to arguments of type .*");
++    sql("select ^max(v)^ from " + t)
++        .fails("(?s)Cannot apply 'MAX' to arguments of type 'MAX\\(<VECTOR\\(2, REAL\\)>\\)'.*");
++    sql("select * from " + t + " order by ^v^")
++        .fails(notComparable + "ORDER BY");
++    sql("select * from " + t + " order by ^v^ desc nulls first")
++        .fails(notComparable + "ORDER BY");
++    sql("select * from " + t + " order by deptno, ^1^")
++        .fails(notComparable + "ORDER BY");
++    sql("select v as w from " + t + " order by ^w^")
++        .fails(notComparable + "ORDER BY");
++    sql("select v, count(*) from " + t + " group by ^v^")
++        .fails(notComparable + "GROUP BY");
++    sql("select count(*) from " + t + " group by rollup(deptno, ^v^)")
++        .fails(notComparable + "GROUP BY");
++    sql("select count(*) from " + t + " group by grouping sets ((deptno, ^v^))")
++        .fails(notComparable + "GROUP BY");
++    sql("select distinct deptno, ^v^ from " + t)
++        .fails(notComparable + "SELECT DISTINCT");
++    sql("^select v from " + t + " union select v from " + t + "^")
++        .fails(notComparable + "UNION");
++    sql("^select v from " + t + " intersect select v from " + t + "^")
++        .fails(notComparable + "INTERSECT");
++    sql("^select v from " + t + " except all select v from " + t + "^")
++        .fails(notComparable + "EXCEPT ALL");
++    sql("select row_number() over (order by ^v^) from " + t)
++        .fails(notComparable + "ORDER BY");
++    sql("select row_number() over (order by deptno, ^v^ desc nulls last) from " + t)
++        .fails(notComparable + "ORDER BY");
++    sql("select count(*) over (partition by ^v^) from " + t)
++        .fails(notComparable + "PARTITION BY");
++    sql("select * from " + t + " join " + t.replace(" t", " t2") + " using (^v^)")
++        .fails(notComparable + "USING");
++    sql("select * from " + t + " ^natural^ join " + t.replace(" t", " t2"))
++        .fails(notComparable + "NATURAL JOIN");
++    sql("select count(distinct ^v^) from " + t)
++        .fails(notComparable + "DISTINCT");
++    sql("select sum(deptno) within distinct (^v^) from " + t)
++        .fails(notComparable + "WITHIN DISTINCT");
++    sql("select listagg(cast(v as varchar), ',') within group (order by ^v^ desc)\n"
++        + "from " + t)
++        .fails(notComparable + "WITHIN GROUP");
++    sql("select * from " + t + " where ^v^ in (v, v)")
++        .fails(notComparable + "IN");
++    sql("select * from " + t + " where ^v^ not in (v, v)")
++        .fails(notComparable + "NOT IN");
++    sql("select * from " + t + " where (deptno, ^v^) in\n"
++        + "(select deptno, v from " + t.replace(" t", " t2") + ")")
++        .fails(notComparable + "IN");
++    sql("select * from " + t + " where ^v between v and v^")
++        .fails("(?s)Cannot apply 'BETWEEN ASYMMETRIC' to arguments of type .*");
++    sql("select * from " + t + " where ^v^ = some (v, v)")
++        .fails(notComparable + "= SOME");
++    sql("select * from " + t + " where ^v^ <> all\n"
++        + "(select v from " + t.replace(" t", " t2") + ")")
++        .fails(notComparable + "<> ALL");
++    // A simple CASE is rewritten to CASE WHEN v = v ...
++    sql("select ^case v when v then 1 else 0 end^ from " + t)
++        .fails("(?s)Cannot apply '=' to arguments of type .*");
++
++    // Aggregate functions whose argument or ORDER BY is a vector
++    sql("select arg_min(v, deptno) from " + t).ok();
++    sql("select array_agg(deptno order by ^v^) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .fails(notComparable + "ORDER BY");
++    sql("select string_agg(cast(deptno as varchar), ',' order by ^v^ desc)\n"
++        + "from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.POSTGRESQL))
++        .fails(notComparable + "ORDER BY");
++    sql("select group_concat(deptno order by ^v^ separator ';') from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.MYSQL))
++        .fails(notComparable + "ORDER BY");
++    sql("select array_agg(v order by deptno) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .ok();
++
++    // MODE and APPROX_COUNT_DISTINCT compare the values of their argument
++    sql("select mode(^v^) from " + t)
++        .fails(notComparable + "MODE");
++    sql("select approx_count_distinct(^v^) from " + t)
++        .fails(notComparable + "APPROX_COUNT_DISTINCT");
++    sql("select approx_count_distinct(deptno, ^v^) from " + t)
++        .fails(notComparable + "APPROX_COUNT_DISTINCT");
++    sql("select mode(deptno), approx_count_distinct(deptno) from " + t).ok();
++
++    // GREATEST and LEAST compare their arguments
++    sql("select greatest(^v^, v) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .fails(notComparable + "GREATEST");
++    sql("select least(^v^, v) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .fails(notComparable + "LEAST");
++    sql("select greatest(^v^, v) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.POSTGRESQL))
++        .fails(notComparable + "GREATEST");
++    sql("select greatest(deptno, 1) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.BIG_QUERY))
++        .ok();
++
++    // DECODE compares its first argument with each search value, but not
++    // with the results
++    sql("select decode(^v^, v, 1) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.ORACLE))
++        .fails(notComparable + "DECODE");
++    sql("select decode(deptno, 10, v, ^v^, v) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.ORACLE))
++        .fails(notComparable + "DECODE");
++    sql("select decode(deptno, 10, v, 20, v, v) from " + t)
++        .withOperatorTable(operatorTableFor(SqlLibrary.ORACLE))
++        .ok();
++
++    // MATCH_RECOGNIZE partitions and orders rows
++    final String t3 = "with t3 as (select " + v + " as v, deptno, empno from emp)\n"
++        + "select * from t3";
++    sql(t3 + " match_recognize (\n"
++        + "  order by ^v^\n"
++        + "  measures a.empno as x\n"
++        + "  pattern (a)\n"
++        + "  define a as true)")
++        .fails(notComparable + "ORDER BY");
++    sql(t3 + " match_recognize (\n"
++        + "  partition by ^v^\n"
++        + "  order by empno\n"
++        + "  measures a.empno as x\n"
++        + "  pattern (a)\n"
++        + "  define a as true)")
++        .fails(notComparable + "PARTITION BY");
++
++    // Operations that do not compare vectors are valid
++    sql("select v from " + t + " union all select v from " + t).ok();
++    sql("select distinct on (deptno) v from " + t + " order by deptno")
++        .withConformance(SqlConformanceEnum.LENIENT).ok();
++    sql("select deptno, count(v) from " + t + " group by deptno").ok();
++    sql("select v is null, v is not null from " + t).ok();
++    sql("select * from " + t + " order by deptno").ok();
++
++    // The checks apply only to VECTOR. The validator still accepts other
++    // types whose comparability is NONE, such as the structured type of
++    // HOME_ADDRESS.
++    sql("select home_address from emp_address order by home_address").ok();
++    sql("select home_address, count(*) from emp_address group by home_address")
++        .ok();
++  }
++
+   @Test void testConcatWithCharset() {
+     sql("_UTF16'a'||_UTF16'b'||_UTF16'c'")
+         .assertCharset(isCharset("UTF-16LE"));
+diff --git a/core/src/test/resources/sql/vector.iq b/core/src/test/resources/sql/vector.iq
+new file mode 100644
+index 000000000..cb0afee27
+--- /dev/null
++++ b/core/src/test/resources/sql/vector.iq
+@@ -0,0 +1,293 @@
++# vector.iq - VECTOR type
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to you under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++!use scott
++!set outputformat mysql
++
++# Cast an ARRAY to a VECTOR. The default element type is REAL.
++SELECT CAST(ARRAY[1, 2.5, -3] AS VECTOR(3)) AS v;
+++------------------+
++| V                |
+++------------------+
++| [1.0, 2.5, -3.0] |
+++------------------+
++(1 row)
++
++!ok
++
++SELECT CAST(ARRAY[1, 2, 3] AS VECTOR(3, TINYINT)) AS v;
+++-----------+
++| V         |
+++-----------+
++| [1, 2, 3] |
+++-----------+
++(1 row)
++
++!ok
++
++# The dimension is the column size
++SELECT CAST(ARRAY[1, 2, 3] AS VECTOR(3)) AS v;
++V VECTOR(3) NOT NULL
++!type
++
++# Cast a character string to a VECTOR
++SELECT CAST('[1.5, -2, 3e2]' AS VECTOR(3)) AS v;
+++--------------------+
++| V                  |
+++--------------------+
++| [1.5, -2.0, 300.0] |
+++--------------------+
++(1 row)
++
++!ok
++
++SELECT CAST(' [ 1 , 2 , 3 ] ' AS VECTOR(3, TINYINT)) AS v;
+++-----------+
++| V         |
+++-----------+
++| [1, 2, 3] |
+++-----------+
++(1 row)
++
++!ok
++
++# Cast a VECTOR to a character string
++SELECT CAST(CAST(ARRAY[1.5, -2, 300] AS VECTOR(3)) AS VARCHAR) AS s;
+++--------------------+
++| S                  |
+++--------------------+
++| [1.5, -2.0, 300.0] |
+++--------------------+
++(1 row)
++
++!ok
++
++SELECT CAST(CAST('[1, 2, 3]' AS VECTOR(3, TINYINT)) AS VARCHAR(20)) AS s;
+++-----------+
++| S         |
+++-----------+
++| [1, 2, 3] |
+++-----------+
++(1 row)
++
++!ok
++
++# Cast a VECTOR to an ARRAY
++SELECT CAST(CAST(ARRAY[1, 2] AS VECTOR(2)) AS DOUBLE ARRAY) AS a;
+++------------+
++| A          |
+++------------+
++| [1.0, 2.0] |
+++------------+
++(1 row)
++
++!ok
++
++SELECT CARDINALITY(CAST(CAST(ARRAY[1, 2] AS VECTOR(2)) AS REAL ARRAY)) AS c;
+++---+
++| C |
+++---+
++| 2 |
+++---+
++(1 row)
++
++!ok
++
++# Cast a VECTOR to a VECTOR with a different element type
++SELECT CAST(CAST(ARRAY[1.25, 2.75] AS VECTOR(2)) AS VECTOR(2, TINYINT)) AS v;
+++--------+
++| V      |
+++--------+
++| [1, 2] |
+++--------+
++(1 row)
++
++!ok
++
++# A NULL vector
++SELECT CAST(NULL AS VECTOR(3)) AS v;
+++---+
++| V |
+++---+
++|   |
+++---+
++(1 row)
++
++!ok
++
++# Vectors in a relation
++WITH t (id, v) AS (
++  VALUES (1, CAST(ARRAY[1, 2, 3] AS VECTOR(3))),
++    (2, CAST('[4, 5, 6]' AS VECTOR(3))),
++    (3, NULL))
++SELECT id, v, v IS NULL AS n
++FROM t
++ORDER BY id;
+++----+-----------------+-------+
++| ID | V               | N     |
+++----+-----------------+-------+
++|  1 | [1.0, 2.0, 3.0] | false |
++|  2 | [4.0, 5.0, 6.0] | false |
++|  3 |                 | true  |
+++----+-----------------+-------+
++(3 rows)
++
++!ok
++
++# Vectors are compatible with vectors of the same dimension in COALESCE,
++# CASE and UNION ALL
++WITH t (id, v) AS (
++  VALUES (1, CAST(ARRAY[1, 2, 3] AS VECTOR(3))),
++    (2, NULL))
++SELECT id, COALESCE(v, CAST('[0, 0, 0]' AS VECTOR(3))) AS v,
++  CASE WHEN id = 1 THEN NULL ELSE v END AS v2
++FROM t
++UNION ALL
++SELECT 3, CAST('[7, 8, 9]' AS VECTOR(3)), NULL;
+++----+-----------------+----+
++| ID | V               | V2 |
+++----+-----------------+----+
++|  1 | [1.0, 2.0, 3.0] |    |
++|  2 | [0.0, 0.0, 0.0] |    |
++|  3 | [7.0, 8.0, 9.0] |    |
+++----+-----------------+----+
++(3 rows)
++
++!ok
++
++# Vectors with different element types have no common type; use CAST
++SELECT COALESCE(CAST(NULL AS VECTOR(2, TINYINT)), CAST(ARRAY[1.5, 2.5] AS VECTOR(2))) AS v;
++java.sql.SQLException: Error while executing SQL "SELECT COALESCE(CAST(NULL AS VECTOR(2, TINYINT)), CAST(ARRAY[1.5, 2.5] AS VECTOR(2))) AS v": From line 1, column 8 to line 1, column 85: Illegal mixing of types in CASE or COALESCE statement
++!error
++
++SELECT CAST(ARRAY[1, 2] AS VECTOR(2, TINYINT)) AS v UNION ALL SELECT CAST(ARRAY[1.5, 2.5] AS VECTOR(2));
++java.sql.SQLException: Error while executing SQL "SELECT CAST(ARRAY[1, 2] AS VECTOR(2, TINYINT)) AS v UNION ALL SELECT CAST(ARRAY[1.5, 2.5] AS VECTOR(2))": From line 1, column 8 to line 1, column 51: Type mismatch in column 1 of UNION ALL
++!error
++
++SELECT CAST(CAST(ARRAY[1, 2] AS VECTOR(2, TINYINT)) AS VECTOR(2)) AS v UNION ALL SELECT CAST(ARRAY[1.5, 2.5] AS VECTOR(2));
+++------------+
++| V          |
+++------------+
++| [1.0, 2.0] |
++| [1.5, 2.5] |
+++------------+
++(2 rows)
++
++!ok
++
++# COUNT accepts a vector argument
++WITH t (v) AS (
++  VALUES (CAST(ARRAY[1, 2] AS VECTOR(2))), (NULL))
++SELECT COUNT(*) AS c, COUNT(v) AS cv
++FROM t;
+++---+----+
++| C | CV |
+++---+----+
++| 2 |  1 |
+++---+----+
++(1 row)
++
++!ok
++
++# The plan casts an array constructor to the vector type
++SELECT CAST(ARRAY[1, 2] AS VECTOR(2)) AS v FROM (VALUES 1);
+++------------+
++| V          |
+++------------+
++| [1.0, 2.0] |
+++------------+
++(1 row)
++
++!ok
++EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[2], expr#3=[ARRAY($t1, $t2)], expr#4=[CAST($t3):VECTOR(2, REAL) NOT NULL], V=[$t4])
++  EnumerableValues(tuples=[[{ 1 }]])
++!plan
++
++# Run-time errors: wrong number of elements, a NULL element,
++# a malformed string, an element out of range
++SELECT CAST(CAST(ARRAY[1, 2, 3] AS INTEGER ARRAY) AS VECTOR(2));
++org.apache.calcite.runtime.CalciteException: Cannot convert a value with 3 elements to VECTOR of dimension 2
++!error
++
++SELECT CAST(ARRAY[1, NULL] AS VECTOR(2));
++org.apache.calcite.runtime.CalciteException: Elements of a VECTOR must not be NULL
++!error
++
++SELECT CAST(x AS VECTOR(2)) FROM (VALUES ('[1, 2')) AS t (x);
++org.apache.calcite.runtime.CalciteException: Invalid VECTOR value '[1, 2'; expected numbers separated by commas and enclosed in square brackets, such as '[1.5, -2, 3]'
++!error
++
++SELECT CAST(x AS VECTOR(2)) FROM (VALUES ('[1, 2, 3]')) AS t (x);
++org.apache.calcite.runtime.CalciteException: Cannot convert a value with 3 elements to VECTOR of dimension 2
++!error
++
++SELECT CAST(x AS VECTOR(2, TINYINT)) FROM (VALUES ('[1, 1000]')) AS t (x);
++java.lang.NumberFormatException: Value out of range. Value:"1000" Radix:10
++!error
++
++SELECT CAST(x AS VECTOR(2, TINYINT)) FROM (VALUES (ARRAY[1, 1000])) AS t (x);
++java.lang.ArithmeticException: Value 1000 out of range
++!error
++
++# Validation errors: wrong number of elements in an array constructor or
++# character literal; vectors of different dimensions
++SELECT CAST(ARRAY[1, 2] AS VECTOR(3));
++java.sql.SQLException: Error while executing SQL "SELECT CAST(ARRAY[1, 2] AS VECTOR(3))": From line 1, column 13 to line 1, column 23: Cannot convert a value with 2 elements to VECTOR of dimension 3
++!error
++
++SELECT CAST('[1, 2]' AS VECTOR(3));
++java.sql.SQLException: Error while executing SQL "SELECT CAST('[1, 2]' AS VECTOR(3))": From line 1, column 13 to line 1, column 20: Cannot convert a value with 2 elements to VECTOR of dimension 3
++!error
++
++SELECT CAST(CAST(ARRAY[1, 2] AS VECTOR(2)) AS VECTOR(3));
++java.sql.SQLException: Error while executing SQL "SELECT CAST(CAST(ARRAY[1, 2] AS VECTOR(2)) AS VECTOR(3))": From line 1, column 8 to line 1, column 56: Cast function cannot convert value of type VECTOR(2, REAL) NOT NULL to type VECTOR(3, REAL) NOT NULL
++!error
++
++# Vectors are not comparable
++SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) WHERE v = v;
++java.sql.SQLException: Error while executing SQL "SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) WHERE v = v": From line 1, column 70 to line 1, column 74: Cannot apply '=' to arguments of type '<VECTOR(2, REAL)> = <VECTOR(2, REAL)>'. Supported form(s): '<COMPARABLE_TYPE> = <COMPARABLE_TYPE>'
++!error
++
++SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) ORDER BY v;
++java.sql.SQLException: Error while executing SQL "SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) ORDER BY v": At line 1, column 73: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in ORDER BY
++!error
++
++SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) ORDER BY 1;
++java.sql.SQLException: Error while executing SQL "SELECT * FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) ORDER BY 1": At line 1, column 73: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in ORDER BY
++!error
++
++SELECT v, COUNT(*) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) GROUP BY v;
++java.sql.SQLException: Error while executing SQL "SELECT v, COUNT(*) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v) GROUP BY v": At line 1, column 83: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in GROUP BY
++!error
++
++SELECT DISTINCT v FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v);
++java.sql.SQLException: Error while executing SQL "SELECT DISTINCT v FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v)": At line 1, column 17: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in SELECT DISTINCT
++!error
++
++SELECT CAST(ARRAY[1, 2] AS VECTOR(2)) UNION SELECT CAST(ARRAY[3, 4] AS VECTOR(2));
++java.sql.SQLException: Error while executing SQL "SELECT CAST(ARRAY[1, 2] AS VECTOR(2)) UNION SELECT CAST(ARRAY[3, 4] AS VECTOR(2))": From line 1, column 1 to line 1, column 81: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in UNION
++!error
++
++SELECT MAX(v) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v);
++java.sql.SQLException: Error while executing SQL "SELECT MAX(v) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v)": From line 1, column 8 to line 1, column 13: Cannot apply 'MAX' to arguments of type 'MAX(<VECTOR(2, REAL)>)'. Supported form(s): 'MAX(<COMPARABLE_TYPE>)'
++!error
++
++SELECT ROW_NUMBER() OVER (ORDER BY v) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v);
++java.sql.SQLException: Error while executing SQL "SELECT ROW_NUMBER() OVER (ORDER BY v) FROM (VALUES CAST(ARRAY[1, 2] AS VECTOR(2))) AS t (v)": At line 1, column 36: Values of type 'VECTOR(2, REAL)' are not comparable, so they cannot be used in ORDER BY
++!error
++
++# End vector.iq
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerTest.java b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+index fac061daf..e55d6119f 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+@@ -43,12 +43,15 @@ import org.junit.jupiter.api.Test;
+ import java.math.BigDecimal;
+ import java.sql.Connection;
+ import java.sql.DriverManager;
++import java.sql.ParameterMetaData;
+ import java.sql.PreparedStatement;
+ import java.sql.ResultSet;
+ import java.sql.SQLException;
+ import java.sql.Statement;
+ import java.sql.Struct;
++import java.sql.Types;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.List;
+ 
+ import static org.apache.calcite.test.Matchers.isLinux;
+@@ -150,6 +153,87 @@ class ServerTest {
+     }
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>.
++   *
++   * <p>A dynamic parameter whose value goes into a {@code VECTOR} column has
++   * the type of the column. When the parameter is read, the number of
++   * elements of its value is checked, and each element is converted. */
++  @Test void testVectorDynamicParameter() throws Exception {
++    try (Connection c = connect();
++         Statement s = c.createStatement()) {
++      s.execute("create table tvec (id int not null, v vector(3))");
++      try (PreparedStatement p =
++               c.prepareStatement("insert into tvec values (?, ?)")) {
++        final ParameterMetaData metaData = p.getParameterMetaData();
++        assertThat(metaData.getParameterType(2), is(Types.ARRAY));
++        assertThat(metaData.getParameterTypeName(2), is("VECTOR"));
++        assertThat(metaData.getPrecision(2), is(3));
++
++        // Correct bindings: floats, integers, doubles and strings
++        p.setInt(1, 1);
++        p.setObject(2, Arrays.asList(1f, 2.5f, -3f));
++        assertThat(p.executeUpdate(), is(1));
++        p.setInt(1, 2);
++        p.setObject(2, Arrays.asList(1, 2L, 3.5d));
++        assertThat(p.executeUpdate(), is(1));
++        p.setInt(1, 3);
++        p.setObject(2, Arrays.asList("4", "5", "6.5"));
++        assertThat(p.executeUpdate(), is(1));
++        p.setInt(1, 4);
++        p.setNull(2, Types.ARRAY);
++        assertThat(p.executeUpdate(), is(1));
++
++        // Wrong number of elements, and a null element
++        p.setInt(1, 5);
++        p.setObject(2, Arrays.asList(1.0d, 2.0d));
++        SQLException e = assertThrows(SQLException.class, p::executeUpdate);
++        assertThat(messages(e),
++            containsString("Cannot convert a value with 2 elements "
++                + "to VECTOR of dimension 3"));
++        p.setObject(2, Arrays.asList(1f, null, 3f));
++        e = assertThrows(SQLException.class, p::executeUpdate);
++        assertThat(messages(e),
++            containsString("Elements of a VECTOR must not be NULL"));
++      }
++
++      try (PreparedStatement p =
++               c.prepareStatement("update tvec set v = ? where id = 2")) {
++        p.setObject(1, Arrays.asList("1", "2", "3", "4"));
++        SQLException e = assertThrows(SQLException.class, p::executeUpdate);
++        assertThat(messages(e),
++            containsString("Cannot convert a value with 4 elements "
++                + "to VECTOR of dimension 3"));
++        p.setObject(1, Arrays.asList("7", "8", "9"));
++        assertThat(p.executeUpdate(), is(1));
++      }
++
++      try (ResultSet r =
++               s.executeQuery("select id, cast(v as varchar(30)) from tvec "
++                   + "order by id")) {
++        final StringBuilder b = new StringBuilder();
++        while (r.next()) {
++          b.append(r.getInt(1)).append(':').append(r.getString(2)).append('\n');
++        }
++        assertThat(b.toString(),
++            is("1:[1.0, 2.5, -3.0]\n"
++                + "2:[7.0, 8.0, 9.0]\n"
++                + "3:[4.0, 5.0, 6.5]\n"
++                + "4:null\n"));
++      }
++    }
++  }
++
++  /** Returns the messages of an exception and its causes. */
++  private static String messages(Throwable e) {
++    final StringBuilder b = new StringBuilder();
++    for (Throwable t = e; t != null; t = t.getCause()) {
++      b.append(t.getMessage()).append('\n');
++    }
++    return b.toString();
++  }
++
+   @Test void testUpdateDuplicateRows() throws Exception {
+     try (Connection c = connect();
+          Statement s = c.createStatement()) {
+diff --git a/server/src/test/resources/sql/table.iq b/server/src/test/resources/sql/table.iq
+index b40f7b0be..6d49c644e 100755
+--- a/server/src/test/resources/sql/table.iq
++++ b/server/src/test/resources/sql/table.iq
+@@ -464,4 +464,153 @@ select * from tdef1 order by i;
+ 
+ !ok
+ 
++# A table with a VECTOR column
++create table tvec (id int not null, v vector(3), w vector(2, tinyint) not null);
++(0 rows modified)
++
++!update
++
++select * from tvec;
++ID INTEGER(10) NOT NULL
++V VECTOR(3)
++W VECTOR(2) NOT NULL
++!type
++
++insert into tvec values (1, cast(array[1, 2, 3] as vector(3)), cast('[1, 2]' as vector(2, tinyint)));
++(1 row modified)
++
++!update
++
++# An ARRAY or a character string is implicitly cast to the column's VECTOR type
++insert into tvec values (2, array[4.5, 5, 6], '[3, 4]'), (3, '[7, 8, 9]', array[5, 6]);
++(2 rows modified)
++
++!update
++
++insert into tvec values (4, null, array[7, 8]);
++(1 row modified)
++
++!update
++
++select * from tvec;
+++----+-----------------+--------+
++| ID | V               | W      |
+++----+-----------------+--------+
++|  1 | [1.0, 2.0, 3.0] | [1, 2] |
++|  2 | [4.5, 5.0, 6.0] | [3, 4] |
++|  3 | [7.0, 8.0, 9.0] | [5, 6] |
++|  4 |                 | [7, 8] |
+++----+-----------------+--------+
++(4 rows)
++
++!ok
++
++# The number of elements must match the dimension
++insert into tvec values (5, array[1, 2], array[1, 2]);
++java.sql.SQLException: Error while executing SQL "insert into tvec values (5, array[1, 2], array[1, 2])": Cannot convert a value with 2 elements to VECTOR of dimension 3
++!error
++
++# A VECTOR value of a different dimension cannot be assigned
++insert into tvec select id + 10, w, w from tvec;
++java.sql.SQLException: Error while executing SQL "insert into tvec select id + 10, w, w from tvec": At line 1, column 34: Cannot assign to target field 'V' of type VECTOR(3, REAL) from source field 'W' of type VECTOR(2, TINYINT)
++!error
++
++update tvec set v = '[0.5, 1, 2]' where id = 4;
++(1 row modified)
++
++!update
++
++select id, cast(v as varchar(30)) as s from tvec where id = 4;
+++----+-----------------+
++| ID | S               |
+++----+-----------------+
++|  4 | [0.5, 1.0, 2.0] |
+++----+-----------------+
++(1 row)
++
++!ok
++
++# A VECTOR value is converted to the element type of the target column
++create table tvec2 (v vector(2));
++(0 rows modified)
++
++!update
++
++insert into tvec2 select w from tvec where id = 1;
++(1 row modified)
++
++!update
++
++select v, cast(v as varchar(20)) as s from tvec2;
+++------------+------------+
++| V          | S          |
+++------------+------------+
++| [1.0, 2.0] | [1.0, 2.0] |
+++------------+------------+
++(1 row)
++
++!ok
++
++drop table tvec2;
++(0 rows modified)
++
++!update
++
++# A vector is not implicitly converted to a character string or an array
++create table tother (id int, s varchar(5), a integer array, b boolean array);
++(0 rows modified)
++
++!update
++
++insert into tother (id, s) values (1, cast('[1, 2, 3]' as vector(3)));
++java.sql.SQLException: Error while executing SQL "insert into tother (id, s) values (1, cast('[1, 2, 3]' as vector(3)))": At line 1, column 25: Cannot assign to target field 'S' of type VARCHAR(5) from source field 'EXPR$1' of type VECTOR(3, REAL)
++!error
++
++insert into tother (id, a) values (2, cast('[1.5, 2, 3]' as vector(3)));
++java.sql.SQLException: Error while executing SQL "insert into tother (id, a) values (2, cast('[1.5, 2, 3]' as vector(3)))": At line 1, column 25: Cannot assign to target field 'A' of type INTEGER ARRAY from source field 'EXPR$1' of type VECTOR(3, REAL)
++!error
++
++insert into tother (id, b) values (3, cast('[1.5, 2, 3]' as vector(3)));
++java.sql.SQLException: Error while executing SQL "insert into tother (id, b) values (3, cast('[1.5, 2, 3]' as vector(3)))": At line 1, column 25: Cannot assign to target field 'B' of type BOOLEAN ARRAY from source field 'EXPR$1' of type VECTOR(3, REAL)
++!error
++
++insert into tother (id, s) select id, v from tvec;
++java.sql.SQLException: Error while executing SQL "insert into tother (id, s) select id, v from tvec": At line 1, column 25: Cannot assign to target field 'S' of type VARCHAR(5) from source field 'V' of type VECTOR(3, REAL)
++!error
++
++insert into tother (id, s) values (4, 'x');
++(1 row modified)
++
++!update
++
++update tother set s = (select v from tvec where id = 1);
++java.sql.SQLException: Error while executing SQL "update tother set s = (select v from tvec where id = 1)": From line 1, column 23 to line 1, column 55: Cannot assign to target field 'S' of type VARCHAR(5) from source field 'EXPR$0' of type VECTOR(3, REAL)
++!error
++
++# With an explicit CAST, a vector converts to a character string or an array
++insert into tother (id, s, a) select id, cast(v as varchar(5)), cast(v as integer array) from tvec where id = 1;
++(1 row modified)
++
++!update
++
++select id, s, a from tother where id = 1;
+++----+-------+-----------+
++| ID | S     | A         |
+++----+-------+-----------+
++|  1 | [1.0, | [1, 2, 3] |
+++----+-------+-----------+
++(1 row)
++
++!ok
++
++drop table tother;
++(0 rows modified)
++
++!update
++
++drop table tvec;
++(0 rows modified)
++
++!update
++
+ # End table.iq
+diff --git a/site/_docs/history.md b/site/_docs/history.md
+index 0b6d23450..b25c78273 100644
+--- a/site/_docs/history.md
++++ b/site/_docs/history.md
+@@ -134,6 +134,12 @@ and `GeodeSimpleSchemaFactory`) now requires the operator-level opt-in system pr
+ `-Dcalcite.geode.pdxSerializablePackagePath.allowed=true`. A model that sets the operand
+ without the opt-in will fail. Java callers of `GeodeUtils.createClientCache` are unaffected.
+ 
++* [<a href="https://issues.apache.org/jira/browse/CALCITE-7857">CALCITE-7857</a>]
++introduces a new method `RelDataTypeFactory#createVectorType` in the existing
++`RelDataTypeFactory` interface, for the new `VECTOR` type. It is implemented
++in `SqlTypeFactoryImpl`; other implementations of the interface must
++implement it.
++
+ #### New features
+ {: #new-features-1-43-0}
+ 
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 72a0cd659..b02c819c6 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -1277,6 +1277,7 @@ UTF8,
+ **VARYING**,
+ **VAR_POP**,
+ **VAR_SAMP**,
++VECTOR,
+ VERSION,
+ **VERSIONING**,
+ VIEW,
+@@ -1390,6 +1391,7 @@ Note:
+ | CURSOR   | Cursor over the result of executing a query |
+ | FUNCTION | A function definition that is not bound to an identifier, it is not fully supported in CAST or DDL | Example FUNCTION(INTEGER, VARCHAR(30)) -> INTEGER
+ | VARIANT  | Dynamically-typed value that can have at runtime a value of any other type | VARIANT
++| VECTOR   | List of a fixed number of non-null numbers, such as an embedding; see [below](#the-vector-type) | Example: vector(3), vector(768, tinyint)
+ 
+ Note:
+ 
+@@ -1451,6 +1453,81 @@ the runtime types are represented as follows:
+ The function VARIANTNULL() can be used to create an instance
+ of the `VARIANT` `null` value.
+ 
++### The `VECTOR` type
++
++A value of type `VECTOR` is a list of a fixed number of numbers, such as an
++embedding produced by a machine-learning model. The type is written
++
++{% highlight sql %}
++VECTOR(dimension [, elementType ])
++{% endhighlight %}
++
++where *dimension*, a positive integer, is the number of elements, and
++*elementType* is `REAL` (4-byte floating point, the default) or `TINYINT`
++(1-byte integer). For example, `VECTOR(3)` is the same type as
++`VECTOR(3, REAL)`.
++
++The elements of a vector are never null, but a vector as a whole may be null.
++
++Vectors can be created and converted by casting:
++
++* An `ARRAY` of numbers can be cast to a `VECTOR`, and a `VECTOR` can be cast
++  to an `ARRAY` of numbers. Each element is cast to the element type, and the
++  array must have exactly *dimension* elements, none of them null.
++  For example, `CAST(ARRAY[1, 2.5, -3] AS VECTOR(3))`.
++* A character string can be cast to a `VECTOR`, and a `VECTOR` can be cast to a
++  character string. The string consists of the elements separated by commas
++  and enclosed in square brackets, for example
++  `CAST('[1, 2.5, -3]' AS VECTOR(3))`; spaces around the brackets and
++  elements are ignored. A vector converts to a string such as
++  `'[1.0, 2.5, -3.0]'`.
++* A `VECTOR` can be cast to a `VECTOR` with the same dimension and a different
++  element type.
++
++If the operand of `CAST` is an array constructor or a character literal
++whose number of elements is not the dimension of the vector, the cast is a
++validation error; for other operands, it is a run-time error. `SAFE_CAST` and
++`TRY_CAST` return `NULL` instead.
++
++A dynamic parameter has a `VECTOR` type if it is cast to one, as in
++`CAST(? AS VECTOR(3))`, or if its context gives it one, as in
++`INSERT INTO t (v) VALUES (?)` where `v` is a `VECTOR(3)` column. Its value is
++a list (for example, a `java.util.List` bound using
++`PreparedStatement.setObject`) whose elements are numbers or strings. When the
++parameter is read, the list must have exactly *dimension* elements, none of
++them null, or there is a run-time error; each element is converted to the
++element type. `ParameterMetaData` reports the parameter's type as `ARRAY`, its
++type name as `VECTOR`, and its dimension as its precision.
++
++These conversions require an explicit `CAST`, except that in an `INSERT` or
++`UPDATE` statement, if type coercion is enabled (as it is by default), an
++`ARRAY`, a character string, or a `VECTOR` with the same dimension and a
++different element type is implicitly cast to the type of a `VECTOR` target
++column. A vector is never implicitly cast to another type.
++
++Vectors are not comparable. A vector cannot be an operand of a comparison
++(`=`, `<>`, `<`, `BETWEEN`, `IN`, `= SOME`, etc.), of `GREATEST` and `LEAST`,
++of `MIN`, `MAX`, `MODE` and `APPROX_COUNT_DISTINCT`, or the first argument or
++a search value of `DECODE`; nor can it be a key of `ORDER BY` (including the
++`ORDER BY` of a window, of an aggregate function such as `ARRAY_AGG`, and of
++`MATCH_RECOGNIZE`), `GROUP BY`, `PARTITION BY`, `SELECT DISTINCT`, an
++aggregate function's `DISTINCT`, `WITHIN DISTINCT` or `WITHIN GROUP`, `UNION`,
++`INTERSECT`, `EXCEPT`, or a `USING` or `NATURAL` join. (A vector inside a
++`ROW`, `ARRAY`, `MAP` or `MULTISET` is not yet checked; for example, an array
++of vectors is accepted by functions that compare the elements of an array,
++such as `ARRAY_CONTAINS` and `ARRAY_DISTINCT`.) `UNION ALL`, `COALESCE` and
++`CASE` accept vectors of the same dimension and element type.
++
++At run time, a vector is represented, like an `ARRAY`, by a `java.util.List`
++of its elements; JDBC returns it as a `java.sql.Array`, and reports its
++dimension as the column size.
++
++When Calcite generates SQL, the Calcite dialect writes `VECTOR(n, type)` and
++the PostgreSQL dialect writes the pgvector extension's `VECTOR(n)` (for `REAL`
++elements only); other dialects do not support vectors. The JDBC adapter does
++not push down to the database an expression whose type is a `VECTOR` that the
++database's dialect does not support; Calcite evaluates it instead.
++
+ ### Spatial types
+ 
+ Spatial data is represented as character strings encoded as
+@@ -1836,33 +1913,34 @@ Calcite type conversions. The table shows all possible conversions,
+ without regard to the context in which it is made. The rules governing
+ these details follow the table.
+ 
+-| FROM - TO           | NULL | BOOLEAN | TINYINT | SMALLINT | INT | BIGINT | TINYINT UNSIGNED | SMALLINT UNSIGNED | INT UNSIGNED | BIGINT UNSIGNED | DECIMAL | FLOAT or REAL | DOUBLE | INTERVAL | DATE | TIME | TIMESTAMP | CHAR or VARCHAR | BINARY or VARBINARY | GEOMETRY | ARRAY | MAP | MULTISET | ROW | UUID |
+-|:--------------------|:-----|:--------|:--------|:---------|:----|:-------|:-----------------|:------------------|:-------------|:----------------|:--------|:--------------|:-------|:---------|:-----|:-----|:----------|:----------------|:--------------------|:---------|:------|:----|:---------|:----|:-----|
+-| NULL                | i    | i       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | i        | i    | i    | i         | i               | i                   | i        | x     | x   | x        | x   | i    |
+-| BOOLEAN             | x    | i       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| TINYINT             | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| SMALLINT            | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| INT                 | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| BIGINT              | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| TINYINT UNSIGNED    | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| SMALLINT UNSIGNED   | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| INT UNSIGNED        | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| BIGINT UNSIGNED     | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| DECIMAL             | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| FLOAT/REAL          | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | x        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| DOUBLE              | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | x        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| INTERVAL            | x    | x       | e       | e        | e   | e      | e                | e                 | e            | e               | e       | x             | x      | i        | x    | x    | x         | e               | x                   | x        | x     | x   | x        | x   | x    |
+-| DATE                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | i    | x    | i         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| TIME                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | i    | e         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| TIMESTAMP           | x    | x       | e       | e        | e   | e      | e                | e                 | e            | e               | e       | e             | e      | x        | i    | e    | i         | i               | x                   | x        | x     | x   | x        | x   | x    |
+-| CHAR or VARCHAR     | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | i        | i    | i    | i         | i               | i                   | i        | i     | i   | i        | i   | i    |
+-| BINARY or VARBINARY | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | e    | e    | e         | i               | i                   | x        | x     | x   | x        | x   | i    |
+-| GEOMETRY            | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | i               | x                   | i        | x     | x   | x        | x   | x    |
+-| ARRAY               | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | i     | x   | x        | x   | x    |
+-| MAP                 | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | i   | x        | x   | x    |
+-| MULTISET            | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | i        | x   | x    |
+-| ROW                 | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | x        | i   | x    |
+-| UUID                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | x        | x   | i    |
++| FROM - TO           | NULL | BOOLEAN | TINYINT | SMALLINT | INT | BIGINT | TINYINT UNSIGNED | SMALLINT UNSIGNED | INT UNSIGNED | BIGINT UNSIGNED | DECIMAL | FLOAT or REAL | DOUBLE | INTERVAL | DATE | TIME | TIMESTAMP | CHAR or VARCHAR | BINARY or VARBINARY | GEOMETRY | ARRAY | MAP | MULTISET | ROW | UUID | VECTOR |
++|:--------------------|:-----|:--------|:--------|:---------|:----|:-------|:-----------------|:------------------|:-------------|:----------------|:--------|:--------------|:-------|:---------|:-----|:-----|:----------|:----------------|:--------------------|:---------|:------|:----|:---------|:----|:-----|:-------|
++| NULL                | i    | i       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | i        | i    | i    | i         | i               | i                   | i        | x     | x   | x        | x   | i    | i      |
++| BOOLEAN             | x    | i       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| TINYINT             | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| SMALLINT            | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| INT                 | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| BIGINT              | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| TINYINT UNSIGNED    | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| SMALLINT UNSIGNED   | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| INT UNSIGNED        | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| BIGINT UNSIGNED     | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| DECIMAL             | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | e        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| FLOAT/REAL          | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | x        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| DOUBLE              | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | x        | x    | x    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| INTERVAL            | x    | x       | e       | e        | e   | e      | e                | e                 | e            | e               | e       | x             | x      | i        | x    | x    | x         | e               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| DATE                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | i    | x    | i         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| TIME                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | i    | e         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| TIMESTAMP           | x    | x       | e       | e        | e   | e      | e                | e                 | e            | e               | e       | e             | e      | x        | i    | e    | i         | i               | x                   | x        | x     | x   | x        | x   | x    | x      |
++| CHAR or VARCHAR     | x    | e       | i       | i        | i   | i      | i                | i                 | i            | i               | i       | i             | i      | i        | i    | i    | i         | i               | i                   | i        | i     | i   | i        | i   | i    | e      |
++| BINARY or VARBINARY | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | e    | e    | e         | i               | i                   | x        | x     | x   | x        | x   | i    | x      |
++| GEOMETRY            | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | i               | x                   | i        | x     | x   | x        | x   | x    | x      |
++| ARRAY               | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | i     | x   | x        | x   | x    | e      |
++| MAP                 | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | i   | x        | x   | x    | x      |
++| MULTISET            | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | i        | x   | x    | x      |
++| ROW                 | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | x        | i   | x    | x      |
++| UUID                | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | x               | x                   | x        | x     | x   | x        | x   | i    | x      |
++| VECTOR              | x    | x       | x       | x        | x   | x      | x                | x                 | x            | x               | x       | x             | x      | x        | x    | x    | x         | e               | x                   | x        | e     | x   | x        | x   | x    | i      |
+ 
+ i: implicit cast / e: explicit cast / x: not allowed
+ 
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index 3b3b9640b..c345973e3 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -6921,6 +6921,39 @@ public class SqlParserTest {
+         .ok("CAST(`A` AS MAP< VARCHAR MULTISET, MAP< INTEGER, INTEGER > >)");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>. */
++  @Test void testCastAsVectorType() {
++    expr("cast(a as vector(3))")
++        .ok("CAST(`A` AS VECTOR(3))");
++    expr("cast(a as VECTOR(768, tinyint))")
++        .ok("CAST(`A` AS VECTOR(768, TINYINT))");
++    expr("cast(a as vector(3, real) array)")
++        .ok("CAST(`A` AS VECTOR(3, REAL) ARRAY)");
++    expr("cast(a as map<varchar, vector(2)>)")
++        .ok("CAST(`A` AS MAP< VARCHAR, VECTOR(2) >)");
++    expr("cast(a as row(id int, v vector(2) null))")
++        .ok("CAST(`A` AS ROW(`ID` INTEGER, `V` VECTOR(2) NULL))");
++    // The parser accepts any element type and a dimension of 0;
++    // the validator rejects them
++    expr("cast(a as vector(0, varchar(5)))")
++        .ok("CAST(`A` AS VECTOR(0, VARCHAR(5)))");
++    expr("cast(a as vector(^-^1))")
++        .fails("(?s).*Encountered \"-\" at line 1, column 18.*");
++    expr("cast(a as vector(3, real ^array^))")
++        .fails("(?s).*Encountered \"array\" at line 1, column 26.*");
++    // Without parentheses, VECTOR is the name of a user-defined type
++    expr("cast(a as vector)")
++        .ok("CAST(`A` AS `VECTOR`)");
++    // VECTOR is not a reserved word
++    sql("select vector from vector")
++        .ok("SELECT `VECTOR`\n"
++            + "FROM `VECTOR`");
++    expr("vector(1, 2)")
++        .ok("`VECTOR`(1, 2)");
++  }
++
+   /**
+    * Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2980">[CALCITE-2980]
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 53d093144..bacf63d01 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -1955,6 +1955,110 @@ public class SqlOperatorTest {
+     f.checkNull("cast(null as row(f0 varchar, f1 varchar))");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7857">[CALCITE-7857]
++   * Add a VECTOR data type</a>. */
++  @ParameterizedTest
++  @MethodSource("safeParameters")
++  void testCastToVector(CastType castType, SqlOperatorFixture f) {
++    f.setFor(SqlStdOperatorTable.CAST, VmName.EXPAND);
++
++    // From an array of numbers
++    f.checkScalar("cast(array[1, 2.5, -3] as vector(3))",
++        "[1.0, 2.5, -3.0]", "VECTOR(3, REAL) NOT NULL");
++    f.checkScalar("cast(array[1e0, 2e0] as vector(2, real))",
++        "[1.0, 2.0]", "VECTOR(2, REAL) NOT NULL");
++    f.checkScalar("cast(array[1, -2, 127] as vector(3, tinyint))",
++        "[1, -2, 127]", "VECTOR(3, TINYINT) NOT NULL");
++
++    // From a character string
++    f.checkScalar("cast('[1.5, -2, 3e2]' as vector(3))",
++        "[1.5, -2.0, 300.0]", "VECTOR(3, REAL) NOT NULL");
++    f.checkScalar("cast(' [ 1 ,2 , 3 ] ' as vector(3, tinyint))",
++        "[1, 2, 3]", "VECTOR(3, TINYINT) NOT NULL");
++
++    // From a vector of the same dimension
++    f.checkScalar("cast(cast(array[1.25, -2.75] as vector(2)) "
++            + "as vector(2, tinyint))",
++        "[1, -2]", "VECTOR(2, TINYINT) NOT NULL");
++
++    // From null values
++    f.checkNull("cast(null as vector(3))");
++    f.checkNull("cast(cast(null as integer array) as vector(3))");
++    f.checkNull("cast(cast(null as varchar(10)) as vector(3))");
++
++    // If the value is not an array constructor or a character literal, the
++    // number of elements is checked at run time
++    final String[] expressions = {
++        "cast(cast(array[1, 2, 3] as integer array) as vector(2))",
++        "cast(cast('[1, 2, 3]' as varchar(10)) as vector(2))",
++        "cast(array[1, null] as vector(2))",
++        "cast(cast('[1, 2' as varchar(10)) as vector(2))",
++    };
++    final String[] errors = {
++        "Cannot convert a value with 3 elements to VECTOR of dimension 2",
++        "Cannot convert a value with 3 elements to VECTOR of dimension 2",
++        "Elements of a VECTOR must not be NULL",
++        "Invalid VECTOR value '\\[1, 2'; expected numbers .*",
++    };
++    for (int i = 0; i < expressions.length; i++) {
++      if (castType == CastType.CAST) {
++        f.checkFails(expressions[i], errors[i], true);
++      } else {
++        f.checkNull(expressions[i]);
++      }
++    }
++
++    // If the operand is an array constructor or a character literal, CAST
++    // checks the number of elements and the format during validation, but
++    // SAFE_CAST and TRY_CAST return NULL
++    if (castType == CastType.CAST) {
++      f.checkFails("cast(^array[1, 2]^ as vector(3))",
++          "Cannot convert a value with 2 elements to VECTOR of dimension 3",
++          false);
++      f.checkFails("cast(^'[1, 2]'^ as vector(3))",
++          "Cannot convert a value with 2 elements to VECTOR of dimension 3",
++          false);
++      f.checkFails("cast(^'junk'^ as vector(3))",
++          "Invalid VECTOR value 'junk'; expected numbers .*", false);
++    } else {
++      f.checkNull("cast(array[1, 2] as vector(3))");
++      f.checkNull("cast('[1, 2]' as vector(3))");
++      f.checkNull("cast('junk' as vector(3))");
++      f.checkNull("cast('[1, 1000]' as vector(2, tinyint))");
++    }
++  }
++
++  /** Tests casts from the {@code VECTOR} type. */
++  @Test void testCastFromVector() {
++    final SqlOperatorFixture f = fixture();
++    f.setFor(SqlStdOperatorTable.CAST, VmName.EXPAND);
++    final String v = "cast(array[1.5, -2, 300] as vector(3))";
++    f.checkScalar("cast(" + v + " as real array)",
++        "[1.5, -2.0, 300.0]", "REAL NOT NULL ARRAY NOT NULL");
++    f.checkScalar("cast(" + v + " as double array)",
++        "[1.5, -2.0, 300.0]", "DOUBLE NOT NULL ARRAY NOT NULL");
++    f.checkScalar("cast(" + v + " as integer array)",
++        "[1, -2, 300]", "INTEGER NOT NULL ARRAY NOT NULL");
++    f.checkScalar("cardinality(cast(" + v + " as real array))",
++        3, "INTEGER NOT NULL");
++    f.checkString("cast(" + v + " as varchar)",
++        "[1.5, -2.0, 300.0]", "VARCHAR NOT NULL");
++    f.checkString("cast(" + v + " as varchar(8))",
++        "[1.5, -2", "VARCHAR(8) NOT NULL");
++    f.checkString("cast(cast('[1, 2, 3]' as vector(3, tinyint)) as varchar)",
++        "[1, 2, 3]", "VARCHAR NOT NULL");
++    // A vector converts to a string that converts back to the same vector
++    f.checkScalar("cast(cast(" + v + " as varchar) as vector(3))",
++        "[1.5, -2.0, 300.0]", "VECTOR(3, REAL) NOT NULL");
++    f.checkNull("cast(cast(null as vector(3)) as real array)");
++    f.checkNull("cast(cast(null as vector(3)) as varchar)");
++    f.checkFails("^cast(" + v + " as double)^",
++        "Cast function cannot convert value of type VECTOR\\(3, REAL\\) NOT NULL "
++            + "to type DOUBLE NOT NULL",
++        false);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-7658">
+    * [CALCITE-7658] Type checker rejects

@@ -1,0 +1,1933 @@
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+index 5db3421b1..b7df1c6b5 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+@@ -57,6 +57,7 @@ import org.apache.calcite.server.CalciteServerStatement;
+ import org.apache.calcite.sql.advise.SqlAdvisor;
+ import org.apache.calcite.sql.advise.SqlAdvisorValidator;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.sql.validate.SqlValidatorWithHints;
+ import org.apache.calcite.tools.RelRunner;
+@@ -459,7 +460,16 @@ abstract class CalciteConnectionImpl
+           new CalciteCatalogReader(rootSchema,
+               schemaPath, typeFactory, con.config()),
+           typeFactory, SqlConformanceEnum.DEFAULT);
+-      return new SqlAdvisor(validator);
++      final CalciteConnectionConfig config = con.config();
++      // This duplicates org.apache.calcite.prepare.CalcitePrepareImpl.prepare2_
++      final SqlParser.Config parserConfig = SqlParser.configBuilder()
++          .setQuotedCasing(config.quotedCasing())
++          .setUnquotedCasing(config.unquotedCasing())
++          .setQuoting(config.quoting())
++          .setConformance(config.conformance())
++          .setCaseSensitive(config.caseSensitive())
++          .build();
++      return new SqlAdvisor(validator, parserConfig);
+     }
+ 
+     public SchemaPlus getRootSchema() {
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisor.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisor.java
+index cafa6123f..25949ab35 100644
+--- a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisor.java
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisor.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql.advise;
+ 
++import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.runtime.CalciteContextException;
+ import org.apache.calcite.runtime.CalciteException;
+ import org.apache.calcite.sql.SqlIdentifier;
+@@ -26,6 +27,7 @@ import org.apache.calcite.sql.parser.SqlAbstractParserImpl;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.parser.SqlParserUtil;
+ import org.apache.calcite.sql.validate.SqlMoniker;
+ import org.apache.calcite.sql.validate.SqlMonikerImpl;
+ import org.apache.calcite.sql.validate.SqlMonikerType;
+@@ -45,6 +47,8 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Objects;
++import java.util.Set;
++import java.util.TreeSet;
+ 
+ /**
+  * An assistant which offers hints and corrections to a partially-formed SQL
+@@ -62,6 +66,15 @@ public class SqlAdvisor {
+ 
+   // Flags indicating precision/scale combinations
+   private final SqlValidatorWithHints validator;
++  private final SqlParser.Config parserConfig;
++
++  // Cache for getPreferredCasing
++  private String prevWord;
++  private Casing prevPreferredCasing;
++
++  // Reserved words cache
++  private Set<String> reservedWordsSet;
++  private List<String> reservedWordsList;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -69,14 +82,38 @@ public class SqlAdvisor {
+    * Creates a SqlAdvisor with a validator instance
+    *
+    * @param validator Validator
++   * @deprecated use {@link #SqlAdvisor(SqlValidatorWithHints, SqlParser.Config)}
+    */
++  @Deprecated
+   public SqlAdvisor(
+       SqlValidatorWithHints validator) {
++    this(validator, SqlParser.Config.DEFAULT);
++  }
++
++  /**
++   * Creates a SqlAdvisor with a validator instance and given parser configuration
++   *
++   * @param validator Validator
++   * @param parserConfig parser config
++   */
++  public SqlAdvisor(
++      SqlValidatorWithHints validator,
++      SqlParser.Config parserConfig) {
+     this.validator = validator;
++    this.parserConfig = parserConfig;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
++  private char quoteStart() {
++    return parserConfig.quoting().string.charAt(0);
++  }
++
++  private char quoteEnd() {
++    char quote = quoteStart();
++    return quote == '[' ? ']' : quote;
++  }
++
+   /**
+    * Gets completion hints for a partially completed or syntactically incorrect
+    * sql statement with cursor pointing to the position where completion hints
+@@ -107,7 +144,7 @@ public class SqlAdvisor {
+       --wordStart;
+     }
+     if ((wordStart > 0)
+-        && (sql.charAt(wordStart - 1) == '"')) {
++        && (sql.charAt(wordStart - 1) == quoteStart())) {
+       quoted = true;
+       --wordStart;
+     }
+@@ -125,7 +162,7 @@ public class SqlAdvisor {
+     }
+     if (quoted
+         && (wordEnd < sql.length())
+-        && (sql.charAt(wordEnd) == '"')) {
++        && (sql.charAt(wordEnd) == quoteEnd())) {
+       ++wordEnd;
+     }
+ 
+@@ -141,32 +178,28 @@ public class SqlAdvisor {
+     final List<SqlMoniker> completionHints =
+         getCompletionHints0(sql, wordStart);
+ 
++    if (quoted) {
++      word = word.substring(1);
++    }
++
++    if (word.isEmpty()) {
++      return completionHints;
++    }
++
+     // If cursor was part of the way through a word, only include hints
+     // which start with that word in the result.
+-    final List<SqlMoniker> result;
+-    if (word.length() > 0) {
+-      result = new ArrayList<SqlMoniker>();
+-      if (quoted) {
+-        // Quoted identifier. Case-sensitive match.
+-        word = word.substring(1);
+-        for (SqlMoniker hint : completionHints) {
+-          String cname = hint.toString();
+-          if (cname.startsWith(word)) {
+-            result.add(hint);
+-          }
+-        }
+-      } else {
+-        // Regular identifier. Case-insensitive match.
+-        for (SqlMoniker hint : completionHints) {
+-          String cname = hint.toString();
+-          if ((cname.length() >= word.length())
+-              && cname.substring(0, word.length()).equalsIgnoreCase(word)) {
+-            result.add(hint);
+-          }
+-        }
++    final List<SqlMoniker> result = new ArrayList<>();
++    Casing preferredCasing = getPreferredCasing(word);
++
++    boolean ignoreCase = preferredCasing != Casing.UNCHANGED;
++    for (SqlMoniker hint : completionHints) {
++      List<String> names = hint.getFullyQualifiedNames();
++      // For now we treat only simple cases where the added name is the last
++      // See [CALCITE-2439] Smart complete for SqlAdvisor
++      String cname = Util.last(names);
++      if (cname.regionMatches(ignoreCase, 0, word, 0, word.length())) {
++        result.add(hint);
+       }
+-    } else {
+-      result = completionHints;
+     }
+ 
+     return result;
+@@ -182,6 +215,96 @@ public class SqlAdvisor {
+     return getCompletionHints(simpleSql, pos);
+   }
+ 
++  /**
++   * Returns casing which is preferred for replacement.
++   * For instance, {@code en => ename, EN => ENAME}.
++   * When input has mixed case, {@code Casing.UNCHANGED} is returned.
++   * @param word input word
++   * @return preferred casing when replacing input word
++   */
++  private Casing getPreferredCasing(String word) {
++    if (word == prevWord) {
++      return prevPreferredCasing;
++    }
++    boolean hasLower = false;
++    boolean hasUpper = false;
++    int i = 0;
++    while (i < word.length() && !(hasLower && hasUpper)) {
++      int codePoint = word.codePointAt(i);
++      hasLower |= Character.isLowerCase(codePoint);
++      hasUpper |= Character.isUpperCase(codePoint);
++      i += Character.charCount(codePoint);
++    }
++    Casing preferredCasing;
++    if (hasUpper && !hasLower) {
++      preferredCasing = Casing.TO_UPPER;
++    } else if (!hasUpper && hasLower) {
++      preferredCasing = Casing.TO_LOWER;
++    } else {
++      preferredCasing = Casing.UNCHANGED;
++    }
++    prevWord = word;
++    prevPreferredCasing = preferredCasing;
++    return preferredCasing;
++  }
++
++  public String getReplacement(SqlMoniker hint, String word) {
++    Casing preferredCasing = getPreferredCasing(word);
++    boolean quoted = !word.isEmpty() && word.charAt(0) == quoteStart();
++    return getReplacement(hint, quoted, preferredCasing);
++  }
++
++  public String getReplacement(SqlMoniker hint, boolean quoted, Casing preferredCasing) {
++    String name = Util.last(hint.getFullyQualifiedNames());
++    boolean isKeyword = hint.getType() == SqlMonikerType.KEYWORD;
++    // If replacement has mixed case, we need to quote it (or not depending
++    // on quotedCasing/unquotedCasing
++    quoted &= !isKeyword;
++
++    if (!quoted && !isKeyword && getReservedAndKeyWordsSet().contains(name)) {
++      quoted = true;
++    }
++
++    StringBuilder sb =
++        new StringBuilder(name.length() + (quoted ? 2 : 0));
++
++    if (!isKeyword && !Util.isValidJavaIdentifier(name)) {
++      // needs quotes ==> quoted
++      quoted = true;
++    }
++    String idToAppend = name;
++
++    if (!quoted) {
++      // id ==preferredCasing==> preferredId ==unquotedCasing==> recasedId
++      // if recasedId matches id, then use preferredId
++      String preferredId = applyCasing(name, preferredCasing);
++      if (isKeyword || matchesUnquoted(name, preferredId)) {
++        idToAppend = preferredId;
++      } else {
++        // Check if we can use unquoted identifier as is: for instance, unquotedCasing==UNCHANGED
++        quoted = !matchesUnquoted(name, idToAppend);
++      }
++    }
++    if (quoted) {
++      sb.append(quoteStart());
++    }
++    sb.append(idToAppend);
++    if (quoted) {
++      sb.append(quoteEnd());
++    }
++
++    return sb.toString();
++  }
++
++  private boolean matchesUnquoted(String name, String idToAppend) {
++    String recasedId = applyCasing(idToAppend, parserConfig.unquotedCasing());
++    return recasedId.regionMatches(!parserConfig.caseSensitive(), 0, name, 0, name.length());
++  }
++
++  private String applyCasing(String value, Casing casing) {
++    return SqlParserUtil.strip(value, null, null, null, casing);
++  }
++
+   /**
+    * Gets completion hints for a syntactically correct sql statement with dummy
+    * SqlIdentifier
+@@ -217,7 +340,9 @@ public class SqlAdvisor {
+ 
+     final SqlMoniker star =
+         new SqlMonikerImpl(ImmutableList.of("*"), SqlMonikerType.KEYWORD);
+-    if (hintList.contains(star) && !isSelectListItem(sqlNode, pos)) {
++    String hintToken =
++        parserConfig.unquotedCasing() == Casing.TO_UPPER ? UPPER_HINT_TOKEN : HINT_TOKEN;
++    if (hintList.contains(star) && !isSelectListItem(sqlNode, pos, hintToken)) {
+       hintList.remove(star);
+     }
+ 
+@@ -238,10 +363,10 @@ public class SqlAdvisor {
+   }
+ 
+   private static boolean isSelectListItem(SqlNode root,
+-      final SqlParserPos pos) {
++      final SqlParserPos pos, String hintToken) {
+     List<SqlNode> nodes = SqlUtil.getAncestry(root,
+         input -> input instanceof SqlIdentifier
+-            && ((SqlIdentifier) input).names.contains(UPPER_HINT_TOKEN),
++            && ((SqlIdentifier) input).names.contains(hintToken),
+         input -> Objects.requireNonNull(input).getParserPosition()
+             .startsAt(pos));
+     assert nodes.get(0) == root;
+@@ -323,7 +448,7 @@ public class SqlAdvisor {
+    * @return whether SQL statement is valid
+    */
+   public boolean isValid(String sql) {
+-    SqlSimpleParser simpleParser = new SqlSimpleParser(HINT_TOKEN);
++    SqlSimpleParser simpleParser = new SqlSimpleParser(HINT_TOKEN, parserConfig);
+     String simpleSql = simpleParser.simplifySql(sql);
+     SqlNode sqlNode;
+     try {
+@@ -390,7 +515,7 @@ public class SqlAdvisor {
+    * @return a completed, valid (and possibly simplified SQL statement
+    */
+   public String simplifySql(String sql, int cursor) {
+-    SqlSimpleParser parser = new SqlSimpleParser(HINT_TOKEN);
++    SqlSimpleParser parser = new SqlSimpleParser(HINT_TOKEN, parserConfig);
+     return parser.simplifySql(sql, cursor);
+   }
+ 
+@@ -400,6 +525,19 @@ public class SqlAdvisor {
+    * @return an of SQL reserved and keywords
+    */
+   public List<String> getReservedAndKeyWords() {
++    ensureReservedAndKeyWords();
++    return reservedWordsList;
++  }
++
++  private Set<String> getReservedAndKeyWordsSet() {
++    ensureReservedAndKeyWords();
++    return reservedWordsSet;
++  }
++
++  private void ensureReservedAndKeyWords() {
++    if (reservedWordsSet != null) {
++      return;
++    }
+     Collection<String> c = SqlAbstractParserImpl.getSql92ReservedWords();
+     List<String> l =
+         Arrays.asList(
+@@ -407,7 +545,9 @@ public class SqlAdvisor {
+     List<String> al = new ArrayList<String>();
+     al.addAll(c);
+     al.addAll(l);
+-    return al;
++    reservedWordsList = al;
++    reservedWordsSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
++    reservedWordsSet.addAll(reservedWordsList);
+   }
+ 
+   /**
+@@ -419,7 +559,7 @@ public class SqlAdvisor {
+    * @return metadata
+    */
+   protected SqlAbstractParserImpl.Metadata getParserMetadata() {
+-    SqlParser parser = SqlParser.create("");
++    SqlParser parser = SqlParser.create("", parserConfig);
+     return parser.getMetadata();
+   }
+ 
+@@ -433,7 +573,7 @@ public class SqlAdvisor {
+    * @throws SqlParseException if not syntactically valid
+    */
+   protected SqlNode parseQuery(String sql) throws SqlParseException {
+-    SqlParser parser = SqlParser.create(sql);
++    SqlParser parser = SqlParser.create(sql, parserConfig);
+     return parser.parseStmt();
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java
+new file mode 100644
+index 000000000..acc20599a
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java
+@@ -0,0 +1,120 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.advise;
++
++import org.apache.calcite.DataContext;
++import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.enumerable.NullPolicy;
++import org.apache.calcite.adapter.enumerable.RexImpTable;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Linq4j;
++import org.apache.calcite.linq4j.tree.Expression;
++import org.apache.calcite.linq4j.tree.Expressions;
++import org.apache.calcite.linq4j.tree.Types;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.schema.FunctionParameter;
++import org.apache.calcite.schema.ImplementableFunction;
++import org.apache.calcite.schema.TableFunction;
++import org.apache.calcite.schema.impl.ReflectiveFunctionBase;
++import org.apache.calcite.sql.validate.SqlMoniker;
++import org.apache.calcite.util.BuiltInMethod;
++
++import com.google.common.collect.Iterables;
++
++import java.lang.reflect.Method;
++import java.lang.reflect.Type;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * Table function that returns completion hints for a given SQL statement.
++ * This function adds replacement string column to previously existed
++ * {@link SqlAdvisorGetHintsFunction}
++ */
++public class SqlAdvisorGetHintsFunction2
++    implements TableFunction, ImplementableFunction {
++  private static final Expression ADVISOR =
++      Expressions.convert_(
++          Expressions.call(DataContext.ROOT,
++              BuiltInMethod.DATA_CONTEXT_GET.method,
++              Expressions.constant(DataContext.Variable.SQL_ADVISOR.camelName)),
++          SqlAdvisor.class);
++
++  private static final Method GET_COMPLETION_HINTS =
++      Types.lookupMethod(SqlAdvisorGetHintsFunction2.class, "getCompletionHints",
++          SqlAdvisor.class, String.class, int.class);
++
++  private static final CallImplementor IMPLEMENTOR =
++      RexImpTable.createImplementor(
++          (translator, call, operands) ->
++              Expressions.call(GET_COMPLETION_HINTS,
++                  Iterables.concat(Collections.singleton(ADVISOR), operands)),
++          NullPolicy.ANY, false);
++
++  private static final List<FunctionParameter> PARAMETERS =
++      ReflectiveFunctionBase.builder()
++          .add(String.class, "sql")
++          .add(int.class, "pos")
++          .build();
++
++  public CallImplementor getImplementor() {
++    return IMPLEMENTOR;
++  }
++
++  public RelDataType getRowType(RelDataTypeFactory typeFactory,
++      List<Object> arguments) {
++    return typeFactory.createJavaType(SqlAdvisorHint2.class);
++  }
++
++  public Type getElementType(List<Object> arguments) {
++    return SqlAdvisorHint2.class;
++  }
++
++  public List<FunctionParameter> getParameters() {
++    return PARAMETERS;
++  }
++
++  /**
++   * Returns completion hints for a given SQL statement.
++   *
++   * <p>Typically this is called from generated code
++   * (via {@link SqlAdvisorGetHintsFunction2#IMPLEMENTOR}).
++   *
++   * @param advisor Advisor to produce completion hints
++   * @param sql     SQL to complete
++   * @param pos     Cursor position in SQL
++   * @return the table that contains completion hints for a given SQL statement
++   */
++  public static Enumerable<SqlAdvisorHint2> getCompletionHints(
++      final SqlAdvisor advisor, final String sql, final int pos) {
++    final String[] replaced = {null};
++    final List<SqlMoniker> hints = advisor.getCompletionHints(sql,
++        pos, replaced);
++    final List<SqlAdvisorHint2> res = new ArrayList<>(hints.size() + 1);
++    res.add(new SqlAdvisorHint2(replaced[0], null, "MATCH", null));
++
++    String word = replaced[0];
++    for (SqlMoniker hint : hints) {
++      res.add(new SqlAdvisorHint2(hint, advisor.getReplacement(hint, word)));
++    }
++    return Linq4j.asEnumerable(res).asQueryable();
++  }
++}
++
++// End SqlAdvisorGetHintsFunction2.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorHint2.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorHint2.java
+new file mode 100644
+index 000000000..599348f19
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorHint2.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.advise;
++
++import org.apache.calcite.sql.validate.SqlMoniker;
++
++/**
++ * This class is used to return values for
++ * {@link SqlAdvisor#getCompletionHints (String, int, String[])}.
++ */
++public class SqlAdvisorHint2 extends SqlAdvisorHint {
++  /** Replacement string */
++  public final String replacement;
++
++  public SqlAdvisorHint2(String id, String[] names, String type, String replacement) {
++    super(id, names, type);
++    this.replacement = replacement;
++  }
++
++  public SqlAdvisorHint2(SqlMoniker id, String replacement) {
++    super(id);
++    this.replacement = replacement;
++  }
++}
++
++// End SqlAdvisorHint2.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlSimpleParser.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlSimpleParser.java
+index f9a0d3150..edafcb41a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/advise/SqlSimpleParser.java
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlSimpleParser.java
+@@ -16,6 +16,9 @@
+  */
+ package org.apache.calcite.sql.advise;
+ 
++import org.apache.calcite.avatica.util.Quoting;
++import org.apache.calcite.sql.parser.SqlParser;
++
+ import java.util.ArrayList;
+ import java.util.EnumSet;
+ import java.util.HashMap;
+@@ -35,7 +38,7 @@ public class SqlSimpleParser {
+     // keywords
+     SELECT, FROM, JOIN, ON, USING, WHERE, GROUP, HAVING, ORDER, BY,
+ 
+-    UNION, INTERSECT, EXCEPT,
++    UNION, INTERSECT, EXCEPT, MINUS,
+ 
+     /**
+      * left parenthesis
+@@ -88,6 +91,7 @@ public class SqlSimpleParser {
+   //~ Instance fields --------------------------------------------------------
+ 
+   private final String hintToken;
++  private final SqlParser.Config parserConfig;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -95,9 +99,23 @@ public class SqlSimpleParser {
+    * Creates a SqlSimpleParser
+    *
+    * @param hintToken Hint token
++   * @deprecated
+    */
++  @Deprecated
+   public SqlSimpleParser(String hintToken) {
++    this(hintToken, SqlParser.Config.DEFAULT);
++  }
++
++  /**
++   * Creates a SqlSimpleParser
++   *
++   * @param hintToken Hint token
++   * @param parserConfig parser configuration
++   */
++  public SqlSimpleParser(String hintToken,
++      SqlParser.Config parserConfig) {
+     this.hintToken = hintToken;
++    this.parserConfig = parserConfig;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -131,13 +149,17 @@ public class SqlSimpleParser {
+    * @return a completed, valid (and possibly simplified) SQL statement
+    */
+   public String simplifySql(String sql) {
+-    Tokenizer tokenizer = new Tokenizer(sql, hintToken);
++    Tokenizer tokenizer = new Tokenizer(sql, hintToken, parserConfig.quoting());
+     List<Token> list = new ArrayList<Token>();
+     while (true) {
+       Token token = tokenizer.nextToken();
+       if (token == null) {
+         break;
+       }
++      if (token.type == TokenType.COMMENT) {
++        // ignore comments
++        continue;
++      }
+       list.add(token);
+     }
+ 
+@@ -169,6 +191,7 @@ public class SqlSimpleParser {
+         case UNION:
+         case INTERSECT:
+         case EXCEPT:
++        case MINUS:
+           outList.add(token);
+           if (iter.hasNext()) {
+             token = iter.next();
+@@ -179,13 +202,12 @@ public class SqlSimpleParser {
+               iter.previous();
+             }
+           }
++          // Combine SELECT ... UNION SELECT..., so keep trying consumeSelect
+           break;
+-        case RPAREN:
+-          iter.previous();
+-          return;
+         default:
++          // Unknown token detected => end of query detected
+           iter.previous();
+-          break;
++          return;
+         }
+       }
+     }
+@@ -214,6 +236,7 @@ public class SqlSimpleParser {
+       case UNION:
+       case INTERSECT:
+       case EXCEPT:
++      case MINUS:
+         subQueryList.remove(subQueryList.size() - 1);
+         iter.previous();
+         break loop;
+@@ -249,15 +272,46 @@ public class SqlSimpleParser {
+ 
+     final String sql;
+     private final String hintToken;
++    private final char openQuote;
+     private int pos;
+     int start = 0;
+ 
++    @Deprecated
+     public Tokenizer(String sql, String hintToken) {
++      this(sql, hintToken, Quoting.DOUBLE_QUOTE);
++    }
++
++    public Tokenizer(String sql, String hintToken, Quoting quoting) {
+       this.sql = sql;
+       this.hintToken = hintToken;
++      this.openQuote = quoting.string.charAt(0);
+       this.pos = 0;
+     }
+ 
++    private Token parseQuotedIdentifier() {
++      // Parse double-quoted identifier.
++      start = pos;
++      ++pos;
++      char closeQuote = openQuote == '[' ? ']' : openQuote;
++      while (pos < sql.length()) {
++        char c = sql.charAt(pos);
++        ++pos;
++        if (c == closeQuote) {
++          if (pos < sql.length() && sql.charAt(pos) == closeQuote) {
++            // Double close means escaped closing quote is a part of identifer
++            ++pos;
++            continue;
++          }
++          break;
++        }
++      }
++      String match = sql.substring(start, pos);
++      if (match.startsWith(openQuote + " " + hintToken + " ")) {
++        return new Token(TokenType.ID, hintToken);
++      }
++      return new Token(TokenType.DQID, match);
++    }
++
+     public Token nextToken() {
+       while (pos < sql.length()) {
+         char c = sql.charAt(pos);
+@@ -275,35 +329,6 @@ public class SqlSimpleParser {
+           ++pos;
+           return new Token(TokenType.RPAREN);
+ 
+-        case '"':
+-
+-          // Parse double-quoted identifier.
+-          start = pos;
+-          ++pos;
+-          while (pos < sql.length()) {
+-            c = sql.charAt(pos);
+-            ++pos;
+-            if (c == '"') {
+-              if (pos < sql.length()) {
+-                char c1 = sql.charAt(pos);
+-                if (c1 == '"') {
+-                  // encountered consecutive
+-                  // double-quotes; still in identifier
+-                  ++pos;
+-                } else {
+-                  break;
+-                }
+-              } else {
+-                break;
+-              }
+-            }
+-          }
+-          match = sql.substring(start, pos);
+-          if (match.startsWith("\" " + hintToken + " ")) {
+-            return new Token(TokenType.ID, hintToken);
+-          }
+-          return new Token(TokenType.DQID, match);
+-
+         case '\'':
+ 
+           // Parse single-quoted identifier.
+@@ -333,7 +358,7 @@ public class SqlSimpleParser {
+         case '/':
+ 
+           // possible start of '/*' or '//' comment
+-          if (pos < sql.length()) {
++          if (pos + 1 < sql.length()) {
+             char c1 = sql.charAt(pos + 1);
+             if (c1 == '*') {
+               int end = sql.indexOf("*/", pos + 2);
+@@ -352,7 +377,18 @@ public class SqlSimpleParser {
+             // fall through
+           }
+ 
++        case '-':
++          // possible start of '--' comment
++          if (c == '-' && pos + 1 < sql.length() && sql.charAt(pos + 1) == '-') {
++            pos = indexOfLineEnd(sql, pos + 2);
++            return new Token(TokenType.COMMENT);
++          }
++          // fall through
++
+         default:
++          if (c == openQuote) {
++            return parseQuotedIdentifier();
++          }
+           if (Character.isWhitespace(c)) {
+             ++pos;
+             break;
+@@ -569,7 +605,9 @@ public class SqlSimpleParser {
+           // Indicates that the expression to be simplified is
+           // outside this sub-query. Preserve a simplified SELECT
+           // clause.
+-          purgeSelectExprsKeepAliases();
++          // It might be a good idea to purge select expressions, however
++          // purgeSelectExprsKeepAliases might end up with <<0 as "*">> which is not valid.
++          // purgeSelectExprsKeepAliases();
+           purgeWhere();
+           purgeGroupByHaving();
+           break;
+@@ -653,6 +691,7 @@ public class SqlSimpleParser {
+         if (((i + 1) == sublist.size())
+             || (sublist.get(i + 1).type == TokenType.COMMA)) {
+           if (token.type == TokenType.ID) {
++            // This might produce <<0 as "a.x+b.y">>, or <<0 as "*">>, or even <<0 as "a.*">>
+             newSelectClause.add(new Token(TokenType.ID, "0"));
+             newSelectClause.add(new Token(TokenType.ID, "AS"));
+             newSelectClause.add(token);
+@@ -679,6 +718,11 @@ public class SqlSimpleParser {
+       for (int i = 0; i < sublist.size(); i++) {
+         Token token = sublist.get(i);
+         switch (token.type) {
++        case QUERY:
++          if (((Query)token).contains(hintToken)) {
++            found = true;
++          }
++          break;
+         case JOIN:
+           ++joinCount;
+           // fall through
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index d425b95c3..70b8d970b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -704,6 +704,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       SqlValidatorScope scope,
+       SqlParserPos pos,
+       Collection<SqlMoniker> hintList) {
++    if (node == null) {
++      // This can happen in cases like "select * _suggest_", so from clause is absent
++      return;
++    }
+     final SqlValidatorNamespace ns = getNamespace(node);
+     if (ns.isWrapperFor(IdentifierNamespace.class)) {
+       IdentifierNamespace idNs = ns.unwrap(IdentifierNamespace.class);
+diff --git a/core/src/main/java/org/apache/calcite/util/Util.java b/core/src/main/java/org/apache/calcite/util/Util.java
+index 1139643f2..32e5e7bbb 100644
+--- a/core/src/main/java/org/apache/calcite/util/Util.java
++++ b/core/src/main/java/org/apache/calcite/util/Util.java
+@@ -707,6 +707,29 @@ public class Util {
+     return buf.toString();
+   }
+ 
++  /**
++   * Returns true when input string is a valid Java identifier.
++   * @param s input string
++   * @return true when input string is a valid Java identifier
++   */
++  public static boolean isValidJavaIdentifier(String s) {
++    if (s.isEmpty()) {
++      return false;
++    }
++    if (!Character.isJavaIdentifierStart(s.codePointAt(0))) {
++      return false;
++    }
++    int i = 0;
++    while (i < s.length()) {
++      int codePoint = s.codePointAt(i);
++      if (!Character.isJavaIdentifierPart(codePoint)) {
++        return false;
++      }
++      i += Character.charCount(codePoint);
++    }
++    return true;
++  }
++
+   public static String toLinux(String s) {
+     return s.replaceAll("\r\n", "\n");
+   }
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+index 634c5ff4d..148d22e8b 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+@@ -16,24 +16,34 @@
+  */
+ package org.apache.calcite.sql.test;
+ 
++import org.apache.calcite.config.Lex;
+ import org.apache.calcite.sql.advise.SqlAdvisor;
+ import org.apache.calcite.sql.advise.SqlAdvisorValidator;
+ import org.apache.calcite.sql.advise.SqlSimpleParser;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.parser.SqlParserUtil;
+ import org.apache.calcite.sql.validate.SqlMoniker;
+ import org.apache.calcite.sql.validate.SqlMonikerType;
+ import org.apache.calcite.test.SqlValidatorTestCase;
++import org.apache.calcite.test.WithLex;
++
++import com.google.common.collect.ImmutableMap;
+ 
+ import org.junit.Assert;
++import org.junit.Ignore;
++import org.junit.Rule;
+ import org.junit.Test;
++import org.junit.rules.MethodRule;
+ 
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collection;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.TreeSet;
+ 
+ import static org.junit.Assert.assertNotNull;
+@@ -47,6 +57,8 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+   public static final SqlTestFactory ADVISOR_TEST_FACTORY = SqlTestFactory.INSTANCE.withValidator(
+       SqlAdvisorValidator::new);
+ 
++  @Rule public MethodRule configureTester = SqlValidatorTestCase.TESTER_CONFIGURATION_RULE;
++
+   //~ Static fields/initializers ---------------------------------------------
+ 
+   private static final List<String> STAR_KEYWORD =
+@@ -243,6 +255,11 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+           "COLUMN(DEPTNO)",
+           "COLUMN(SLACKER)");
+ 
++  private static final List<String> EMP_COLUMNS_E =
++      Arrays.asList(
++          "COLUMN(EMPNO)",
++          "COLUMN(ENAME)");
++
+   private static final List<String> DEPT_COLUMNS =
+       Arrays.asList(
+           "COLUMN(DEPTNO)",
+@@ -378,7 +395,8 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+ 
+   private void assertTokenizesTo(String sql, String expected) {
+     SqlSimpleParser.Tokenizer tokenizer =
+-        new SqlSimpleParser.Tokenizer(sql, "xxxxx");
++        new SqlSimpleParser.Tokenizer(sql, "xxxxx",
++            tester.getFactory().getParserConfig().quoting());
+     StringBuilder buf = new StringBuilder();
+     while (true) {
+       SqlSimpleParser.Token token = tokenizer.nextToken();
+@@ -440,11 +458,24 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+   protected void assertComplete(
+       String sql,
+       List<String>... expectedResults) {
++    assertComplete(sql, null, expectedResults);
++  }
++
++  protected void assertComplete(
++      String sql,
++      Map<String, String> replacements,
++      List<String>... expectedResults) {
+     List<String> expectedList = plus(expectedResults);
+     String expected = toString(new TreeSet<>(expectedList));
+-    assertComplete(sql, expected, null);
++    assertComplete(sql, expected, null, replacements);
+   }
+ 
++  protected void assertComplete(
++      String sql,
++      String expectedResults,
++      String expectedWord) {
++    assertComplete(sql, expectedResults, expectedWord, null);
++  }
+   /**
+    * Tests that a given SQL which may be invalid or incomplete simplifies
+    * itself and yields the salesTables set of completion hints. This is an
+@@ -458,20 +489,46 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+   protected void assertComplete(
+       String sql,
+       String expectedResults,
+-      String expectedWord) {
++      String expectedWord,
++      Map<String, String> replacements) {
+     SqlAdvisor advisor = tester.getFactory().createAdvisor();
+ 
+     SqlParserUtil.StringAndPos sap = SqlParserUtil.findPos(sql);
+     final String[] replaced = {null};
+     List<SqlMoniker> results =
+         advisor.getCompletionHints(sap.sql, sap.cursor, replaced);
+-    assertNotNull(replaced[0]);
+-    assertNotNull(results);
+-    Assert.assertEquals(
++    Assert.assertEquals("Completion hints for " + sql,
+         expectedResults, convertCompletionHints(results));
+     if (expectedWord != null) {
+-      Assert.assertEquals(expectedWord, replaced[0]);
++      Assert.assertEquals("replaced[0] for " + sql, expectedWord, replaced[0]);
++    } else {
++      assertNotNull(replaced[0]);
+     }
++    assertReplacements(sql, replacements, advisor, replaced[0], results);
++  }
++
++  private void assertReplacements(String sql, Map<String, String> replacements, SqlAdvisor advisor,
++      String word, List<SqlMoniker> results) {
++    if (replacements == null) {
++      return;
++    }
++    Set<String> missingReplacemenets = new HashSet<>(replacements.keySet());
++    for (SqlMoniker result : results) {
++      String id = result.id();
++      String expectedReplacement = replacements.get(id);
++      if (expectedReplacement == null) {
++        continue;
++      }
++      missingReplacemenets.remove(id);
++      String actualReplacement = advisor.getReplacement(result, word);
++      Assert.assertEquals(sql + ", replacement of " + word + " with " + id,
++          expectedReplacement, actualReplacement);
++    }
++    if (missingReplacemenets.isEmpty()) {
++      return;
++    }
++    Assert.fail("Sql " + sql + " did not produce replacement hints " + missingReplacemenets);
++
+   }
+ 
+   protected void assertEquals(
+@@ -492,6 +549,9 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+   }
+ 
+   private String convertCompletionHints(List<SqlMoniker> hints) {
++    if (hints == null) {
++      return "<<NULL>>";
++    }
+     List<String> list = new ArrayList<String>();
+     for (SqlMoniker hint : hints) {
+       if (hint.getType() != SqlMonikerType.FUNCTION) {
+@@ -602,6 +662,58 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+     assertComplete(sql, list);
+   }
+ 
++  @Test public void testSimplifyStarAlias() {
++    String sql;
++    sql = "select ax^ from (select * from dummy a)";
++    assertSimplify(sql, "SELECT ax _suggest_ FROM ( SELECT * FROM dummy a )");
++  }
++
++  @Test public void testSimlifySubqueryStar() {
++    String sql;
++    sql = "select ax^ from (select (select * from dummy) axc from dummy a)";
++    assertSimplify(sql,
++        "SELECT ax _suggest_ FROM ( SELECT ( SELECT * FROM dummy ) axc FROM dummy a )");
++    assertComplete(sql, "COLUMN(AXC)\n", "ax");
++
++    sql =
++        "select ax^ from (select a.x+0 axa, b.x axb, (select * from dummy) axbc from dummy a, dummy b)";
++    assertSimplify(sql,
++        "SELECT ax _suggest_ FROM ( SELECT a.x+0 axa , b.x axb , ( SELECT * FROM dummy ) axbc FROM dummy a , dummy b )");
++    assertComplete(sql,
++        "COLUMN(AXA)\nCOLUMN(AXB)\nCOLUMN(AXBC)\n", "ax");
++
++    sql = "select ^ from (select * from dummy)";
++    assertSimplify(sql, "SELECT _suggest_ FROM ( SELECT * FROM dummy )");
++
++    sql = "select ^ from (select x.* from dummy x)";
++    assertSimplify(sql, "SELECT _suggest_ FROM ( SELECT x.* FROM dummy x )");
++
++    sql = "select ^ from (select a.x + b.y from dummy a, dummy b)";
++    assertSimplify(sql, "SELECT _suggest_ FROM ( SELECT a.x + b.y FROM dummy a , dummy b )");
++  }
++
++  @Test public void testSimlifySubqueryMultipleFrom() {
++    String sql;
++    // "dummy b" should be removed
++    sql = "select axc from (select (select ^ from dummy) axc from dummy a), dummy b";
++    assertSimplify(sql,
++        "SELECT * FROM ( SELECT ( SELECT _suggest_ FROM dummy ) axc FROM dummy a )");
++
++    // "dummy b" should be removed
++    sql = "select axc from dummy b, (select (select ^ from dummy) axc from dummy a)";
++    assertSimplify(sql,
++        "SELECT * FROM ( SELECT ( SELECT _suggest_ FROM dummy ) axc FROM dummy a )");
++  }
++
++  @Test public void testSimlifyMinus() {
++    String sql;
++    sql = "select ^ from dummy a minus select * from dummy b";
++    assertSimplify(sql, "SELECT _suggest_ FROM dummy a");
++
++    sql = "select * from dummy a minus select ^ from dummy b";
++    assertSimplify(sql, "SELECT _suggest_ FROM dummy b");
++  }
++
+   @Test public void testOnCondition() throws Exception {
+     String sql;
+ 
+@@ -642,14 +754,22 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+     sql =
+         "select a.empno, b.deptno from sales.emp a, sales.dept b "
+             + "where b.deptno=a.^";
+-    assertComplete(sql, EMP_COLUMNS); // where list
++    assertComplete(sql, ImmutableMap.of("COLUMN(COMM)", "COMM"),
++        EMP_COLUMNS); // where list
++
++    sql =
++        "select a.empno, b.deptno from sales.emp a, sales.dept b "
++            + "where b.deptno=a.e^";
++    assertComplete(sql, ImmutableMap.of("COLUMN(ENAME)", "ename"),
++        EMP_COLUMNS_E); // where list
+ 
+     // hints contain no columns, only table aliases, because there are >1
+     // aliases
+     sql =
+         "select a.empno, b.deptno from sales.emp a, sales.dept b "
+             + "where ^dummy=1";
+-    assertHint(sql, AB_TABLES, EXPR_KEYWORDS); // where list
++    assertComplete(sql, ImmutableMap.of("KEYWORD(CURRENT_TIMESTAMP)", "CURRENT_TIMESTAMP"),
++        AB_TABLES, EXPR_KEYWORDS); // where list
+ 
+     sql =
+         "select a.empno, b.deptno from sales.emp a, sales.dept b "
+@@ -833,7 +953,7 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+     sql =
+         "select t. from (select 1 as x, 2 as y from (select x from sales.emp)) as t where ^";
+     String simplified =
+-        "SELECT * FROM ( SELECT 0 AS x , 0 AS y FROM ( SELECT 0 AS x FROM sales.emp ) ) as t WHERE _suggest_";
++        "SELECT * FROM ( SELECT 1 as x , 2 as y FROM ( SELECT x FROM sales.emp ) ) as t WHERE _suggest_";
+     assertSimplify(sql, simplified);
+     assertComplete(sql, EXPR_KEYWORDS, tTable, xyColumns);
+ 
+@@ -1022,15 +1142,15 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+             + "where t.dummy=1";
+     expected =
+         "SELECT t. _suggest_ "
+-            + "FROM ( SELECT 0 AS x , 0 AS y FROM sales.emp ) as t";
++            + "FROM ( SELECT 1 as x , 2 as y FROM sales.emp ) as t";
+     assertSimplify(sql, expected);
+ 
+     sql =
+         "select t. from (select 1 as x, 2 as y from "
+             + "(select x from sales.emp)) as t where ^";
+     expected =
+-        "SELECT * FROM ( SELECT 0 AS x , 0 AS y FROM "
+-            + "( SELECT 0 AS x FROM sales.emp ) ) as t WHERE _suggest_";
++        "SELECT * FROM ( SELECT 1 as x , 2 as y FROM "
++            + "( SELECT x FROM sales.emp ) ) as t WHERE _suggest_";
+     assertSimplify(sql, expected);
+ 
+     sql =
+@@ -1038,8 +1158,8 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+             + "(select 2 as y from (select m from n where)) as t "
+             + "where t.dummy=1";
+     expected =
+-        "SELECT _suggest_ FROM ( SELECT 0 AS x , 0 AS y FROM sales.emp ) "
+-            + ", ( SELECT 0 AS y FROM ( SELECT 0 AS m FROM n ) ) as t";
++        "SELECT _suggest_ FROM ( SELECT 1 as x , 2 as y FROM sales.emp ) "
++            + ", ( SELECT 2 as y FROM ( SELECT m FROM n ) ) as t";
+     assertSimplify(sql, expected);
+ 
+     // Note: completes the missing close paren; wipes out select clause of
+@@ -1050,7 +1170,7 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+ 
+     sql = "select t.^ from (select 1 as x, 2 as y from sales)";
+     expected =
+-        "SELECT t. _suggest_ FROM ( SELECT 0 AS x , 0 AS y FROM sales )";
++        "SELECT t. _suggest_ FROM ( SELECT 1 as x , 2 as y FROM sales )";
+     assertSimplify(sql, expected);
+ 
+     // sub-query in where; note that:
+@@ -1063,7 +1183,7 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+             + "(select 1 as x, 2 as y from sales group by invalid stuff) as t "
+             + "where x in (select deptno from emp where foo + t.^ < 10)";
+     expected =
+-        "SELECT * FROM ( SELECT 0 AS x , 0 AS y FROM sales ) as t "
++        "SELECT * FROM ( SELECT 1 as x , 2 as y FROM sales ) as t "
+             + "WHERE x in ( SELECT * FROM emp WHERE foo + t. _suggest_ < 10 )";
+     assertSimplify(sql, expected);
+ 
+@@ -1113,31 +1233,84 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+         "select // here is from clause\n 'cat' as foobar, 1 as x from t group by t.^ order by 123";
+     expected = "SELECT * FROM t GROUP BY t. _suggest_";
+     assertSimplify(sql, expected);
++
++    // skip comments
++    sql =
++        "select -- here is from clause\n 'cat' as foobar, 1 as x from t group by t.^ order by 123";
++    expected = "SELECT * FROM t GROUP BY t. _suggest_";
++    assertSimplify(sql, expected);
++
++    // skip comments
++    sql =
++        "-- test test \nselect -- here is from \n 'cat' as foobar, 1 as x from t group by t.^ order by 123";
++    expected = "SELECT * FROM t GROUP BY t. _suggest_";
++    assertSimplify(sql, expected);
+   }
+ 
+-  @Test public void testSimpleParserQuotedId() {
++  @WithLex(Lex.SQL_SERVER) @Test public void testSimpleParserQuotedIdSqlServer() {
++    testSimpleParserQuotedIdImpl();
++  }
++
++  @WithLex(Lex.MYSQL) @Test public void testSimpleParserQuotedIdMySql() {
++    testSimpleParserQuotedIdImpl();
++  }
++
++  @WithLex(Lex.JAVA) @Test public void testSimpleParserQuotedIdJava() {
++    testSimpleParserQuotedIdImpl();
++  }
++
++  @Test public void testSimpleParserQuotedIdDefault() {
++    testSimpleParserQuotedIdImpl();
++  }
++
++  private String replaceQuotes(SqlParser.Config parserConfig, String sql) {
++    char openQuote = parserConfig.quoting().string.charAt(0);
++    char closeQuote = openQuote == '[' ? ']' : openQuote;
++    return sql.replace('[', openQuote).replace(']', closeQuote);
++  }
++
++  private void testSimpleParserQuotedIdImpl() {
++    SqlParser.Config parserConfig = tester.getFactory().getParserConfig();
+     String sql;
+     String expected;
+ 
+     // unclosed double-quote
+-    sql = "select * from t where \"^";
+-    expected = "SELECT * FROM t WHERE _suggest_";
++    sql = replaceQuotes(parserConfig, "select * from t where [^");
++    expected = replaceQuotes(parserConfig, "SELECT * FROM t WHERE _suggest_");
+     assertSimplify(sql, expected);
+ 
+     // closed double-quote
+-    sql = "select * from t where \"^\" and x = y";
+-    expected = "SELECT * FROM t WHERE _suggest_ and x = y";
++    sql = replaceQuotes(parserConfig, "select * from t where [^] and x = y");
++    expected = replaceQuotes(parserConfig, "SELECT * FROM t WHERE _suggest_ and x = y");
+     assertSimplify(sql, expected);
+ 
+     // closed double-quote containing extra stuff
+-    sql = "select * from t where \"^foo\" and x = y";
+-    expected = "SELECT * FROM t WHERE _suggest_ and x = y";
++    sql = replaceQuotes(parserConfig, "select * from t where [^foo] and x = y");
++    expected = replaceQuotes(parserConfig, "SELECT * FROM t WHERE _suggest_ and x = y");
++    assertSimplify(sql, expected);
++
++    // escaped double-quote containing extra stuff
++    sql = replaceQuotes(parserConfig, "select * from t where [^f]]oo] and x = y");
++    expected = replaceQuotes(parserConfig, "SELECT * FROM t WHERE _suggest_ and x = y");
+     assertSimplify(sql, expected);
+   }
+ 
+   @Test public void testPartialIdentifier() {
+     String sql = "select * from emp where e^ and emp.deptno = 10";
+-    final String expected =
++    String expected =
++        "COLUMN(EMPNO)\n"
++            + "COLUMN(ENAME)\n"
++            + "KEYWORD(ELEMENT)\n"
++            + "KEYWORD(EXISTS)\n"
++            + "KEYWORD(EXP)\n"
++            + "KEYWORD(EXTRACT)\n"
++            + "TABLE(EMP)\n";
++    assertComplete(sql, expected, "e",
++        ImmutableMap.of("KEYWORD(EXISTS)", "exists",
++            "TABLE(EMP)", "emp"));
++
++    sql = "select * from emp where \"e^ and emp.deptno = 10";
++    expected =
+         "COLUMN(EMPNO)\n"
+             + "COLUMN(ENAME)\n"
+             + "KEYWORD(ELEMENT)\n"
+@@ -1145,7 +1318,22 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+             + "KEYWORD(EXP)\n"
+             + "KEYWORD(EXTRACT)\n"
+             + "TABLE(EMP)\n";
+-    assertComplete(sql, expected, "e");
++    assertComplete(sql, expected, "\"e",
++        ImmutableMap.of("KEYWORD(EXISTS)", "exists",
++            "TABLE(EMP)", "\"EMP\""));
++
++    sql = "select * from emp where E^ and emp.deptno = 10";
++    expected =
++        "COLUMN(EMPNO)\n"
++            + "COLUMN(ENAME)\n"
++            + "KEYWORD(ELEMENT)\n"
++            + "KEYWORD(EXISTS)\n"
++            + "KEYWORD(EXP)\n"
++            + "KEYWORD(EXTRACT)\n"
++            + "TABLE(EMP)\n";
++    assertComplete(sql, expected, "E",
++        ImmutableMap.of("KEYWORD(EXISTS)", "EXISTS",
++            "TABLE(EMP)", "EMP"));
+ 
+     // cursor in middle of word and at end
+     sql = "select * from emp where e^";
+@@ -1153,35 +1341,72 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+ 
+     // longer completion
+     sql = "select * from emp where em^";
+-    assertComplete(sql, EMPNO_EMP, null);
++    assertComplete(sql, EMPNO_EMP, null, ImmutableMap.of("COLUMN(EMPNO)", "empno"));
+ 
+     // word after punctuation
+     sql = "select deptno,em^ from emp where 1+2<3+4";
+-    assertComplete(sql, EMPNO_EMP, null);
++    assertComplete(sql, EMPNO_EMP, null, ImmutableMap.of("COLUMN(EMPNO)", "empno"));
+ 
+     // inside double-quotes, no terminating double-quote.
+     // Only identifiers should be suggested (no keywords),
+     // and suggestion should include double-quotes
+     sql = "select deptno,\"EM^ from emp where 1+2<3+4";
+-    assertComplete(sql, EMPNO_EMP, "\"EM");
++    assertComplete(sql, EMPNO_EMP, "\"EM", ImmutableMap.of("COLUMN(EMPNO)", "\"EMPNO\""));
+ 
+-    // inside double-quotes, match is case-sensitive
++    // inside double-quotes, match is case-insensitive as well
+     sql = "select deptno,\"em^ from emp where 1+2<3+4";
+-    assertComplete(sql, "", "\"em");
++    assertComplete(sql, EMPNO_EMP, "\"em", ImmutableMap.of("COLUMN(EMPNO)", "\"EMPNO\""));
++
++    // when input strings has mixed casing, match should be case-sensitive
++    sql = "select deptno,eM^ from emp where 1+2<3+4";
++    assertComplete(sql, "", "eM");
++
++    // when input strings has mixed casing, match should be case-sensitive
++    sql = "select deptno,\"eM^ from emp where 1+2<3+4";
++    assertComplete(sql, "", "\"eM");
+ 
+     // eat up following double-quote
+     sql = "select deptno,\"EM^ps\" from emp where 1+2<3+4";
+-    assertComplete(sql, EMPNO_EMP, "\"EM");
++    assertComplete(sql, EMPNO_EMP, "\"EM", ImmutableMap.of("COLUMN(EMPNO)", "\"EMPNO\""));
+ 
+     // closing double-quote is at very end of string
+     sql = "select * from emp where 5 = \"EM^xxx\"";
+-    assertComplete(sql, EMPNO_EMP, "\"EM");
++    assertComplete(sql, EMPNO_EMP, "\"EM", ImmutableMap.of("COLUMN(EMPNO)", "\"EMPNO\""));
+ 
+     // just before dot
+     sql = "select emp.^name from emp";
+     assertComplete(sql, EMP_COLUMNS, STAR_KEYWORD);
+   }
+ 
++  @Test @WithLex(Lex.JAVA) public void testAdviceKeywordsJava() {
++    String sql;
++    sql = "select deptno, exi^ from emp where 1+2<3+4";
++    assertComplete(sql, "KEYWORD(EXISTS)\n", "exi",
++        ImmutableMap.of("KEYWORD(EXISTS)", "exists"));
++  }
++
++  @Test @WithLex(Lex.JAVA) public void testAdviceMixedCase() {
++    String sql;
++    sql = "select is^ from (select 1 isOne from emp)";
++    assertComplete(sql, "COLUMN(isOne)\n", "is",
++        ImmutableMap.of("COLUMN(isOne)", "isOne"));
++  }
++
++  @Test @WithLex(Lex.JAVA) public void testAdviceExpression() {
++    String sql;
++    sql = "select s.`count`+s.co^ from (select 1 `count` from emp) s";
++    assertComplete(sql, "COLUMN(count)\n", "co",
++        ImmutableMap.of("COLUMN(count)", "`count`"));
++  }
++
++  @Test @WithLex(Lex.JAVA) public void testAdviceEmptyFrom() {
++    String sql;
++    sql = "select * from^";
++    assertComplete(sql, "KEYWORD(FROM)\n", "from",
++        ImmutableMap.of("KEYWORD(FROM)", "from"));
++  }
++
++  @Ignore("Inserts are not supported by SimpleParser yet")
+   @Test public void testInsert() throws Exception {
+     String sql;
+     sql = "insert into emp(empno, mgr) select ^ from dept a";
+@@ -1204,6 +1429,129 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+     assertComplete(sql, "", null);
+   }
+ 
++  @Test public void testNestSchema() throws Exception {
++    String sql;
++    sql = "select * from sales.n^";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "n",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "nest"));
++
++    sql = "select * from sales.\"n^asfasdf";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "\"n",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "\"NEST\""));
++
++    sql = "select * from sales.n^est";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "n",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "nest"));
++
++    sql = "select * from sales.nu^";
++    assertComplete(sql, "", "nu");
++  }
++
++  @Ignore("The set of completion results is empty")
++  @Test public void testNestTable1() throws Exception {
++    String sql;
++    // select scott.emp.deptno from scott.emp; # valid
++    sql = "select catalog.sales.emp.em^ from catalog.sales.emp";
++    assertComplete(
++        sql,
++        "COLUMN(EMPNO)\n",
++        "em",
++        ImmutableMap.of("COLUMN(EMPNO)", "empno"));
++
++    sql = "select catalog.sales.em^ from catalog.sales.emp";
++    assertComplete(
++        sql,
++        "TABLE(EMP)\n",
++        "em",
++        ImmutableMap.of("TABLE(EMP)", "emp"));
++  }
++
++  @Test public void testNestTable2() throws Exception {
++    String sql;
++    // select scott.emp.deptno from scott.emp as e; # not valid
++    sql = "select catalog.sales.emp.em^ from catalog.sales.emp as e";
++    assertComplete(
++        sql,
++        "",
++        "em");
++  }
++
++
++  @Ignore("The set of completion results is empty")
++  @Test public void testNestTable3() throws Exception {
++    String sql;
++    // select scott.emp.deptno from emp; # valid
++    sql = "select catalog.sales.emp.em^ from emp";
++    assertComplete(
++        sql,
++        "COLUMN(EMPNO)\n",
++        "em",
++        ImmutableMap.of("COLUMN(EMP)", "empno"));
++
++    sql = "select catalog.sales.em^ from emp";
++    assertComplete(
++        sql,
++        "TABLE(EMP)\n",
++        "em",
++        ImmutableMap.of("TABLE(EMP)", "emp"));
++  }
++
++  @Test public void testNestTable4() throws Exception {
++    String sql;
++    // select scott.emp.deptno from emp as emp; # not valid
++    sql = "select catalog.sales.emp.em^ from catalog.sales.emp as emp";
++    assertComplete(
++        sql,
++        "",
++        "em");
++  }
++
++  @Test public void testNestTableSchemaMustMatch() throws Exception {
++    String sql;
++    // select foo.emp.deptno from emp; # not valid
++    sql = "select sales.nest.em^ from catalog.sales.emp_r";
++    assertComplete(
++        sql,
++        "",
++        "em");
++  }
++
++  @WithLex(Lex.SQL_SERVER) @Test public void testNestSchemaSqlServer() throws Exception {
++    String sql;
++    sql = "select * from SALES.N^";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "N",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "NEST"));
++
++    sql = "select * from SALES.[n^asfasdf";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "[n",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "[NEST]"));
++
++    sql = "select * from SALES.[N^est";
++    assertComplete(
++        sql,
++        "SCHEMA(CATALOG.SALES.NEST)\n",
++        "[N",
++        ImmutableMap.of("SCHEMA(CATALOG.SALES.NEST)", "[NEST]"));
++
++    sql = "select * from SALES.NU^";
++    assertComplete(sql, "", "NU");
++  }
++
+   @Test public void testUnion() throws Exception {
+     // we simplify set ops such as UNION by removing other queries -
+     // thereby avoiding validation errors due to mismatched select lists
+@@ -1224,6 +1572,15 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+     simplified = "SELECT * FROM emp GROUP BY _suggest_";
+     assertSimplify(sql, simplified);
+   }
++
++  @WithLex(Lex.SQL_SERVER) @Test public void testMssql() {
++    String sql =
++        "select 1 from [emp] union select 2 from [DEPT] a where ^ and deptno < 5";
++    String simplified =
++        "SELECT * FROM [DEPT] a WHERE _suggest_ and deptno < 5";
++    assertSimplify(sql, simplified);
++    assertComplete(sql, EXPR_KEYWORDS, Arrays.asList("TABLE(a)"), DEPT_COLUMNS);
++  }
+ }
+ 
+ // End SqlAdvisorTest.java
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlTestFactory.java b/core/src/test/java/org/apache/calcite/sql/test/SqlTestFactory.java
+index 4abf86708..c3e94cf62 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlTestFactory.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlTestFactory.java
+@@ -107,6 +107,10 @@ public class SqlTestFactory {
+     return opTab;
+   }
+ 
++  public SqlParser.Config getParserConfig() {
++    return parserConfig.get();
++  }
++
+   public SqlParser createParser(String sql) {
+     return SqlParser.create(sql, parserConfig.get());
+   }
+@@ -117,6 +121,7 @@ public class SqlTestFactory {
+         .setUnquotedCasing((Casing) options.get("unquotedCasing"))
+         .setQuotedCasing((Casing) options.get("quotedCasing"))
+         .setConformance((SqlConformance) options.get("conformance"))
++        .setCaseSensitive((boolean) options.get("caseSensitive"))
+         .build();
+   }
+ 
+@@ -130,7 +135,7 @@ public class SqlTestFactory {
+   public SqlAdvisor createAdvisor() {
+     SqlValidator validator = getValidator();
+     if (validator instanceof SqlValidatorWithHints) {
+-      return new SqlAdvisor((SqlValidatorWithHints) validator);
++      return new SqlAdvisor((SqlValidatorWithHints) validator, parserConfig.get());
+     }
+     throw new UnsupportedOperationException(
+         "Validator should implement SqlValidatorWithHints, actual validator is " + validator);
+diff --git a/core/src/test/java/org/apache/calcite/test/CalciteSuite.java b/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
+index 7042010a0..5a8da4ce3 100644
+--- a/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
++++ b/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
+@@ -165,6 +165,7 @@ import org.junit.runners.Suite;
+     ProfilerTest.class,
+     LatticeTest.class,
+     ReflectiveSchemaTest.class,
++    SqlAdvisorJdbcTest.class,
+     JdbcTest.class,
+     CoreQuidemTest.class,
+     CalciteRemoteDriverTest.class,
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 70ffe1d17..11551e159 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -69,7 +69,6 @@ import org.apache.calcite.schema.SchemaFactory;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.TableFactory;
+-import org.apache.calcite.schema.TableFunction;
+ import org.apache.calcite.schema.TableMacro;
+ import org.apache.calcite.schema.TranslatableTable;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+@@ -84,10 +83,8 @@ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlSpecialOperator;
+-import org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+-import org.apache.calcite.sql.parser.SqlParserUtil;
+ import org.apache.calcite.sql.parser.impl.SqlParserImpl;
+ import org.apache.calcite.util.Bug;
+ import org.apache.calcite.util.JsonBuilder;
+@@ -400,107 +397,6 @@ public class JdbcTest {
+     }
+   }
+ 
+-
+-
+-  /**
+-   * Tests {@link org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction}.
+-   */
+-  @Test public void testSqlAdvisorGetHintsFunction()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select e.e^ from \"emps\" e",
+-        CalciteAssert.checkResultUnordered(
+-            "id=e; names=null; type=MATCH",
+-            "id=empid; names=[empid]; type=COLUMN"));
+-  }
+-
+-  @Test public void testSqlAdvisorNonExistingColumn()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select e.empdid_wrong_name.^ from \"hr\".\"emps\" e",
+-        CalciteAssert.checkResultUnordered(
+-            "id=*; names=[*]; type=KEYWORD",
+-            "id=; names=null; type=MATCH"));
+-  }
+-
+-  @Test public void testSqlAdvisorNonStructColumn()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select e.\"empid\".^ from \"hr\".\"emps\" e",
+-        CalciteAssert.checkResultUnordered(
+-            "id=*; names=[*]; type=KEYWORD",
+-            "id=; names=null; type=MATCH"));
+-  }
+-
+-  @Test public void testSqlAdvisorSubSchema()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select * from \"hr\".^.test_test_test",
+-        CalciteAssert.checkResultUnordered(
+-            "id=; names=null; type=MATCH",
+-            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
+-            "id=hr.depts; names=[hr, depts]; type=TABLE",
+-            "id=hr.emps; names=[hr, emps]; type=TABLE",
+-            "id=hr.locations; names=[hr, locations]; type=TABLE",
+-            "id=hr; names=[hr]; type=SCHEMA"));
+-  }
+-
+-  @Test public void testSqlAdvisorTableInSchema()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select * from \"hr\".^",
+-        CalciteAssert.checkResultUnordered(
+-            "id=; names=null; type=MATCH",
+-            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
+-            "id=hr.depts; names=[hr, depts]; type=TABLE",
+-            "id=hr.emps; names=[hr, emps]; type=TABLE",
+-            "id=hr.locations; names=[hr, locations]; type=TABLE",
+-            "id=hr; names=[hr]; type=SCHEMA"));
+-  }
+-
+-  /**
+-   * Tests {@link org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction}.
+-   */
+-  @Test public void testSqlAdvisorSchemaNames()
+-      throws SQLException, ClassNotFoundException {
+-    adviseSql("select empid from \"emps\" e, ^",
+-        CalciteAssert.checkResultUnordered(
+-            "id=; names=null; type=MATCH",
+-            "id=(; names=[(]; type=KEYWORD",
+-            "id=LATERAL; names=[LATERAL]; type=KEYWORD",
+-            "id=TABLE; names=[TABLE]; type=KEYWORD",
+-            "id=UNNEST; names=[UNNEST]; type=KEYWORD",
+-            "id=hr; names=[hr]; type=SCHEMA",
+-            "id=metadata; names=[metadata]; type=SCHEMA",
+-            "id=s; names=[s]; type=SCHEMA",
+-            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
+-            "id=hr.depts; names=[hr, depts]; type=TABLE",
+-            "id=hr.emps; names=[hr, emps]; type=TABLE",
+-            "id=hr.locations; names=[hr, locations]; type=TABLE"));
+-  }
+-
+-  private void adviseSql(String sql, Consumer<ResultSet> checker)
+-      throws ClassNotFoundException, SQLException {
+-    Properties info = new Properties();
+-    info.put("lex", "JAVA");
+-    info.put("quoting", "DOUBLE_QUOTE");
+-    Connection connection =
+-        DriverManager.getConnection("jdbc:calcite:", info);
+-    CalciteConnection calciteConnection =
+-        connection.unwrap(CalciteConnection.class);
+-    SchemaPlus rootSchema = calciteConnection.getRootSchema();
+-    rootSchema.add("hr", new ReflectiveSchema(new HrSchema()));
+-    SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
+-    calciteConnection.setSchema("hr");
+-    final TableFunction table =
+-        new SqlAdvisorGetHintsFunction();
+-    schema.add("get_hints", table);
+-    PreparedStatement ps = connection.prepareStatement("select *\n"
+-        + "from table(\"s\".\"get_hints\"(?, ?)) as t(id, names, type)");
+-    SqlParserUtil.StringAndPos sap = SqlParserUtil.findPos(sql);
+-    ps.setString(1, sap.sql);
+-    ps.setInt(2, sap.cursor);
+-    final ResultSet resultSet = ps.executeQuery();
+-    checker.accept(resultSet);
+-    resultSet.close();
+-    connection.close();
+-  }
+-
+   /**
+    * Tests a relation that is accessed via method syntax.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java b/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java
+new file mode 100644
+index 000000000..907ec6371
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java
+@@ -0,0 +1,172 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.apache.calcite.adapter.java.ReflectiveSchema;
++import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.schema.SchemaPlus;
++import org.apache.calcite.schema.TableFunction;
++import org.apache.calcite.schema.impl.AbstractSchema;
++import org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction;
++import org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction2;
++import org.apache.calcite.sql.parser.SqlParserUtil;
++
++import org.junit.Test;
++
++import java.sql.Connection;
++import java.sql.DriverManager;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.sql.SQLException;
++import java.util.Properties;
++import java.util.function.Consumer;
++
++/**
++ * Tests for {@link org.apache.calcite.sql.advise.SqlAdvisor}.
++ */
++public class SqlAdvisorJdbcTest {
++
++  private void adviseSql(int apiVersion, String sql, Consumer<ResultSet> checker)
++      throws SQLException {
++    Properties info = new Properties();
++    if (apiVersion == 1) {
++      info.put("lex", "JAVA");
++      info.put("quoting", "DOUBLE_QUOTE");
++    } else if (apiVersion == 2) {
++      info.put("lex", "SQL_SERVER");
++      info.put("quoting", "BRACKET");
++    }
++    Connection connection =
++        DriverManager.getConnection("jdbc:calcite:", info);
++    CalciteConnection calciteConnection =
++        connection.unwrap(CalciteConnection.class);
++    SchemaPlus rootSchema = calciteConnection.getRootSchema();
++    rootSchema.add("hr", new ReflectiveSchema(new JdbcTest.HrSchema()));
++    SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
++    calciteConnection.setSchema("hr");
++    final TableFunction getHints =
++        apiVersion == 1 ? new SqlAdvisorGetHintsFunction() : new SqlAdvisorGetHintsFunction2();
++    schema.add("get_hints", getHints);
++    String getHintsSql;
++    if (apiVersion == 1) {
++      getHintsSql = "select id, names, type from table(\"s\".\"get_hints\"(?, ?)) as t";
++    } else {
++      getHintsSql = "select id, names, type, replacement from table([s].[get_hints](?, ?)) as t";
++    }
++
++    PreparedStatement ps = connection.prepareStatement(getHintsSql);
++    SqlParserUtil.StringAndPos sap = SqlParserUtil.findPos(sql);
++    ps.setString(1, sap.sql);
++    ps.setInt(2, sap.cursor);
++    final ResultSet resultSet = ps.executeQuery();
++    checker.accept(resultSet);
++    resultSet.close();
++    connection.close();
++  }
++
++  @Test public void testSqlAdvisorGetHintsFunction()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select e.e^ from \"emps\" e",
++        CalciteAssert.checkResultUnordered(
++            "id=e; names=null; type=MATCH",
++            "id=empid; names=[empid]; type=COLUMN"));
++  }
++
++  @Test public void testSqlAdvisorGetHintsFunction2()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(2, "select [e].e^ from [emps] e",
++        CalciteAssert.checkResultUnordered(
++            "id=e; names=null; type=MATCH; replacement=null",
++            "id=empid; names=[empid]; type=COLUMN; replacement=empid"));
++  }
++
++  @Test public void testSqlAdvisorNonExistingColumn()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select e.empdid_wrong_name.^ from \"hr\".\"emps\" e",
++        CalciteAssert.checkResultUnordered(
++            "id=*; names=[*]; type=KEYWORD",
++            "id=; names=null; type=MATCH"));
++  }
++
++  @Test public void testSqlAdvisorNonStructColumn()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select e.\"empid\".^ from \"hr\".\"emps\" e",
++        CalciteAssert.checkResultUnordered(
++            "id=*; names=[*]; type=KEYWORD",
++            "id=; names=null; type=MATCH"));
++  }
++
++  @Test public void testSqlAdvisorSubSchema()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select * from \"hr\".^.test_test_test",
++        CalciteAssert.checkResultUnordered(
++            "id=; names=null; type=MATCH",
++            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
++            "id=hr.depts; names=[hr, depts]; type=TABLE",
++            "id=hr.emps; names=[hr, emps]; type=TABLE",
++            "id=hr.locations; names=[hr, locations]; type=TABLE",
++            "id=hr; names=[hr]; type=SCHEMA"));
++  }
++
++  @Test public void testSqlAdvisorSubSchema2()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(2, "select * from [hr].^.test_test_test",
++        CalciteAssert.checkResultUnordered(
++            "id=; names=null; type=MATCH; replacement=null",
++            "id=hr.dependents; names=[hr, dependents]; type=TABLE; replacement=dependents",
++            "id=hr.depts; names=[hr, depts]; type=TABLE; replacement=depts",
++            "id=hr.emps; names=[hr, emps]; type=TABLE; replacement=emps",
++            "id=hr.locations; names=[hr, locations]; type=TABLE; replacement=locations",
++            "id=hr; names=[hr]; type=SCHEMA; replacement=hr"));
++  }
++
++  @Test public void testSqlAdvisorTableInSchema()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select * from \"hr\".^",
++        CalciteAssert.checkResultUnordered(
++            "id=; names=null; type=MATCH",
++            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
++            "id=hr.depts; names=[hr, depts]; type=TABLE",
++            "id=hr.emps; names=[hr, emps]; type=TABLE",
++            "id=hr.locations; names=[hr, locations]; type=TABLE",
++            "id=hr; names=[hr]; type=SCHEMA"));
++  }
++
++  /**
++   * Tests {@link org.apache.calcite.sql.advise.SqlAdvisorGetHintsFunction}.
++   */
++  @Test public void testSqlAdvisorSchemaNames()
++      throws SQLException, ClassNotFoundException {
++    adviseSql(1, "select empid from \"emps\" e, ^",
++        CalciteAssert.checkResultUnordered(
++            "id=; names=null; type=MATCH",
++            "id=(; names=[(]; type=KEYWORD",
++            "id=LATERAL; names=[LATERAL]; type=KEYWORD",
++            "id=TABLE; names=[TABLE]; type=KEYWORD",
++            "id=UNNEST; names=[UNNEST]; type=KEYWORD",
++            "id=hr; names=[hr]; type=SCHEMA",
++            "id=metadata; names=[metadata]; type=SCHEMA",
++            "id=s; names=[s]; type=SCHEMA",
++            "id=hr.dependents; names=[hr, dependents]; type=TABLE",
++            "id=hr.depts; names=[hr, depts]; type=TABLE",
++            "id=hr.emps; names=[hr, emps]; type=TABLE",
++            "id=hr.locations; names=[hr, locations]; type=TABLE"));
++  }
++
++}
++
++// End SqlAdvisorJdbcTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTestCase.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTestCase.java
+index a281c1cf1..9160d5791 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTestCase.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTestCase.java
+@@ -33,6 +33,10 @@ import org.apache.calcite.test.catalog.MockCatalogReaderExtended;
+ import org.apache.calcite.util.TestUtil;
+ import org.apache.calcite.util.Util;
+ 
++import org.junit.rules.MethodRule;
++import org.junit.runners.model.FrameworkMethod;
++import org.junit.runners.model.Statement;
++
+ import java.nio.charset.Charset;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
+@@ -76,6 +80,8 @@ public class SqlValidatorTestCase {
+       new SqlTesterImpl(EXTENDED_TEST_FACTORY)
+           .withConformance(SqlConformanceEnum.LENIENT);
+ 
++  public static final MethodRule TESTER_CONFIGURATION_RULE = new TesterConfigurationRule();
++
+   //~ Instance fields --------------------------------------------------------
+ 
+   protected SqlTester tester;
+@@ -635,6 +641,30 @@ public class SqlValidatorTestCase {
+       return new Sql(tester, sql.replace("^", ""), true);
+     }
+   }
++
++  /**
++   * Enables to configure {@link #tester} behavior on a per-test basis.
++   * {@code tester} object is created in the test object constructor, and there's no
++   * trivial way to override its features.
++   * <p>This JUnit rule enables post-process test object on a per test method basis</p>
++   */
++  private static class TesterConfigurationRule implements MethodRule {
++    @Override public Statement apply(Statement statement, FrameworkMethod frameworkMethod,
++        Object o) {
++      return new Statement() {
++        @Override public void evaluate() throws Throwable {
++          SqlValidatorTestCase tc = (SqlValidatorTestCase) o;
++          SqlTester tester = tc.tester;
++          WithLex lex = frameworkMethod.getAnnotation(WithLex.class);
++          if (lex != null) {
++            tester = tester.withLex(lex.value());
++          }
++          tc.tester = tester;
++          statement.evaluate();
++        }
++      };
++    }
++  }
+ }
+ 
+ // End SqlValidatorTestCase.java
+diff --git a/core/src/test/java/org/apache/calcite/test/WithLex.java b/core/src/test/java/org/apache/calcite/test/WithLex.java
+new file mode 100644
+index 000000000..f6ef643e6
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/WithLex.java
+@@ -0,0 +1,35 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.apache.calcite.config.Lex;
++
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * Annotation that indicates that test method should be run with given lex configuration.
++ */
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.METHOD})
++public @interface WithLex {
++  Lex value() default Lex.ORACLE;
++}
++
++// End WithLex.java

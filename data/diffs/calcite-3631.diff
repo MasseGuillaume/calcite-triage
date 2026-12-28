@@ -1,0 +1,257 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index c1288c730..0e1f37140 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -273,6 +273,7 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TO_BASE64;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TO_CHAR;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TO_CODE_POINTS;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TO_HEX;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.TO_TIMESTAMP_LTZ;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TRANSLATE3;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TRUNC;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.TRY_CAST;
+@@ -764,6 +765,9 @@ public class RexImpTable {
+       defineMethod(TIMESTAMP, BuiltInMethod.TIMESTAMP.method,
+           NullPolicy.STRICT);
+ 
++      // Snowflake Datetime constructors
++      map.put(TO_TIMESTAMP_LTZ, new ToTimestampLtzImplementor());
++
+       // Datetime parsing methods
+       defineReflective(PARSE_DATE, BuiltInMethod.PARSE_DATE.method);
+       defineReflective(PARSE_DATETIME, BuiltInMethod.PARSE_DATETIME.method);
+@@ -2480,6 +2484,31 @@ public class RexImpTable {
+     }
+   }
+ 
++  /** Implementor for the {@code TO_TIMESTAMP_LTZ} function. */
++  private static class ToTimestampLtzImplementor extends AbstractRexCallImplementor {
++
++    ToTimestampLtzImplementor() {
++      super("TO_TIMESTAMP_LTZ", NullPolicy.STRICT, false);
++    }
++
++    @Override Expression implementSafe(final RexToLixTranslator translator,
++      final RexCall call, final List<Expression> argValueList) {
++      final RelDataType type = call.operands.get(0).getType();
++      Method method;
++      switch (type.getSqlTypeName()) {
++      case DATE:
++        method = BuiltInMethod.TO_TIMESTAMP_LTZ_DATE.method;
++        break;
++      case TIMESTAMP:
++        method = BuiltInMethod.TO_TIMESTAMP_LTZ_TIMESTAMP.method;
++        break;
++      default:
++        method = BuiltInMethod.TO_TIMESTAMP_LTZ.method;
++      }
++      return Expressions.call(method, argValueList);
++    }
++  }
++
+   /** Implementor for the {@code MONTHNAME} and {@code DAYNAME} functions.
+    * Each takes a {@link java.util.Locale} argument. */
+   private static class PeriodNameImplementor extends AbstractRexCallImplementor {
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index abc2b7e3c..0f659b635 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -4461,6 +4461,58 @@ public class SqlFunctions {
+         / (1000L * 1000L)); // milli > micro > nano
+   }
+ 
++  /** SQL {@code TO_TIMESTAMP_LTZ(date)} function
++  * for a date values. */
++  public static long toTimestampLtzDate(int days) {
++    return timestamp(days);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestampSeconds)}
++  * function for long values. */
++  public static long toTimestampLtz(long timestampSeconds) {
++    return toTimestampLtz(timestampSeconds, 0);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestampSeconds)} function
++  * for BigDecimal values. */
++  public static long toTimestampLtz(BigDecimal timestampSeconds) {
++    return toTimestampLtz(timestampSeconds.longValue(), 0);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestampSeconds, scale)}
++  * function for BigDecimal values with a specified scale.
++  * The scale parameter describes how many orders of magnitude
++  * the unit of timestampSeconds is from seconds. If the scale is 0,
++  * it is already in seconds, if it is 3, then it is in
++  * milliseconds, etc.
++  * For example, TO_TIMESTAMP_LTZ(86400, 9) should return
++  * the TIMESTAMP WITH LOCAL TIME ZONE that is 86400 nanoseconds
++  * after UTC Epoch. */
++  public static long toTimestampLtz(BigDecimal timestampSeconds, int scale) {
++    return toTimestampLtz(timestampSeconds.longValue(), scale);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestampSeconds, scale)}
++  * function for long values with a specified scale. */
++  public static long toTimestampLtz(long timestampSeconds, int scale) {
++    // 0 means seconds but we receive milliseconds so must adjust
++    final int trueScale = 3 - scale;
++    final double multiplier = Math.pow(10, trueScale);
++    return (long) (timestampSeconds * multiplier);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestampSeconds, scale)}
++  * function for a String expression of a timestamp. */
++  public static long toTimestampLtz(String timestamp) {
++    return timestamp(timestamp);
++  }
++
++  /** SQL {@code TO_TIMESTAMP_LTZ(timestamp)} function
++  * for a timestamp. */
++  public static long toTimestampLtzTimestamp(long timestampMillis) {
++    return timestamp(timestampMillis, "UTC");
++  }
++
+   public static @PolyNull Long toTimestampWithLocalTimeZone(@PolyNull String v) {
+     if (v == null) {
+       return castNonNull(null);
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index d4c8b9d1e..40ae653c9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -1610,6 +1610,37 @@ public abstract class SqlLibraryOperators {
+           OperandTypes.STRING_STRING,
+           SqlFunctionCategory.TIMEDATE);
+ 
++  /** The "TO_TIMESTAMP_LTZ" function returns a Calcite
++   * {@code TIMESTAMP WITH LOCAL TIME ZONE}, which
++   * is stored as milliseconds since UTC Epoch.
++   * It has the following overloads (Snowflake also
++   * supports a variant and quoted integer overload but
++   * those are not yet supported):
++   *
++   * <ul>
++   *   <li>{@code TO_TIMESTAMP_LTZ(numeric[, scale)]}
++   *   <li>{@code TO_TIMESTAMP_LTZ(date)} (uses UTC)
++   *   <li>{@code TO_TIMESTAMP_LTZ(timestamp)} (uses UTC)
++   *   <li>{@code TO_TIMESTAMP_LTZ(string[, format)]}
++   * </ul>
++   */
++  @LibraryOperator(libraries = {SNOWFLAKE})
++  public static final SqlFunction TO_TIMESTAMP_LTZ =
++      SqlBasicFunction.create("TO_TIMESTAMP_LTZ",
++          ReturnTypes.TIMESTAMP_LTZ.andThen(SqlTypeTransforms.TO_NULLABLE),
++          OperandTypes.or(
++              // TO_TIMESTAMP_LTZ(numeric)
++              OperandTypes.NUMERIC,
++              // TO_TIMESTAMP_LTZ(numeric, scale),
++              OperandTypes.NUMERIC_INTEGER,
++              // TO_TIMESTAMP_LTZ(date)
++              OperandTypes.DATE,
++              // TO_TIMESTAMP_LTZ(timestamp)
++              OperandTypes.TIMESTAMP_NTZ,
++              // TO_TIMESTAMP_LTZ(string)
++              OperandTypes.CHARACTER),
++          SqlFunctionCategory.TIMEDATE);
++
+   /**
+    * The "PARSE_TIME(string, string)" function (BigQuery);
+    * converts a string representation of time to a TIME value.
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 142f1d30d..f7f879854 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -630,6 +630,9 @@ public enum BuiltInMethod {
+   DATETIME(SqlFunctions.class, "datetime", long.class),
+   TIME(SqlFunctions.class, "time", int.class),
+   TIMESTAMP(SqlFunctions.class, "timestamp", long.class),
++  TO_TIMESTAMP_LTZ(SqlFunctions.class, "toTimestampLtz", long.class),
++  TO_TIMESTAMP_LTZ_DATE(SqlFunctions.class, "toTimestampLtzDate", int.class),
++  TO_TIMESTAMP_LTZ_TIMESTAMP(SqlFunctions.class, "toTimestampLtzTimestamp", long.class),
+   PARSE_DATE(SqlFunctions.DateParseFunction.class, "parseDate", String.class,
+       String.class),
+   PARSE_DATETIME(SqlFunctions.DateParseFunction.class, "parseDatetime",
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 3f9744854..c22e1ab63 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2746,7 +2746,7 @@ In the following:
+ | h s | FORMAT_NUMBER(value, decimalVal)             | Formats the number *value* like '#,###,###.##', rounded to decimal places *decimalVal*. If *decimalVal* is 0, the result has no decimal point or fractional part
+ | h s | FORMAT_NUMBER(value, format)                 | Formats the number *value* to MySQL's FORMAT *format*, like '#,###,###.##0.00'
+ | b | FORMAT_TIME(string, time)                      | Formats *time* according to the specified format *string*
+-| b | FORMAT_TIMESTAMP(string timestamp)             | Formats *timestamp* according to the specified format *string*
++| b | FORMAT_TIMESTAMP(string, timestamp)            | Formats *timestamp* according to the specified format *string*
+ | s | GETBIT(value, position)                        | Equivalent to `BIT_GET(value, position)`
+ | b o | GREATEST(expr [, expr ]*)                    | Returns the greatest of the expressions
+ | b h s | IF(condition, value1, value2)              | Returns *value1* if *condition* is TRUE, *value2* otherwise
+@@ -2863,6 +2863,10 @@ In the following:
+ | b | TO_CODE_POINTS(string)                         | Converts *string* to an array of integers that represent code points or extended ASCII character values
+ | o p | TO_DATE(string, format)                      | Converts *string* to a date using the format *format*
+ | o p | TO_TIMESTAMP(string, format)                 | Converts *string* to a timestamp using the format *format*
++| f | TO_TIMESTAMP_LTZ(date)                         | Equivalent to `TIMESTAMP(date)`
++| f | TO_TIMESTAMP_LTZ(numeric [, scale ])           | Returns the TIMESTAMP WITH LOCAL TIME ZONE that is *numeric* seconds or fractional seconds (depending on *scale*) after 1970-01-01 00:00:00
++| f | TO_TIMESTAMP_LTZ(string)                       | Converts *string* to a TIMESTAMP WITH LOCAL TIME ZONE
++| f | TO_TIMESTAMP_LTZ(timestamp)                    | Equivalent to `TIMESTAMP(timestamp)`
+ | b o p | TRANSLATE(expr, fromString, toString)      | Returns *expr* with all occurrences of each character in *fromString* replaced by its corresponding character in *toString*. Characters in *expr* that are not in *fromString* are not replaced
+ | b | TRUNC(numeric1 [, numeric2 ])                  | Truncates *numeric1* to optionally *numeric2* (if not specified 0) places right to the decimal point
+ | q | TRY_CAST(value AS type)                        | Converts *value* to *type*, returning NULL if conversion fails
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 2eb931d85..aa016f666 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -8747,6 +8747,55 @@ public class SqlOperatorTest {
+     }
+   }
+ 
++  /** Tests the {@code TO_TIMESTAMP_LTZ} operator. */
++  @Test void testToTimestampLtzFunc() {
++    final SqlOperatorFixture f0 = fixture();
++    f0.setFor(SqlLibraryOperators.TO_TIMESTAMP_LTZ);
++    f0.checkFails("^TO_TIMESTAMP_LTZ(1)^",
++        "No match found for function signature "
++        + "TO_TIMESTAMP_LTZ\\(<NUMERIC>\\)", false);
++    final SqlOperatorFixture f = f0.withLibrary(SqlLibrary.SNOWFLAKE);
++    // TO_TIMESTAMP_LTZ(numeric)
++    f.checkScalar("to_timestamp_ltz(0)",
++        "1970-01-01 00:00:00",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkScalar("to_timestamp_ltz(123456)",
++        "1970-01-02 10:17:36",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkScalar("to_timestamp_ltz(123456.78)",
++        "1970-01-02 10:17:36",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkNull("to_timestamp_ltz(null)");
++    // TO_TIMESTAMP_LTZ(numeric, scale)
++    f.checkScalar("to_timestamp_ltz(123456, 3)",
++        "1970-01-01 00:02:03",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkScalar("to_timestamp_ltz(123456891234343434, 9)",
++        "1973-11-29 21:34:51",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkScalar("to_timestamp_ltz(12345689.123, 2)",
++        "1970-01-02 10:17:36",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkNull("to_timestamp_ltz(null, 2)");
++    // TO_TIMESTAMP_LTZ(date)
++    f.checkScalar("to_timestamp_ltz(date '2008-12-25')",
++        "2008-12-25 00:00:00",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    f.checkNull("to_timestamp_ltz(null)");
++    // TO_TIMESTAMP_LTZ(timestamp)
++    f.checkScalar("to_timestamp_ltz(timestamp '2008-12-25 15:30:00')",
++        "2008-12-25 15:30:00",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    // TO_TIMESTAMP_LTZ(string)
++    f.checkScalar("to_timestamp_ltz('2008-12-25 15:30:00')",
++        "2008-12-25 15:30:00",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++    // TO_TIMESTAMP_LTZ(string)
++    f.checkScalar("to_timestamp_ltz('2008-12-25 15:30:00')",
++        "2008-12-25 15:30:00",
++        "TIMESTAMP_WITH_LOCAL_TIME_ZONE(0) NOT NULL");
++  }
++
+   @Test void testLastDayFunc() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.LAST_DAY, VmName.EXPAND);

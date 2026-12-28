@@ -1,0 +1,167 @@
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index 08fd94126..83ba5dc63 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -78,6 +78,10 @@ jobs:
+     name: 'macOS (JDK 13)'
+     runs-on: macos-latest
+     steps:
++      - script:
++        title: time zone information
++        inputs:
++          - content: date -R
+       - uses: actions/checkout@v2
+         with:
+           fetch-depth: 50
+diff --git a/.travis.yml b/.travis.yml
+index dc73493a4..1a0871b18 100644
+--- a/.travis.yml
++++ b/.travis.yml
+@@ -43,4 +43,7 @@ before_cache:
+   - rm -f  $HOME/.gradle/caches/modules-2/modules-2.lock
+   - rm -fr $HOME/.gradle/caches/*/plugin-resolution/
+ 
++before_install:
++  - date
++
+ # End .travis.yml
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 7a44f8c3a..a907fedf4 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -55,6 +55,8 @@ import java.sql.SQLException;
+ import java.sql.Timestamp;
+ import java.text.DecimalFormat;
+ import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.LocalTime;
+ import java.time.format.DateTimeFormatter;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+@@ -1806,7 +1808,11 @@ public class SqlFunctions {
+    *
+    * <p>Converse of {@link #internalToTimestamp(long)}. */
+   public static long toLong(Timestamp v) {
+-    return toLong(v, LOCAL_TZ);
++    LocalDateTime dateTime = v.toLocalDateTime();
++    long epochDay = dateTime.toLocalDate().toEpochDay();
++    long nanoOfDay = dateTime.toLocalTime().toNanoOfDay();
++
++    return epochDay * DateTimeUtils.MILLIS_PER_DAY + nanoOfDay / 1_000_000;
+   }
+ 
+   // mainly intended for java.sql.Timestamp but works for other dates also
+@@ -1967,7 +1973,17 @@ public class SqlFunctions {
+   /** Converts the internal representation of a SQL TIMESTAMP (long) to the Java
+    * type used for UDF parameters ({@link java.sql.Timestamp}). */
+   public static java.sql.Timestamp internalToTimestamp(long v) {
+-    return new java.sql.Timestamp(v - LOCAL_TZ.getOffset(v));
++    int date = (int) (v / DateTimeUtils.MILLIS_PER_DAY);
++    int time = (int) (v % DateTimeUtils.MILLIS_PER_DAY);
++    if (time < 0) {
++      --date;
++      time += DateTimeUtils.MILLIS_PER_DAY;
++    }
++    long nanoOfDay = time * 1_000_000L;
++    LocalDate localDate = LocalDate.ofEpochDay(date);
++    LocalTime localTime = LocalTime.ofNanoOfDay(nanoOfDay);
++
++    return java.sql.Timestamp.valueOf(LocalDateTime.of(localDate, localTime));
+   }
+ 
+   public static java.sql.Timestamp internalToTimestamp(Long v) {
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlFunctionsTest.java b/core/src/test/java/org/apache/calcite/test/SqlFunctionsTest.java
+index dd9e4a23f..be0f54268 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlFunctionsTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlFunctionsTest.java
+@@ -29,6 +29,7 @@ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.TimeZone;
+ 
+ import static org.apache.calcite.avatica.util.DateTimeUtils.ymdToUnixDate;
+ import static org.apache.calcite.runtime.SqlFunctions.addMonths;
+@@ -37,6 +38,7 @@ import static org.apache.calcite.runtime.SqlFunctions.concat;
+ import static org.apache.calcite.runtime.SqlFunctions.fromBase64;
+ import static org.apache.calcite.runtime.SqlFunctions.greater;
+ import static org.apache.calcite.runtime.SqlFunctions.initcap;
++import static org.apache.calcite.runtime.SqlFunctions.internalToTimestamp;
+ import static org.apache.calcite.runtime.SqlFunctions.lesser;
+ import static org.apache.calcite.runtime.SqlFunctions.lower;
+ import static org.apache.calcite.runtime.SqlFunctions.ltrim;
+@@ -47,6 +49,7 @@ import static org.apache.calcite.runtime.SqlFunctions.rtrim;
+ import static org.apache.calcite.runtime.SqlFunctions.sha1;
+ import static org.apache.calcite.runtime.SqlFunctions.subtractMonths;
+ import static org.apache.calcite.runtime.SqlFunctions.toBase64;
++import static org.apache.calcite.runtime.SqlFunctions.toLong;
+ import static org.apache.calcite.runtime.SqlFunctions.trim;
+ import static org.apache.calcite.runtime.SqlFunctions.upper;
+ import static org.apache.calcite.test.Matchers.within;
+@@ -943,4 +946,19 @@ public class SqlFunctionsTest {
+       // ok
+     }
+   }
++
++  @Test public void testAsymmetricBetweenTimestampAndLong() {
++    TimeZone tz = TimeZone.getDefault();
++
++    TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
++    java.sql.Timestamp dst2018Begin = java.sql.Timestamp.valueOf("2018-03-11 03:00:00");
++    assertThat(dst2018Begin, is(internalToTimestamp(toLong(dst2018Begin))));
++
++
++    TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
++    java.sql.Timestamp ts = java.sql.Timestamp.valueOf("1900-01-01 00:00:00");
++    assertThat(ts, is(internalToTimestamp(toLong(ts))));
++
++    TimeZone.setDefault(tz);
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/UdfTest.java b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+index c5d80c948..db58f0fbe 100644
+--- a/core/src/test/java/org/apache/calcite/test/UdfTest.java
++++ b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+@@ -48,6 +48,7 @@ import java.sql.ResultSet;
+ import java.sql.Statement;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.TimeZone;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import static org.hamcrest.CoreMatchers.is;
+@@ -884,6 +885,20 @@ public class UdfTest {
+         .returnsValue("-1");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-3597">[CALCITE-3597]
++   * User-defined function with Timestamp parameters and returns TIMESTAMP value</a>. */
++  @Test public void testTimestampReturnTimestamp() {
++    TimeZone tz = TimeZone.getDefault();
++    TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
++
++    final CalciteAssert.AssertThat with = withUdf();
++    with.query("values \"adhoc\".\"timestampFunReturnsTimestamp\"(TIMESTAMP '1900-01-01 00:00:00')")
++      .returnsValue("1900-01-01 00:00:00");
++
++    TimeZone.setDefault(tz);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1041">[CALCITE-1041]
+    * User-defined function returns DATE or TIMESTAMP value</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/util/Smalls.java b/core/src/test/java/org/apache/calcite/util/Smalls.java
+index 0ce7f88af..964f35e54 100644
+--- a/core/src/test/java/org/apache/calcite/util/Smalls.java
++++ b/core/src/test/java/org/apache/calcite/util/Smalls.java
+@@ -641,6 +641,9 @@ public class Smalls {
+       return time == null ? 0 : SqlFunctions.toLong(time);
+     }
+ 
++    public static Timestamp timestampFunReturnsTimestamp(Timestamp timestamp) {
++      return timestamp;
++    }
+   }
+ 
+   /** Example of a user-defined aggregate function (UDAF). */

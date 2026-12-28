@@ -1,0 +1,185 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptPlanner.java b/core/src/main/java/org/apache/calcite/plan/RelOptPlanner.java
+index f4ba0909e..77113e30b 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptPlanner.java
+@@ -80,6 +80,11 @@ public interface RelOptPlanner {
+    */
+   void clear();
+ 
++  /**
++   * Returns the list of all registered rules.
++   */
++  List<RelOptRule> getRules();
++
+   /**
+    * Registers a rule.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java b/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
+index e0298723a..ffa231d69 100644
+--- a/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/hep/HepPlanner.java
+@@ -155,6 +155,10 @@ public class HepPlanner extends AbstractRelOptPlanner {
+     return root;
+   }
+ 
++  public List<RelOptRule> getRules() {
++    return ImmutableList.copyOf(allRules);
++  }
++
+   // implement RelOptPlanner
+   public boolean addRule(RelOptRule rule) {
+     boolean added = allRules.add(rule);
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+index dca56a5f9..70b513378 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+@@ -144,6 +144,9 @@ class RuleQueue {
+   public void clear() {
+     this.subsetImportances.clear();
+     this.boostedSubsets.clear();
++    for (PhaseMatchList matchList : matchListMap.values()) {
++      matchList.clear();
++    }
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index dd96e21b0..65cfbdfff 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -600,6 +600,10 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     this.ruleNames.clear();
+   }
+ 
++  public List<RelOptRule> getRules() {
++    return ImmutableList.copyOf(ruleSet);
++  }
++
+   public boolean addRule(RelOptRule rule) {
+     if (locked) {
+       return false;
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 196254c4e..d7e5f6557 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -190,7 +190,7 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+           "values 1",
+           "VALUES 1");
+ 
+-  private static final List<RelOptRule> ENUMERABLE_RULES =
++  public static final List<RelOptRule> ENUMERABLE_RULES =
+       ImmutableList.of(
+           EnumerableRules.ENUMERABLE_JOIN_RULE,
+           EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE,
+diff --git a/core/src/main/java/org/apache/calcite/tools/Programs.java b/core/src/main/java/org/apache/calcite/tools/Programs.java
+index 5f2f09816..edce997b6 100644
+--- a/core/src/main/java/org/apache/calcite/tools/Programs.java
++++ b/core/src/main/java/org/apache/calcite/tools/Programs.java
+@@ -289,6 +289,12 @@ public class Programs {
+         new Program() {
+           public RelNode run(RelOptPlanner planner, RelNode rel,
+               RelTraitSet requiredOutputTraits) {
++            final List<RelOptRule> rules = planner.getRules();
++            planner.clear();
++            for (RelOptRule rule : rules) {
++              planner.addRule(rule);
++            }
++
+             final RelNode rootRel2 =
+                 rel.getTraitSet().equals(requiredOutputTraits)
+                 ? rel
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+index 041eb2c28..9b6dcf3e0 100644
+--- a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+@@ -31,6 +31,8 @@ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.rules.ProjectRemoveRule;
+ import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.tools.Program;
++import org.apache.calcite.tools.Programs;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -433,6 +435,56 @@ public class VolcanoPlannerTest {
+         null);
+   }
+ 
++  /**
++   * Verifies that rules matching the original root RelNode will not be
++   * called in the standard VolcanoPlanner Program.
++   */
++  @Test public void testStardardVolcanoProgram() {
++    VolcanoPlanner planner = new VolcanoPlanner();
++    planner.ambitious = true;
++    planner.addRelTraitDef(ConventionTraitDef.INSTANCE);
++
++    planner.addRule(new PhysLeafRule());
++    planner.addRule(new GoodSingleRule());
++    planner.addRule(new GoodRemoveSingleRule());
++
++    TestListener listener = new TestListener();
++    planner.addListener(listener);
++
++    RelOptCluster cluster = newCluster(planner);
++    NoneLeafRel leafRel =
++        new NoneLeafRel(
++            cluster,
++            "a");
++    NoneSingleRel singleRel =
++        new NoneSingleRel(
++            cluster,
++            leafRel);
++    // Set "singleRel" as the original root RelNode.
++    planner.setRoot(singleRel);
++
++    // Call the standard VolcanoPlanner Program on the new
++    // root RelNode "leafRel".
++    Program program = Programs.standard();
++    RelNode result = program.run(
++        planner, leafRel,
++        cluster.traitSetOf(PHYS_CALLING_CONVENTION));
++    assertTrue(result instanceof PhysLeafRel);
++    PhysLeafRel resultLeaf = (PhysLeafRel) result;
++    assertEquals(
++        "a",
++        resultLeaf.label);
++
++    // Check that only rules related to "leafRel" are called.
++    for (RelOptListener.RelEvent event : listener.getEventList()) {
++      if (event.getClass() == RelOptListener.RuleAttemptedEvent.class) {
++        RelOptListener.RuleEvent ruleEvent =
++            (RelOptListener.RuleEvent) event;
++        assertSame(leafRel, ruleEvent.getRel());
++      }
++    }
++  }
++
+   private void checkEvent(
+       List<RelOptListener.RelEvent> eventList,
+       int iEvent,
+diff --git a/core/src/test/java/org/apache/calcite/test/MockRelOptPlanner.java b/core/src/test/java/org/apache/calcite/test/MockRelOptPlanner.java
+index ce61d2138..0462e3840 100644
+--- a/core/src/test/java/org/apache/calcite/test/MockRelOptPlanner.java
++++ b/core/src/test/java/org/apache/calcite/test/MockRelOptPlanner.java
+@@ -28,6 +28,8 @@ import org.apache.calcite.rex.RexExecutorImpl;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.util.Pair;
+ 
++import com.google.common.collect.ImmutableList;
++
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
+@@ -71,6 +73,11 @@ public class MockRelOptPlanner extends AbstractRelOptPlanner {
+     this.rule = null;
+   }
+ 
++  public List<RelOptRule> getRules() {
++    return rule == null
++        ? ImmutableList.<RelOptRule>of() : ImmutableList.of(rule);
++  }
++
+   public boolean addRule(RelOptRule rule) {
+     assert this.rule == null
+         : "MockRelOptPlanner only supports a single rule";

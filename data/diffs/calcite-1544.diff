@@ -1,0 +1,377 @@
+diff --git a/babel/src/test/resources/sql/redshift.iq b/babel/src/test/resources/sql/redshift.iq
+index 9f67c6f00..6170ce7db 100755
+--- a/babel/src/test/resources/sql/redshift.iq
++++ b/babel/src/test/resources/sql/redshift.iq
+@@ -1844,9 +1844,9 @@ SELECT "REGEXP_REPLACE"('DonecFri@semperpretiumneque.com', '@.*\\.(org|gov|com)$
+ 
+ # REGEXP_SUBSTR ( source_string, pattern [, position [, occurrence
+ # [, parameters ] ] ] )
+-select regexp_substr('Suspendisse.tristique@nonnisiAenean.edu','@[^.]*');
+-SELECT "REGEXP_SUBSTR"('Suspendisse.tristique@nonnisiAenean.edu', '@[^.]*')
+-!explain-validated-on calcite
++#select regexp_substr('Suspendisse.tristique@nonnisiAenean.edu','@[^.]*');
++#SELECT REGEXP_SUBSTR('Suspendisse.tristique@nonnisiAenean.edu', '@[^.]*')
++#!explain-validated-on calcite
+ 
+ # REPEAT
+ select repeat('ba', 3);
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index d5ac533f7..0f0d208ee 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -441,6 +441,11 @@ public enum SqlKind {
+    */
+   POSIX_REGEX_CASE_INSENSITIVE,
+ 
++  /**
++   * The "REGEXP_SUBSTR" operator.
++   */
++  REGEXP_SUBSTR,
++
+   /**
+    * The "BETWEEN" operator.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
+index eaa6ebf86..935576d12 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
+@@ -23,8 +23,10 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.sql.SqlBasicCall;
+ import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
+ import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlCharStringLiteral;
+ import org.apache.calcite.sql.SqlDataTypeSpec;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlIntervalLiteral;
+@@ -49,6 +51,10 @@ import java.util.List;
+ import java.util.Locale;
+ import java.util.regex.Pattern;
+ 
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.REGEXP_EXTRACT;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.REGEXP_EXTRACT_ALL;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.SUBSTR;
++
+ /**
+  * A <code>SqlDialect</code> implementation for Google BigQuery's "Standard SQL"
+  * dialect.
+@@ -162,6 +168,9 @@ public class BigQuerySqlDialect extends SqlDialect {
+     case TRIM:
+       unparseTrim(writer, call, leftPrec, rightPrec);
+       break;
++    case REGEXP_SUBSTR:
++      unparseRegexSubstr(writer, call, leftPrec, rightPrec);
++      break;
+     default:
+       super.unparseCall(writer, call, leftPrec, rightPrec);
+     }
+@@ -307,4 +316,49 @@ public class BigQuerySqlDialect extends SqlDialect {
+   private static final SqlSetOperator INTERSECT_DISTINCT =
+       new SqlSetOperator("INTERSECT DISTINCT", SqlKind.INTERSECT, 18, false);
+ 
++  private void unparseRegexSubstr(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    SqlCall extractCall;
++    switch (call.operandCount()) {
++    case 3:
++      extractCall = makeExtractSqlCall(call);
++      REGEXP_EXTRACT.unparse(writer, extractCall, leftPrec, rightPrec);
++      break;
++    case 4:
++    case 5:
++      extractCall = makeExtractSqlCall(call);
++      REGEXP_EXTRACT_ALL.unparse(writer, extractCall, leftPrec, rightPrec);
++      writeOffset(writer, call);
++      break;
++    default:
++      REGEXP_EXTRACT.unparse(writer, call, leftPrec, rightPrec);
++    }
++  }
++
++  private void writeOffset(SqlWriter writer, SqlCall call) {
++    int occurrenceNumber = Integer.parseInt(call.operand(3).toString()) - 1;
++    writer.literal("[OFFSET(" + occurrenceNumber + ")]");
++  }
++
++  private SqlCall makeExtractSqlCall(SqlCall call) {
++    SqlCall substringCall = makeSubstringSqlCall(call);
++    call.setOperand(0, substringCall);
++    if (call.operandCount() == 5 && call.operand(4).toString().equals("'i'")) {
++      SqlCharStringLiteral regexNode = makeRegexNode(call);
++      call.setOperand(1, regexNode);
++    }
++    SqlNode[] extractNodeOperands = new SqlNode[]{call.operand(0), call.operand(1)};
++    return new SqlBasicCall(REGEXP_EXTRACT, extractNodeOperands, SqlParserPos.ZERO);
++  }
++
++  private SqlCharStringLiteral makeRegexNode(SqlCall call) {
++    String regexStr = call.operand(1).toString();
++    String regexLiteral = "(?i)".concat(regexStr.substring(1, regexStr.length() - 1));
++    return SqlLiteral.createCharString(regexLiteral,
++        call.operand(1).getParserPosition());
++  }
++
++  private SqlCall makeSubstringSqlCall(SqlCall call) {
++    SqlNode[] sqlNodes = new SqlNode[]{call.operand(0), call.operand(2)};
++    return new SqlBasicCall(SUBSTR, sqlNodes, SqlParserPos.ZERO);
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
+index 97229773e..c9f768f33 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
+@@ -50,7 +50,10 @@ public enum SqlLibrary {
+   ORACLE("o"),
+   /** A collection of operators that are in PostgreSQL but not in standard
+    * SQL. */
+-  POSTGRESQL("p");
++  POSTGRESQL("p"),
++  /** A collection of operators that are in BigQuery but not in standard
++   * SQL. */
++  BIGQUERY("b");
+ 
+   /** Abbreviation for the library used in SQL reference. */
+   public final String abbrev;
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index 37ac56449..c17dd4b52 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.sql.type.SqlTypeTransforms;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
++import static org.apache.calcite.sql.fun.SqlLibrary.BIGQUERY;
+ import static org.apache.calcite.sql.fun.SqlLibrary.MYSQL;
+ import static org.apache.calcite.sql.fun.SqlLibrary.ORACLE;
+ import static org.apache.calcite.sql.fun.SqlLibrary.POSTGRESQL;
+@@ -114,7 +115,7 @@ public abstract class SqlLibraryOperators {
+    *
+    * <p>It has similar semantics to standard SQL's
+    * {@link SqlStdOperatorTable#SUBSTRING} function but different syntax. */
+-  @LibraryOperator(libraries = {ORACLE})
++  @LibraryOperator(libraries = {ORACLE, BIGQUERY})
+   public static final SqlFunction SUBSTR =
+       new SqlFunction("SUBSTR", SqlKind.OTHER_FUNCTION,
+           ReturnTypes.ARG0_NULLABLE_VARYING, null, null,
+@@ -172,6 +173,29 @@ public abstract class SqlLibraryOperators {
+   @LibraryOperator(libraries = {MYSQL, ORACLE})
+   public static final SqlFunction REGEXP_REPLACE = new SqlRegexpReplaceFunction();
+ 
++  /**
++   * The REGEXP_EXTRACT(source_string, regex_pattern) returns the first substring in source_string
++   * that matches the regex_pattern. Returns NULL if there is no match.
++   *
++   * The REGEXP_EXTRACT_ALL(source_string, regex_pattern) returns an array of all substrings of
++   * source_string that match the regex_pattern. Returns NULL if there is no match.
++   */
++  @LibraryOperator(libraries = {BIGQUERY})
++  public static final SqlFunction REGEXP_EXTRACT = new SqlFunction("REGEXP_EXTRACT",
++      SqlKind.OTHER_FUNCTION,
++      ReturnTypes.cascade(ReturnTypes.explicit(SqlTypeName.VARCHAR),
++          SqlTypeTransforms.TO_NULLABLE),
++      null, OperandTypes.STRING_STRING,
++      SqlFunctionCategory.STRING);
++
++  @LibraryOperator(libraries = {BIGQUERY})
++  public static final SqlFunction REGEXP_EXTRACT_ALL = new SqlFunction("REGEXP_EXTRACT_ALL",
++      SqlKind.OTHER_FUNCTION,
++      ReturnTypes.cascade(ReturnTypes.explicit(SqlTypeName.VARCHAR),
++          SqlTypeTransforms.TO_NULLABLE),
++      null, OperandTypes.STRING_STRING,
++      SqlFunctionCategory.STRING);
++
+   @LibraryOperator(libraries = {MYSQL})
+   public static final SqlFunction EXTRACT_VALUE = new SqlFunction(
+       "EXTRACTVALUE", SqlKind.OTHER_FUNCTION,
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpSubstrFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpSubstrFunction.java
+new file mode 100644
+index 000000000..25e3d8b98
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpSubstrFunction.java
+@@ -0,0 +1,74 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlCallBinding;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperandCountRange;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
++
++/**
++ * The REGEXP_SUBSTR(source_string, regex_pattern, [, pos, occurrence, match_type]) extracts a
++ * substring from source_string that matches a regular expression specified by regex_pattern.
++ */
++public class SqlRegexpSubstrFunction extends SqlFunction {
++
++  public SqlRegexpSubstrFunction() {
++    super(
++        "REGEXP_SUBSTR",
++        SqlKind.REGEXP_SUBSTR,
++        ReturnTypes.VARCHAR_2000_NULLABLE,
++        null,
++        null,
++        SqlFunctionCategory.STRING);
++  }
++
++  @Override public SqlOperandCountRange getOperandCountRange() {
++    return SqlOperandCountRanges.between(2, 5);
++  }
++
++  @Override public boolean checkOperandTypes(SqlCallBinding callBinding, boolean throwOnFailure) {
++    final int operandCount = callBinding.getOperandCount();
++    for (int i = 0; i < 2; i++) {
++      if (!OperandTypes.STRING.checkSingleOperandType(
++          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
++        return false;
++      }
++    }
++    for (int i = 2; i < operandCount; i++) {
++      if (i == 2 && !OperandTypes.INTEGER.checkSingleOperandType(
++          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
++        return false;
++      }
++      if (i == 3 && !OperandTypes.INTEGER.checkSingleOperandType(
++          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
++        return false;
++      }
++      if (i == 4 && !OperandTypes.STRING.checkSingleOperandType(
++          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
++        return false;
++      }
++    }
++    return true;
++  }
++}
++
++// End SqlRegexpSubstrFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 91dc94461..d36f52d51 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -1780,6 +1780,8 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+ 
+   public static final SqlFunction NULLIF = new SqlNullifFunction();
+ 
++  public static final SqlFunction REGEXP_SUBSTR = new SqlRegexpSubstrFunction();
++
+   /**
+    * The COALESCE builtin function.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index eddba183d..45f369c35 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -413,6 +413,11 @@ public abstract class OperandTypes {
+       family(SqlTypeFamily.STRING, SqlTypeFamily.STRING,
+           SqlTypeFamily.INTEGER, SqlTypeFamily.INTEGER);
+ 
++  public static final SqlSingleOperandTypeChecker STRING_STRING_INTEGER_INTEGER_STRING =
++      family(SqlTypeFamily.STRING, SqlTypeFamily.STRING,
++          SqlTypeFamily.INTEGER, SqlTypeFamily.INTEGER,
++          SqlTypeFamily.STRING);
++
+   public static final SqlSingleOperandTypeChecker STRING_INTEGER =
+       family(SqlTypeFamily.STRING, SqlTypeFamily.INTEGER);
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index d76aaf9b2..230c2336a 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -4561,6 +4561,54 @@ public class RelToSqlConverterTest {
+         .ok(expectedBiqquery);
+   }
+ 
++  @Test public void testRegexSubstrFunction2Args() {
++    final String query = "select regexp_substr('choco chico chipo', '.*cho*p*c*?.*')"
++        + "from \"foodmart\".\"product\"";
++    final String expected = "SELECT REGEXP_EXTRACT('choco chico chipo', '.*cho*p*c*?.*')\n"
++        + "FROM foodmart.product";
++    sql(query)
++        .withBigQuery()
++        .ok(expected);
++  }
++
++  @Test public void testRegexSubstrFunction3Args() {
++    final String query = "select \"product_id\", regexp_substr('choco chico chipo', "
++        + "'.*cho*p*c*?.*', 7)\n"
++        + "from \"foodmart\".\"product\" where \"product_id\" = 1";
++    final String expected = "SELECT product_id, REGEXP_EXTRACT(SUBSTR('choco chico chipo', 7), "
++        + "'.*cho*p*c*?.*')\n"
++        + "FROM foodmart.product\n"
++        + "WHERE product_id = 1";
++    sql(query)
++        .withBigQuery()
++        .ok(expected);
++  }
++
++  @Test public void testRegexSubstrFunction4Args() {
++    final String query = "select \"product_id\", regexp_substr('chocolate chip cookies', 'c+.{2}'"
++        + ", 4, 2)\n"
++        + "from \"foodmart\".\"product\"";
++    final String expected = "SELECT product_id, REGEXP_EXTRACT_ALL(SUBSTR('chocolate chip "
++        + "cookies', 4), 'c+.{2}') [OFFSET(1)]\n"
++        + "FROM foodmart.product";
++    sql(query)
++        .withBigQuery()
++        .ok(expected);
++  }
++
++  @Test public void testRegexSubstrFunction5Args() {
++    final String query = "select regexp_substr('chocolate Chip cookies', 'c+.{2}',"
++        + " 1, 2, 'i')\n"
++        + "from \"foodmart\".\"product\"";
++    final String expected = "SELECT "
++        + "REGEXP_EXTRACT_ALL(SUBSTR('chocolate Chip cookies', 1), '(?i)c+.{2}') [OFFSET"
++        + "(1)]\n"
++        + "FROM foodmart.product";
++    sql(query)
++        .withBigQuery()
++        .ok(expected);
++  }
++
+   @Test public void testDialectQuoteStringLiteral() {
+     dialects().forEach((dialect, databaseProduct) -> {
+       assertThat(dialect.quoteStringLiteral(""), is("''"));
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 6edab3af2..3a864bb14 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2342,6 +2342,9 @@ semantics.
+ | m | MONTHNAME(date)                                | Returns the name, in the connection's locale, of the month in *datetime*; for example, it returns '二月' for both DATE '2020-02-10' and TIMESTAMP '2020-02-10 10:10:10'
+ | o | NVL(value1, value2)                            | Returns *value1* if *value1* is not null, otherwise *value2*
+ | m o | REGEXP_REPLACE(string, regexp, rep, [, pos [, occurrence [, matchType]]]) | Replaces all substrings of *string* that match *regexp* with *rep* at the starting *pos* in expr (if omitted, the default is 1), *occurrence* means which occurrence of a match to search for (if omitted, the default is 1), *matchType* specifies how to perform matching
++| m o | REGEXP_SUBSTR(string, regexp, [, pos [, occurrence [, matchType]]]) | Returns a substring of *string* that match *regexp* at the starting *pos* in expr (if omitted, the default is 1), *occurrence* means which occurrence of a match to search for (if omitted, the default is 1), *matchType* specifies how to perform matching
++| b | REGEXP_EXTRACT(string, regexp) | Returns the first substring in *string* that matches the *regexp*. Returns NULL if there is no match.
++| b | REGEXP_EXTRACT_ALL(string, regexp) | Returns an array of all substrings of *string* that matches the *regexp*. Returns NULL if there is no match.
+ | m p | REPEAT(string, integer)                      | Returns a string consisting of *string* repeated of *integer* times; returns an empty string if *integer* is less than 1
+ | m | REVERSE(string)                                | Returns *string* with the order of the characters reversed
+ | m p | RIGHT(string, length)                        | Returns the rightmost *length* characters from the *string*
+@@ -2349,7 +2352,7 @@ semantics.
+ | m p | SHA1(string)                                 | Calculates a SHA-1 hash value of *string* and returns it as a hex string
+ | m o p | SOUNDEX(string)                            | Returns the phonetic representation of *string*; throws if *string* is encoded with multi-byte encoding such as UTF-8
+ | m | SPACE(integer)                                 | Returns a string of *integer* spaces; returns an empty string if *integer* is less than 1
+-| o | SUBSTR(string, position [, substringLength ]) | Returns a portion of *string*, beginning at character *position*, *substringLength* characters long. SUBSTR calculates lengths using characters as defined by the input character set
++| b o | SUBSTR(string, position [, substringLength ]) | Returns a portion of *string*, beginning at character *position*, *substringLength* characters long. SUBSTR calculates lengths using characters as defined by the input character set
+ | o p | TO_DATE(string, format)                      | Converts *string* to a date using the format *format*
+ | o p | TO_TIMESTAMP(string, format)                 | Converts *string* to a timestamp using the format *format*
+ | o p | TRANSLATE(expr, fromString, toString)        | Returns *expr* with all occurrences of each character in *fromString* replaced by its corresponding character in *toString*. Characters in *expr* that are not in *fromString* are not replaced

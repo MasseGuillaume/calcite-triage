@@ -1,0 +1,4155 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcToEnumerableConverter.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcToEnumerableConverter.java
+index b01813200..a43d2b1b7 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcToEnumerableConverter.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcToEnumerableConverter.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.adapter.jdbc;
+ 
++import org.apache.calcite.DataContext;
+ import org.apache.calcite.adapter.enumerable.EnumerableRel;
+ import org.apache.calcite.adapter.enumerable.EnumerableRelImplementor;
+ import org.apache.calcite.adapter.enumerable.JavaRowFormat;
+@@ -23,6 +24,7 @@ import org.apache.calcite.adapter.enumerable.PhysType;
+ import org.apache.calcite.adapter.enumerable.PhysTypeImpl;
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.tree.BlockBuilder;
++import org.apache.calcite.linq4j.tree.ConstantExpression;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.linq4j.tree.ParameterExpression;
+@@ -43,6 +45,7 @@ import org.apache.calcite.runtime.SqlFunctions;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.util.SqlString;
+ import org.apache.calcite.util.BuiltInMethod;
+ 
+ import java.lang.reflect.Method;
+@@ -53,6 +56,7 @@ import java.util.ArrayList;
+ import java.util.Calendar;
+ import java.util.List;
+ import java.util.TimeZone;
++import java.util.stream.Collectors;
+ 
+ /**
+  * Relational expression representing a scan of a table in a JDBC data source.
+@@ -88,7 +92,8 @@ public class JdbcToEnumerableConverter
+             pref.prefer(JavaRowFormat.CUSTOM));
+     final JdbcConvention jdbcConvention =
+         (JdbcConvention) child.getConvention();
+-    String sql = generateSql(jdbcConvention.dialect);
++    SqlString sqlString = generateSql(jdbcConvention.dialect);
++    String sql = sqlString.getSql();
+     if (CalcitePrepareImpl.DEBUG) {
+       System.out.println("[" + sql + "]");
+     }
+@@ -151,22 +156,52 @@ public class JdbcToEnumerableConverter
+                                                 RuntimeException.class,
+                                                 e_)))))))),
+                 resultSet_));
+-    final Expression enumerable =
+-        builder0.append(
+-            "enumerable",
+-            Expressions.call(
+-                BuiltInMethod.RESULT_SET_ENUMERABLE_OF.method,
+-                Expressions.call(
+-                    Schemas.unwrap(jdbcConvention.expression,
+-                        JdbcSchema.class),
+-                    BuiltInMethod.JDBC_SCHEMA_DATA_SOURCE.method),
+-                sql_,
+-                rowBuilderFactory_));
++
++    final Expression enumerable;
++
++    if (sqlString.getDynamicParameters() != null
++        && !sqlString.getDynamicParameters().isEmpty()) {
++      final Expression preparedStatementConsumer_ =
++          builder0.append("preparedStatementConsumer",
++              Expressions.call(BuiltInMethod.CREATE_ENRICHER.method,
++                  Expressions.newArrayInit(Integer.class, 1,
++                      toIndexesTableExpression(sqlString)),
++                  DataContext.ROOT));
++
++      enumerable = builder0.append("enumerable",
++          Expressions.call(
++              BuiltInMethod.RESULT_SET_ENUMERABLE_OF_PREPARED.method,
++              Expressions.call(
++                  Schemas.unwrap(jdbcConvention.expression,
++                      JdbcSchema.class),
++                  BuiltInMethod.JDBC_SCHEMA_DATA_SOURCE.method),
++              sql_,
++              rowBuilderFactory_,
++              preparedStatementConsumer_));
++    } else {
++      enumerable = builder0.append(
++          "enumerable",
++          Expressions.call(
++              BuiltInMethod.RESULT_SET_ENUMERABLE_OF.method,
++              Expressions.call(
++                  Schemas.unwrap(jdbcConvention.expression,
++                      JdbcSchema.class),
++                  BuiltInMethod.JDBC_SCHEMA_DATA_SOURCE.method),
++              sql_,
++              rowBuilderFactory_));
++    }
++
+     builder0.add(
+         Expressions.return_(null, enumerable));
+     return implementor.result(physType, builder0.toBlock());
+   }
+ 
++  private List<ConstantExpression> toIndexesTableExpression(SqlString sqlString) {
++    return sqlString.getDynamicParameters().stream()
++        .map(Expressions::constant)
++        .collect(Collectors.toList());
++  }
++
+   private UnaryExpression getTimeZoneExpression(
+       EnumerableRelImplementor implementor) {
+     return Expressions.convert_(
+@@ -292,13 +327,13 @@ public class JdbcToEnumerableConverter
+         : "get" + SqlFunctions.initcap(primitive.primitiveName);
+   }
+ 
+-  private String generateSql(SqlDialect dialect) {
++  private SqlString generateSql(SqlDialect dialect) {
+     final JdbcImplementor jdbcImplementor =
+         new JdbcImplementor(dialect,
+             (JavaTypeFactory) getCluster().getTypeFactory());
+     final JdbcImplementor.Result result =
+         jdbcImplementor.visitChild(0, getInput());
+-    return result.asStatement().toSqlString(dialect).getSql();
++    return result.asStatement().toSqlString(dialect);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 55db90269..90979c493 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -943,7 +943,7 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+   }
+ 
+   private static String getClassName(RelDataType type) {
+-    return null;
++    return Object.class.getName(); // CALCITE-2613
+   }
+ 
+   private static int getScale(RelDataType type) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+index 5ba3d3c4b..741d083ba 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+@@ -790,9 +790,6 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+         return node;
+       }
+       node = super.visitCall(call);
+-      if (node != call) {
+-        node = simplify.simplifyUnknownAs(node, unknownAs);
+-      }
+       return node;
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 14089c556..ee0953d14 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -846,6 +846,9 @@ public interface CalciteResource {
+ 
+   @BaseMessage("Null key of JSON object is not allowed")
+   ExInst<CalciteException> nullKeyOfJsonObjectNotAllowed();
++
++  @BaseMessage("While executing SQL [{0}] on JDBC sub-schema")
++  ExInst<RuntimeException> exceptionWhilePerformingQueryOnJdbcSubSchema(String sql);
+ }
+ 
+ // End CalciteResource.java
+diff --git a/core/src/main/java/org/apache/calcite/runtime/ResultSetEnumerable.java b/core/src/main/java/org/apache/calcite/runtime/ResultSetEnumerable.java
+index 771772f1e..52c11f9aa 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/ResultSetEnumerable.java
++++ b/core/src/main/java/org/apache/calcite/runtime/ResultSetEnumerable.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.calcite.runtime;
+ 
++import org.apache.calcite.DataContext;
++import org.apache.calcite.avatica.SqlType;
+ import org.apache.calcite.linq4j.AbstractEnumerable;
+ import org.apache.calcite.linq4j.Enumerable;
+ import org.apache.calcite.linq4j.Enumerator;
+@@ -23,16 +25,29 @@ import org.apache.calcite.linq4j.Linq4j;
+ import org.apache.calcite.linq4j.function.Function0;
+ import org.apache.calcite.linq4j.function.Function1;
+ import org.apache.calcite.linq4j.tree.Primitive;
++import org.apache.calcite.util.Static;
+ 
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
++import java.math.BigDecimal;
++import java.net.URL;
++import java.sql.Blob;
++import java.sql.Clob;
+ import java.sql.Connection;
++import java.sql.Date;
++import java.sql.NClob;
++import java.sql.PreparedStatement;
++import java.sql.Ref;
+ import java.sql.ResultSet;
+ import java.sql.ResultSetMetaData;
++import java.sql.RowId;
+ import java.sql.SQLException;
+ import java.sql.SQLFeatureNotSupportedException;
++import java.sql.SQLXML;
+ import java.sql.Statement;
++import java.sql.Time;
++import java.sql.Timestamp;
+ import java.sql.Types;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -47,6 +62,8 @@ public class ResultSetEnumerable<T> extends AbstractEnumerable<T> {
+   private final DataSource dataSource;
+   private final String sql;
+   private final Function1<ResultSet, Function0<T>> rowBuilderFactory;
++  private final PreparedStatementEnricher preparedStatementEnricher;
++
+   private static final Logger LOGGER = LoggerFactory.getLogger(
+       ResultSetEnumerable.class);
+ 
+@@ -96,10 +113,19 @@ public class ResultSetEnumerable<T> extends AbstractEnumerable<T> {
+   private ResultSetEnumerable(
+       DataSource dataSource,
+       String sql,
+-      Function1<ResultSet, Function0<T>> rowBuilderFactory) {
++      Function1<ResultSet, Function0<T>> rowBuilderFactory,
++      PreparedStatementEnricher preparedStatementEnricher) {
+     this.dataSource = dataSource;
+     this.sql = sql;
+     this.rowBuilderFactory = rowBuilderFactory;
++    this.preparedStatementEnricher = preparedStatementEnricher;
++  }
++
++  private ResultSetEnumerable(
++      DataSource dataSource,
++      String sql,
++      Function1<ResultSet, Function0<T>> rowBuilderFactory) {
++    this(dataSource, sql, rowBuilderFactory, null);
+   }
+ 
+   /** Creates an ResultSetEnumerable. */
+@@ -123,17 +149,100 @@ public class ResultSetEnumerable<T> extends AbstractEnumerable<T> {
+     return new ResultSetEnumerable<>(dataSource, sql, rowBuilderFactory);
+   }
+ 
++  /** Executes a SQL query and returns the results as an enumerator, using a
++   * row builder to convert JDBC column values into rows.
++   *
++   * <p>It uses a {@link PreparedStatement} for computing the query result,
++   * and that means that it can bind parameters. */
++  public static <T> Enumerable<T> of(
++      DataSource dataSource,
++      String sql,
++      Function1<ResultSet, Function0<T>> rowBuilderFactory,
++      PreparedStatementEnricher consumer) {
++    return new ResultSetEnumerable<>(dataSource, sql, rowBuilderFactory, consumer);
++  }
++
++  /** Called from generated code that proposes to create a
++   * {@code ResultSetEnumerable} over a prepared statement. */
++  public static PreparedStatementEnricher createEnricher(Integer[] indexes,
++      DataContext context) {
++    return preparedStatement -> {
++      for (int i = 0; i < indexes.length; i++) {
++        final int index = indexes[i];
++        setDynamicParam(preparedStatement, i + 1,
++            context.get("?" + index));
++      }
++    };
++  }
++
++  /** Assigns a value to a dynamic parameter in a prepared statement, calling
++   * the appropriate {@code setXxx} method based on the type of the value. */
++  private static void setDynamicParam(PreparedStatement preparedStatement,
++      int i, Object value) throws SQLException {
++    if (value == null) {
++      preparedStatement.setObject(i, null, SqlType.ANY.id);
++    } else if (value instanceof Timestamp) {
++      preparedStatement.setTimestamp(i, (Timestamp) value);
++    } else if (value instanceof Time) {
++      preparedStatement.setTime(i, (Time) value);
++    } else if (value instanceof String) {
++      preparedStatement.setString(i, (String) value);
++    } else if (value instanceof Integer) {
++      preparedStatement.setInt(i, (Integer) value);
++    } else if (value instanceof Double) {
++      preparedStatement.setDouble(i, (Double) value);
++    } else if (value instanceof java.sql.Array) {
++      preparedStatement.setArray(i, (java.sql.Array) value);
++    } else if (value instanceof BigDecimal) {
++      preparedStatement.setBigDecimal(i, (BigDecimal) value);
++    } else if (value instanceof Boolean) {
++      preparedStatement.setBoolean(i, (Boolean) value);
++    } else if (value instanceof Blob) {
++      preparedStatement.setBlob(i, (Blob) value);
++    } else if (value instanceof Byte) {
++      preparedStatement.setByte(i, (Byte) value);
++    } else if (value instanceof NClob) {
++      preparedStatement.setNClob(i, (NClob) value);
++    } else if (value instanceof Clob) {
++      preparedStatement.setClob(i, (Clob) value);
++    } else if (value instanceof byte[]) {
++      preparedStatement.setBytes(i, (byte[]) value);
++    } else if (value instanceof Date) {
++      preparedStatement.setDate(i, (Date) value);
++    } else if (value instanceof Float) {
++      preparedStatement.setFloat(i, (Float) value);
++    } else if (value instanceof Long) {
++      preparedStatement.setLong(i, (Long) value);
++    } else if (value instanceof Ref) {
++      preparedStatement.setRef(i, (Ref) value);
++    } else if (value instanceof RowId) {
++      preparedStatement.setRowId(i, (RowId) value);
++    } else if (value instanceof Short) {
++      preparedStatement.setShort(i, (Short) value);
++    } else if (value instanceof URL) {
++      preparedStatement.setURL(i, (URL) value);
++    } else if (value instanceof SQLXML) {
++      preparedStatement.setSQLXML(i, (SQLXML) value);
++    } else {
++      preparedStatement.setObject(i, value);
++    }
++  }
++
+   public Enumerator<T> enumerator() {
++    if (preparedStatementEnricher == null) {
++      return enumeratorBasedOnStatement();
++    } else {
++      return enumeratorBasedOnPreparedStatement();
++    }
++  }
++
++  private Enumerator<T> enumeratorBasedOnStatement() {
+     Connection connection = null;
+     Statement statement = null;
+     try {
+       connection = dataSource.getConnection();
+       statement = connection.createStatement();
+-      try {
+-        statement.setQueryTimeout(10);
+-      } catch (SQLFeatureNotSupportedException e) {
+-        LOGGER.debug("Failed to set query timeout.");
+-      }
++      setTimeoutIfPossible(statement);
+       if (statement.execute(sql)) {
+         final ResultSet resultSet = statement.getResultSet();
+         statement = null;
+@@ -144,21 +253,59 @@ public class ResultSetEnumerable<T> extends AbstractEnumerable<T> {
+         return Linq4j.singletonEnumerator((T) updateCount);
+       }
+     } catch (SQLException e) {
+-      throw new RuntimeException("while executing SQL [" + sql + "]", e);
++      throw Static.RESOURCE.exceptionWhilePerformingQueryOnJdbcSubSchema(sql)
++          .ex(e);
+     } finally {
+-      if (statement != null) {
+-        try {
+-          statement.close();
+-        } catch (SQLException e) {
+-          // ignore
+-        }
++      closeIfPossible(connection, statement);
++    }
++  }
++
++  private Enumerator<T> enumeratorBasedOnPreparedStatement() {
++    Connection connection = null;
++    PreparedStatement preparedStatement = null;
++    try {
++      connection = dataSource.getConnection();
++      preparedStatement = connection.prepareStatement(sql);
++      setTimeoutIfPossible(preparedStatement);
++      preparedStatementEnricher.enrich(preparedStatement);
++      if (preparedStatement.execute()) {
++        final ResultSet resultSet = preparedStatement.getResultSet();
++        preparedStatement = null;
++        connection = null;
++        return new ResultSetEnumerator<>(resultSet, rowBuilderFactory);
++      } else {
++        Integer updateCount = preparedStatement.getUpdateCount();
++        return Linq4j.singletonEnumerator((T) updateCount);
+       }
+-      if (connection != null) {
+-        try {
+-          connection.close();
+-        } catch (SQLException e) {
+-          // ignore
+-        }
++    } catch (SQLException e) {
++      throw Static.RESOURCE.exceptionWhilePerformingQueryOnJdbcSubSchema(sql)
++          .ex(e);
++    } finally {
++      closeIfPossible(connection, preparedStatement);
++    }
++  }
++
++  private void setTimeoutIfPossible(Statement statement) throws SQLException {
++    try {
++      statement.setQueryTimeout(10);
++    } catch (SQLFeatureNotSupportedException e) {
++      LOGGER.debug("Failed to set query timeout.");
++    }
++  }
++
++  private void closeIfPossible(Connection connection, Statement statement) {
++    if (statement != null) {
++      try {
++        statement.close();
++      } catch (SQLException e) {
++        // ignore
++      }
++    }
++    if (connection != null) {
++      try {
++        connection.close();
++      } catch (SQLException e) {
++        // ignore
+       }
+     }
+   }
+@@ -254,6 +401,14 @@ public class ResultSetEnumerable<T> extends AbstractEnumerable<T> {
+       };
+     };
+   }
++
++  /**
++   * Consumer for decorating a {@link PreparedStatement}, that is, setting
++   * its parameters.
++   */
++  public interface PreparedStatementEnricher {
++    void enrich(PreparedStatement statement) throws SQLException;
++  }
+ }
+ 
+ // End ResultSetEnumerable.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDynamicParam.java b/core/src/main/java/org/apache/calcite/sql/SqlDynamicParam.java
+index db2a6b031..e000ca154 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDynamicParam.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDynamicParam.java
+@@ -61,8 +61,7 @@ public class SqlDynamicParam extends SqlNode {
+       SqlWriter writer,
+       int leftPrec,
+       int rightPrec) {
+-    writer.print("?");
+-    writer.setNeedWhitespace(true);
++    writer.dynamicParam(index);
+   }
+ 
+   public void validate(SqlValidator validator, SqlValidatorScope scope) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index e56b06683..fa8c2f0ed 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -1059,6 +1059,12 @@ public enum SqlKind {
+   /** {@code DROP TYPE} DDL statement. */
+   DROP_TYPE,
+ 
++  /** {@code CREATE FUNCTION} DDL statement. */
++  CREATE_FUNCTION,
++
++  /** {@code DROP FUNCTION} DDL statement. */
++  DROP_FUNCTION,
++
+   /** DDL statement not handled above.
+    *
+    * <p><b>Note to other projects</b>: If you are extending Calcite's SQL parser
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNode.java b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+index c6d7d0b2d..1a5a9f9f3 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNode.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+@@ -149,8 +149,7 @@ public abstract class SqlNode implements Cloneable {
+     writer.setSelectListItemsOnSeparateLines(false);
+     writer.setIndentation(0);
+     unparse(writer, 0, 0);
+-    final String sql = writer.toString();
+-    return new SqlString(dialect, sql);
++    return writer.toSqlString();
+   }
+ 
+   public SqlString toSqlString(SqlDialect dialect) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlWriter.java b/core/src/main/java/org/apache/calcite/sql/SqlWriter.java
+index c5d4dab0b..51882f787 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlWriter.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlWriter.java
+@@ -324,6 +324,11 @@ public interface SqlWriter {
+    */
+   void identifier(String name);
+ 
++  /**
++   * Prints a dynamic parameter (e.g. {@code ?} for default JDBC)
++   */
++  void dynamicParam(int index);
++
+   /**
+    * Prints the OFFSET/FETCH clause.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java b/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
+index 06358a158..f8186b2ec 100644
+--- a/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
++++ b/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
+@@ -21,13 +21,13 @@ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlWriter;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+-import org.apache.calcite.sql.util.SqlBuilder;
+ import org.apache.calcite.sql.util.SqlString;
+ import org.apache.calcite.util.Unsafe;
+ import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.trace.CalciteLogger;
+ 
+ import com.google.common.base.Preconditions;
++import com.google.common.collect.ImmutableList;
+ 
+ import org.slf4j.LoggerFactory;
+ 
+@@ -141,6 +141,7 @@ public class SqlPrettyWriter implements SqlWriter {
+   private final StringWriter sw = new StringWriter();
+   protected final PrintWriter pw;
+   private final Deque<FrameImpl> listStack = new ArrayDeque<>();
++  private ImmutableList.Builder<Integer> dynamicParameters;
+   protected FrameImpl frame;
+   private boolean needWhitespace;
+   protected String nextWhitespace;
+@@ -279,6 +280,7 @@ public class SqlPrettyWriter implements SqlWriter {
+   public void reset() {
+     pw.flush();
+     Unsafe.clear(sw);
++    dynamicParameters = null;
+     setNeedWhitespace(false);
+     nextWhitespace = " ";
+   }
+@@ -810,7 +812,9 @@ public class SqlPrettyWriter implements SqlWriter {
+   }
+ 
+   public SqlString toSqlString() {
+-    return new SqlBuilder(dialect, toString()).toSqlString();
++    ImmutableList<Integer> dynamicParameters =
++        this.dynamicParameters == null ? null : this.dynamicParameters.build();
++    return new SqlString(dialect, toString(), dynamicParameters);
+   }
+ 
+   public SqlDialect getDialect() {
+@@ -904,6 +908,15 @@ public class SqlPrettyWriter implements SqlWriter {
+     setNeedWhitespace(true);
+   }
+ 
++  @Override public void dynamicParam(int index) {
++    if (dynamicParameters == null) {
++      dynamicParameters = ImmutableList.builder();
++    }
++    dynamicParameters.add(index);
++    print("?");
++    setNeedWhitespace(true);
++  }
++
+   public void fetchOffset(SqlNode fetch, SqlNode offset) {
+     if (fetch == null && offset == null) {
+       return;
+diff --git a/core/src/main/java/org/apache/calcite/sql/util/SqlString.java b/core/src/main/java/org/apache/calcite/sql/util/SqlString.java
+index 92b295cfd..ef9c686a9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/util/SqlString.java
++++ b/core/src/main/java/org/apache/calcite/sql/util/SqlString.java
+@@ -18,6 +18,8 @@ package org.apache.calcite.sql.util;
+ 
+ import org.apache.calcite.sql.SqlDialect;
+ 
++import com.google.common.collect.ImmutableList;
++
+ /**
+  * String that represents a kocher SQL statement, expression, or fragment.
+  *
+@@ -28,29 +30,40 @@ import org.apache.calcite.sql.SqlDialect;
+  * <p>The easiest way to do build a SqlString is to use a {@link SqlBuilder}.
+  */
+ public class SqlString {
+-  private final String s;
++  private final String sql;
+   private SqlDialect dialect;
++  private ImmutableList<Integer> dynamicParameters;
+ 
+   /**
+    * Creates a SqlString.
++   */
++  public SqlString(SqlDialect dialect, String sql) {
++    this(dialect, sql, ImmutableList.of());
++  }
++
++  /**
++   * Creates a SqlString. The SQL might contain dynamic parameters, dynamicParameters
++   * designate the order of the parameters.
+    *
+-   * @param s Contents of string
++   * @param sql text
++   * @param dynamicParameters indices
+    */
+-  public SqlString(SqlDialect dialect, String s) {
++  public SqlString(SqlDialect dialect, String sql, ImmutableList<Integer> dynamicParameters) {
+     this.dialect = dialect;
+-    this.s = s;
+-    assert s != null;
+-    assert dialect != null;
++    this.sql = sql;
++    this.dynamicParameters = dynamicParameters;
++    assert sql != null : "sql must be NOT null";
++    assert dialect != null : "dialect must be NOT null";
+   }
+ 
+   @Override public int hashCode() {
+-    return s.hashCode();
++    return sql.hashCode();
+   }
+ 
+   @Override public boolean equals(Object obj) {
+     return obj == this
+         || obj instanceof SqlString
+-        && s.equals(((SqlString) obj).s);
++        && sql.equals(((SqlString) obj).sql);
+   }
+ 
+   /**
+@@ -62,7 +75,7 @@ public class SqlString {
+    * @see #getSql()
+    */
+   @Override public String toString() {
+-    return s;
++    return sql;
+   }
+ 
+   /**
+@@ -71,7 +84,16 @@ public class SqlString {
+    * @return SQL string
+    */
+   public String getSql() {
+-    return s;
++    return sql;
++  }
++
++  /**
++   * Returns indices of dynamic parameters.
++   *
++   * @return indices of dynamic parameters
++   */
++  public ImmutableList<Integer> getDynamicParameters() {
++    return dynamicParameters;
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+index 99aa23e5f..de3bcf6df 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+@@ -168,8 +168,7 @@ public class SqlValidatorUtil {
+       SqlNodeList extendedColumns) {
+     final List list = extendedColumns.getList();
+     //noinspection unchecked
+-    return Pair.zip(Util.quotientList(list, 2, 0),
+-        Util.quotientList(list, 2, 1));
++    return Util.pairs(list);
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index b3803dd64..8160eadb0 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -148,6 +148,11 @@ public enum BuiltInMethod {
+   ROW_AS_COPY(Row.class, "asCopy", Object[].class),
+   RESULT_SET_ENUMERABLE_OF(ResultSetEnumerable.class, "of", DataSource.class,
+       String.class, Function1.class),
++  RESULT_SET_ENUMERABLE_OF_PREPARED(ResultSetEnumerable.class, "of",
++      DataSource.class, String.class, Function1.class,
++      ResultSetEnumerable.PreparedStatementEnricher.class),
++  CREATE_ENRICHER(ResultSetEnumerable.class, "createEnricher", Integer[].class,
++      DataContext.class),
+   JOIN(ExtendedEnumerable.class, "join", Enumerable.class, Function1.class,
+       Function1.class, Function2.class),
+   MERGE_JOIN(EnumerableDefaults.class, "mergeJoin", Enumerable.class,
+diff --git a/core/src/main/java/org/apache/calcite/util/Util.java b/core/src/main/java/org/apache/calcite/util/Util.java
+index 1dcb56717..1a5a42904 100644
+--- a/core/src/main/java/org/apache/calcite/util/Util.java
++++ b/core/src/main/java/org/apache/calcite/util/Util.java
+@@ -1848,6 +1848,17 @@ public class Util {
+     };
+   }
+ 
++  /** Given a list with N elements
++   * [e<sub>0</sub>, e<sub>1</sub>, ..., e<sub>N-1</sub>]
++   * (where N is even), returns a list of the N / 2 elements
++   * [ (e<sub>0</sub>, e<sub>1</sub>),
++   * (e<sub>2</sub>, e<sub>3</sub>), ... ]. */
++  public static <E> List<Pair<E, E>> pairs(final List<E> list) {
++    //noinspection unchecked
++    return Pair.zip(quotientList(list, 2, 0),
++        quotientList(list, 2, 1));
++  }
++
+   /** Returns the first value if it is not null,
+    * otherwise the second value.
+    *
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index da4865052..1ec7c9509 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -275,4 +275,5 @@ IllegalEmptyBehaviorInJsonQueryFunc=Illegal empty behavior ''{0}'' specified in
+ ArrayOrObjectValueRequiredInStrictModeOfJsonQueryFunc=Strict jsonpath mode requires array or object value, and the actual value is: ''{0}''
+ IllegalErrorBehaviorInJsonQueryFunc=Illegal error behavior ''{0}'' specified in JSON_VALUE function
+ NullKeyOfJsonObjectNotAllowed=Null key of JSON object is not allowed
++ExceptionWhilePerformingQueryOnJdbcSubSchema = While executing SQL [{0}] on JDBC sub-schema
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index ad2856ae7..6d5d1dd37 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -62,6 +62,7 @@ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.CoreMatchers.not;
+ import static org.junit.Assert.assertEquals;
+ import static org.junit.Assert.assertThat;
++import static org.junit.Assume.assumeFalse;
+ import static org.junit.Assume.assumeTrue;
+ 
+ /**
+@@ -1057,16 +1058,20 @@ public class SqlParserTest {
+     final String whereRow2 = "select 1 from t2 where ^(x, y)^ < (a, b)";
+     conformance = SqlConformanceEnum.DEFAULT;
+     sql(whereRow2).sansCarets().ok(whereExpected);
+-    if (this instanceof SqlUnParserTest) {
+-      // After this point, SqlUnparserTest has problems.
+-      // We generate ROW in a dialect that does not allow ROW in all contexts.
+-      // So bail out.
+-      return;
+-    }
++
++    // After this point, SqlUnparserTest has problems.
++    // We generate ROW in a dialect that does not allow ROW in all contexts.
++    // So bail out.
++    assumeFalse(isUnparserTest());
+     conformance = SqlConformanceEnum.SQL_SERVER_2008;
+     sql(whereRow2).sansCarets().ok(whereExpected);
+   }
+ 
++  /** Whether this is a sub-class that tests un-parsing as well as parsing. */
++  protected boolean isUnparserTest() {
++    return false;
++  }
++
+   @Test public void testPeriod() {
+     // We don't have a PERIOD constructor currently;
+     // ROW constructor is sufficient for now.
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlUnParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlUnParserTest.java
+index a067e494e..1126333f9 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlUnParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlUnParserTest.java
+@@ -31,6 +31,10 @@ public class SqlUnParserTest extends SqlParserTest {
+   @Override protected Tester getTester() {
+     return new UnparsingTesterImpl();
+   }
++
++  @Override protected boolean isUnparserTest() {
++    return true;
++  }
+ }
+ 
+ // End SqlUnParserTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/CalciteAssert.java b/core/src/test/java/org/apache/calcite/test/CalciteAssert.java
+index 4519d040f..da7518bfd 100644
+--- a/core/src/test/java/org/apache/calcite/test/CalciteAssert.java
++++ b/core/src/test/java/org/apache/calcite/test/CalciteAssert.java
+@@ -574,14 +574,92 @@ public class CalciteAssert {
+     }
+   }
+ 
++  private static void assertPrepare(
++      Connection connection,
++      String sql,
++      int limit,
++      boolean materializationsEnabled,
++      List<Pair<Hook, Consumer>> hooks,
++      Consumer<ResultSet> resultChecker,
++      Consumer<Integer> updateChecker,
++      Consumer<Throwable> exceptionChecker,
++      PreparedStatementConsumer consumer) {
++    final String message = "With materializationsEnabled="
++        + materializationsEnabled + ", limit=" + limit;
++    try (Closer closer = new Closer()) {
++      if (connection.isWrapperFor(CalciteConnection.class)) {
++        final CalciteConnection calciteConnection =
++            connection.unwrap(CalciteConnection.class);
++        final Properties properties = calciteConnection.getProperties();
++        properties.setProperty(
++            CalciteConnectionProperty.MATERIALIZATIONS_ENABLED.camelName(),
++            Boolean.toString(materializationsEnabled));
++        properties.setProperty(
++            CalciteConnectionProperty.CREATE_MATERIALIZATIONS.camelName(),
++            Boolean.toString(materializationsEnabled));
++        if (!properties
++            .containsKey(CalciteConnectionProperty.TIME_ZONE.camelName())) {
++          // Do not override id some test has already set this property.
++          properties.setProperty(
++              CalciteConnectionProperty.TIME_ZONE.camelName(),
++              DateTimeUtils.UTC_ZONE.getID());
++        }
++      }
++      for (Pair<Hook, Consumer> hook : hooks) {
++        //noinspection unchecked
++        closer.add(hook.left.addThread(hook.right));
++      }
++      PreparedStatement statement = connection.prepareStatement(sql);
++      statement.setMaxRows(limit <= 0 ? limit : Math.max(limit, 1));
++      ResultSet resultSet = null;
++      Integer updateCount = null;
++      try {
++        consumer.accept(statement);
++        if (updateChecker == null) {
++          resultSet = statement.executeQuery();
++        } else {
++          updateCount = statement.executeUpdate(sql);
++        }
++        if (exceptionChecker != null) {
++          exceptionChecker.accept(null);
++          return;
++        }
++      } catch (Exception | Error e) {
++        if (exceptionChecker != null) {
++          exceptionChecker.accept(e);
++          return;
++        }
++        throw e;
++      }
++      if (resultChecker != null) {
++        resultChecker.accept(resultSet);
++      }
++      if (updateChecker != null) {
++        updateChecker.accept(updateCount);
++      }
++      if (resultSet != null) {
++        resultSet.close();
++      }
++      statement.close();
++      connection.close();
++    } catch (Error | RuntimeException e) {
++      // We ignore extended message for non-runtime exception, however
++      // it does not matter much since it is better to have AssertionError
++      // at the very top level of the exception stack.
++      throw e;
++    } catch (Throwable e) {
++      throw new RuntimeException(message, e);
++    }
++  }
++
+   static void assertPrepare(
+       Connection connection,
+       String sql,
+       boolean materializationsEnabled,
+       final Function<RelNode, Void> convertChecker,
+       final Function<RelNode, Void> substitutionChecker) throws Exception {
+-    final String message =
+-        "With materializationsEnabled=" + materializationsEnabled;
++    final String message = "With materializationsEnabled="
++        + materializationsEnabled;
+     try (Closer closer = new Closer()) {
+       if (convertChecker != null) {
+         closer.add(
+@@ -1282,6 +1360,7 @@ public class CalciteAssert {
+     private int limit;
+     private boolean materializationsEnabled = false;
+     private final List<Pair<Hook, Consumer>> hooks = new ArrayList<>();
++    private PreparedStatementConsumer consumer;
+ 
+     private AssertQuery(ConnectionFactory connectionFactory, String sql) {
+       this.sql = sql;
+@@ -1367,8 +1446,13 @@ public class CalciteAssert {
+ 
+     protected AssertQuery returns(String sql, Consumer<ResultSet> checker) {
+       try (Connection connection = createConnection()) {
+-        assertQuery(connection, sql, limit, materializationsEnabled,
+-            hooks, checker, null, null);
++        if (consumer == null) {
++          assertQuery(connection, sql, limit, materializationsEnabled,
++              hooks, checker, null, null);
++        } else {
++          assertPrepare(connection, sql, limit, materializationsEnabled,
++              hooks, checker, null, null, consumer);
++        }
+         return this;
+       } catch (Exception e) {
+         throw new RuntimeException(
+@@ -1426,8 +1510,13 @@ public class CalciteAssert {
+ 
+     public AssertQuery runs() {
+       try (Connection connection = createConnection()) {
+-        assertQuery(connection, sql, limit, materializationsEnabled,
+-            hooks, null, null, null);
++        if (consumer == null) {
++          assertQuery(connection, sql, limit, materializationsEnabled,
++              hooks, null, null, null);
++        } else {
++          assertPrepare(connection, sql, limit, materializationsEnabled,
++              hooks, null, null, null, consumer);
++        }
+         return this;
+       } catch (Exception e) {
+         throw new RuntimeException(
+@@ -1453,6 +1542,11 @@ public class CalciteAssert {
+       return convertMatches(checkRel(expected, null));
+     }
+ 
++    public final AssertQuery consumesPreparedStatement(PreparedStatementConsumer consumer) {
++      this.consumer =  consumer;
++      return this;
++    }
++
+     public AssertQuery convertMatches(final Function<RelNode, Void> checker) {
+       try (Connection connection = createConnection()) {
+         assertPrepare(connection, sql, this.materializationsEnabled,
+@@ -1906,6 +2000,13 @@ public class CalciteAssert {
+       return properties;
+     }
+   }
++
++  /**
++   * We want a consumer which can throw SqlException
++   */
++  public interface PreparedStatementConsumer {
++    void accept(PreparedStatement statement) throws SQLException;
++  }
+ }
+ 
+ // End CalciteAssert.java
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+index ed547c097..eae066b82 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+@@ -857,6 +857,17 @@ public class JdbcAdapterTest {
+         .typeIs("[employee_id INTEGER NOT NULL, position_id INTEGER]");
+   }
+ 
++  @Test public void pushBindParameters() throws Exception {
++    final String sql = "select empno, ename from emp where empno = ?";
++    CalciteAssert.model(JdbcTest.SCOTT_MODEL)
++        .query(sql)
++        .consumesPreparedStatement(p -> {
++          p.setInt(1, 7566);
++        })
++        .returnsCount(1)
++        .planHasSql("SELECT \"EMPNO\", \"ENAME\"\nFROM \"SCOTT\".\"EMP\"\nWHERE \"EMPNO\" = ?");
++  }
++
+   /** Acquires a lock, and releases it when closed. */
+   static class LockWrapper implements AutoCloseable {
+     private final Lock lock;
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 888ed6c0a..e1d29170b 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -6732,6 +6732,59 @@ public class JdbcTest {
+         .returns("EXPR$0=[250, 500, 1000]\n");
+   }
+ 
++  /**
++   * Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2609">[CALCITE-2609]
++   * Dynamic parameters ("?") pushed to underlying JDBC schema, causing
++   * error</a>.
++   */
++  @Test public void testQueryWithParameter() throws Exception {
++    String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
++    try (Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
++         Statement baseStmt = baseConnection.createStatement()) {
++      baseStmt.execute("CREATE TABLE T3 (\n"
++          + "ID INTEGER,\n"
++          + "VALS DOUBLE)");
++      baseStmt.execute("INSERT INTO T3 VALUES (1, 1.0)");
++      baseStmt.execute("INSERT INTO T3 VALUES (2, null)");
++      baseStmt.execute("INSERT INTO T3 VALUES (null, 2.0)");
++      baseStmt.close();
++      baseConnection.commit();
++
++      Properties info = new Properties();
++      final String model = "inline:"
++          + "{\n"
++          + "  version: '1.0',\n"
++          + "  defaultSchema: 'BASEJDBC',\n"
++          + "  schemas: [\n"
++          + "     {\n"
++          + "       type: 'jdbc',\n"
++          + "       name: 'BASEJDBC',\n"
++          + "       jdbcDriver: '" + jdbcDriver.class.getName() + "',\n"
++          + "       jdbcUrl: '" + hsqldbMemUrl + "',\n"
++          + "       jdbcCatalog: null,\n"
++          + "       jdbcSchema: null\n"
++          + "     }\n"
++          + "  ]\n"
++          + "}";
++      info.put("model", model);
++
++      Connection calciteConnection =
++          DriverManager.getConnection("jdbc:calcite:", info);
++
++      final String sql = "select * from t3 where vals = ?";
++      try (PreparedStatement ps =
++               calciteConnection.prepareStatement(sql)) {
++        ParameterMetaData pmd = ps.getParameterMetaData();
++        assertThat(pmd.getParameterCount(), is(1));
++        assertThat(pmd.getParameterType(1), is(Types.DOUBLE));
++        ps.setDouble(1, 1.0);
++        ps.executeQuery();
++      }
++      calciteConnection.close();
++    }
++  }
++
+   private static String sums(int n, boolean c) {
+     final StringBuilder b = new StringBuilder();
+     for (int i = 0; i < n; i++) {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index e6cfe6266..ff3f861a8 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -2196,20 +2196,20 @@ public class RelBuilderTest {
+ 
+     // One entry on the stack, a single-node tree
+     final String expected1 = "LogicalTableScan(table=[[scott, EMP]])\n";
+-    assertThat(builder.toString(), is(expected1));
++    assertThat(Util.toLinux(builder.toString()), is(expected1));
+ 
+     // One entry on the stack, a two-node tree
+     builder.filter(builder.equals(builder.field(2), builder.literal(3)));
+     final String expected2 = "LogicalFilter(condition=[=($2, 3)])\n"
+         + "  LogicalTableScan(table=[[scott, EMP]])\n";
+-    assertThat(builder.toString(), is(expected2));
++    assertThat(Util.toLinux(builder.toString()), is(expected2));
+ 
+     // Two entries on the stack
+     builder.scan("DEPT");
+     final String expected3 = "LogicalTableScan(table=[[scott, DEPT]])\n"
+         + "LogicalFilter(condition=[=($2, 3)])\n"
+         + "  LogicalTableScan(table=[[scott, EMP]])\n";
+-    assertThat(builder.toString(), is(expected3));
++    assertThat(Util.toLinux(builder.toString()), is(expected3));
+   }
+ 
+   /**
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index e3a943a5b..e91af5152 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -2584,6 +2584,19 @@ public class RelOptRulesTest extends RelOptTestBase {
+             + "where cast((empno + (10/2)) as int) = 13");
+   }
+ 
++  @Test public <T> void testReduceCaseNullabilityChange() throws Exception {
++    HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(ReduceExpressionsRule.FILTER_INSTANCE)
++        .addRuleInstance(ReduceExpressionsRule.PROJECT_INSTANCE)
++        .build();
++
++    try (Hook.Closeable a = Hook.REL_BUILDER_SIMPLIFY.add(Hook.propertyJ(false))) {
++      checkPlanning(program,
++          "select case when empno = 1 then 1 when 1 IS NOT NULL then 2 else null end as qx "
++              + "from emp");
++    }
++  }
++
+   @Ignore // Calcite does not support INSERT yet
+   @Test public void testReduceCastsNullable() throws Exception {
+     HepProgram program = new HepProgramBuilder()
+diff --git a/core/src/test/java/org/apache/calcite/util/UtilTest.java b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+index f7a71ca14..2063fe2c0 100644
+--- a/core/src/test/java/org/apache/calcite/util/UtilTest.java
++++ b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+@@ -969,7 +969,8 @@ public class UtilTest {
+   }
+ 
+   /**
+-   * Unit test for {@link Util#quotientList(java.util.List, int, int)}.
++   * Unit test for {@link Util#quotientList(java.util.List, int, int)}
++   * and {@link Util#pairs(List)}.
+    */
+   @Test public void testQuotientList() {
+     List<String> beatles = Arrays.asList("john", "paul", "george", "ringo");
+@@ -1017,6 +1018,16 @@ public class UtilTest {
+ 
+     final List list5 = Util.quotientList(beatles, 10, 5);
+     assertEquals(0, list5.size());
++
++    final List<Pair<String, String>> list6 = Util.pairs(beatles);
++    assertThat(list6.size(), is(2));
++    assertThat(list6.get(0).left, is("john"));
++    assertThat(list6.get(0).right, is("paul"));
++    assertThat(list6.get(1).left, is("george"));
++    assertThat(list6.get(1).right, is("ringo"));
++
++    final List<Pair<String, String>> list7 = Util.pairs(empty);
++    assertThat(list7.size(), is(0));
+   }
+ 
+   @Test public void testImmutableIntList() {
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index a70238442..7d90b751d 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -6180,6 +6180,23 @@ LogicalProject(EXPR$0=[CASE(=($1, 0), null, $0)])
+               LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+         LogicalAggregate(group=[{1}], agg#0=[COUNT()])
+           LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testReduceCaseNullabilityChange">
++        <Resource name="sql">
++            <![CDATA[select case when empno = 1 then 1 when 1 IS NOT NULL then 2 else null end as qx from emp]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(QX=[CASE(=($0, 1), 1, IS NOT NULL(1), 2, null)])
++  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(QX=[CAST(CASE(=($0, 1), 1, 2)):INTEGER])
++  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/elasticsearch/pom.xml b/elasticsearch/pom.xml
+index 4700fee57..ec9a0e02c 100644
+--- a/elasticsearch/pom.xml
++++ b/elasticsearch/pom.xml
+@@ -86,6 +86,11 @@ limitations under the License.
+       <artifactId>httpcore</artifactId>
+       <version>${httpcore.version}</version>
+     </dependency>
++    <dependency>
++      <groupId>org.apache.httpcomponents</groupId>
++      <artifactId>httpclient</artifactId>
++      <version>${httpclient.version}</version>
++    </dependency>
+     <dependency>
+       <groupId>org.elasticsearch</groupId>
+       <artifactId>elasticsearch</artifactId>
+diff --git a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchJson.java b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchJson.java
+index a05d2a43f..8a6b0110b 100644
+--- a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchJson.java
++++ b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchJson.java
+@@ -41,6 +41,7 @@ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.Optional;
+ import java.util.Set;
+ import java.util.function.BiConsumer;
+ import java.util.function.Consumer;
+@@ -55,7 +56,7 @@ import static java.util.Collections.unmodifiableMap;
+  * <p>Since we're using basic row-level rest client http response has to be
+  * processed manually using JSON (jackson) library.
+  */
+-class ElasticsearchJson {
++final class ElasticsearchJson {
+ 
+   /**
+    * Used as special aggregation key for missing values (documents which are missing a field).
+@@ -162,6 +163,7 @@ class ElasticsearchJson {
+   static class Result {
+     private final SearchHits hits;
+     private final Aggregations aggregations;
++    private final String scrollId;
+     private final long took;
+ 
+     /**
+@@ -172,9 +174,11 @@ class ElasticsearchJson {
+     @JsonCreator
+     Result(@JsonProperty("hits") SearchHits hits,
+         @JsonProperty("aggregations") Aggregations aggregations,
++        @JsonProperty("_scroll_id") String scrollId,
+         @JsonProperty("took") long took) {
+       this.hits = Objects.requireNonNull(hits, "hits");
+       this.aggregations = aggregations;
++      this.scrollId = scrollId;
+       this.took = took;
+     }
+ 
+@@ -186,10 +190,14 @@ class ElasticsearchJson {
+       return aggregations;
+     }
+ 
+-    public Duration took() {
++    Duration took() {
+       return Duration.ofMillis(took);
+     }
+ 
++    Optional<String> scrollId() {
++      return Optional.ofNullable(scrollId);
++    }
++
+   }
+ 
+   /**
+@@ -625,6 +633,7 @@ class ElasticsearchJson {
+     }
+ 
+   }
++
+ }
+ 
+ // End ElasticsearchJson.java
+diff --git a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchSchema.java b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchSchema.java
+index 80a94be73..888593b58 100644
+--- a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchSchema.java
++++ b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchSchema.java
+@@ -21,6 +21,8 @@ import org.apache.calcite.schema.impl.AbstractSchema;
+ 
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
++import com.google.common.annotations.VisibleForTesting;
++import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.Sets;
+ 
+@@ -51,6 +53,11 @@ public class ElasticsearchSchema extends AbstractSchema {
+ 
+   private final Map<String, Table> tableMap;
+ 
++  /**
++   * Default batch size to be used during scrolling.
++   */
++  private final int fetchSize;
++
+   /**
+    * Allows schema to be instantiated from existing elastic search client.
+    * This constructor is used in tests.
+@@ -63,10 +70,20 @@ public class ElasticsearchSchema extends AbstractSchema {
+   }
+ 
+   public ElasticsearchSchema(RestClient client, ObjectMapper mapper, String index, String type) {
++    this(client, mapper, index, type, ElasticsearchTransport.DEFAULT_FETCH_SIZE);
++  }
++
++  @VisibleForTesting
++  ElasticsearchSchema(RestClient client, ObjectMapper mapper,
++                      String index, String type,
++                      int fetchSize) {
+     super();
+     this.client = Objects.requireNonNull(client, "client");
+     this.mapper = Objects.requireNonNull(mapper, "mapper");
+     this.index = Objects.requireNonNull(index, "index");
++    Preconditions.checkArgument(fetchSize > 0,
++        "invalid fetch size. Expected %s > 0", fetchSize);
++    this.fetchSize = fetchSize;
+     if (type == null) {
+       try {
+         this.tableMap = createTables(listTypesFromElastic());
+@@ -76,6 +93,7 @@ public class ElasticsearchSchema extends AbstractSchema {
+     } else {
+       this.tableMap = createTables(Collections.singleton(type));
+     }
++
+   }
+ 
+   @Override protected Map<String, Table> getTableMap() {
+@@ -85,7 +103,9 @@ public class ElasticsearchSchema extends AbstractSchema {
+   private Map<String, Table> createTables(Iterable<String> types) {
+     final ImmutableMap.Builder<String, Table> builder = ImmutableMap.builder();
+     for (String type : types) {
+-      builder.put(type, new ElasticsearchTable(client, mapper, index, type));
++      final ElasticsearchTransport transport = new ElasticsearchTransport(client, mapper,
++          index, type, fetchSize);
++      builder.put(type, new ElasticsearchTable(transport));
+     }
+     return builder.build();
+   }
+@@ -101,7 +121,7 @@ public class ElasticsearchSchema extends AbstractSchema {
+     final String endpoint = "/" + index + "/_mapping";
+     final Response response = client.performRequest("GET", endpoint);
+     try (InputStream is = response.getEntity().getContent()) {
+-      JsonNode root = mapper.readTree(is);
++      final JsonNode root = mapper.readTree(is);
+       if (!root.isObject() || root.size() != 1) {
+         final String message = String.format(Locale.ROOT, "Invalid response for %s/%s "
+             + "Expected object of size 1 got %s (of size %d)", response.getHost(),
+diff --git a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTable.java b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTable.java
+index 05f31366f..f9565ec4d 100644
+--- a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTable.java
++++ b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTable.java
+@@ -29,30 +29,20 @@ import org.apache.calcite.rel.RelFieldCollation;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+-import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.TranslatableTable;
+ import org.apache.calcite.schema.impl.AbstractTableQueryable;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ 
+-import org.apache.http.HttpEntity;
+-import org.apache.http.HttpStatus;
+-import org.apache.http.entity.ContentType;
+-import org.apache.http.entity.StringEntity;
+-import org.apache.http.util.EntityUtils;
+-
+ import com.fasterxml.jackson.databind.JsonNode;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.fasterxml.jackson.databind.node.ArrayNode;
+ import com.fasterxml.jackson.databind.node.ObjectNode;
+ 
+-import org.elasticsearch.client.Response;
+-import org.elasticsearch.client.RestClient;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+ import java.io.IOException;
+-import java.io.InputStream;
+ import java.io.UncheckedIOException;
+ import java.util.ArrayList;
+ import java.util.Collections;
+@@ -60,7 +50,6 @@ import java.util.HashMap;
+ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+-import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
+@@ -79,50 +68,22 @@ public class ElasticsearchTable extends AbstractQueryableTable implements Transl
+    */
+   private static final String AGGREGATIONS = "aggregations";
+ 
+-  private final RestClient restClient;
+   private final ElasticsearchVersion version;
+   private final String indexName;
+   private final String typeName;
+   final ObjectMapper mapper;
++  private final ElasticsearchTransport transport;
+ 
+   /**
+    * Creates an ElasticsearchTable.
+-   * @param client low-level ES rest client
+-   * @param mapper Jackson API
+-   * @param indexName elastic search index
+-   * @param typeName elastic searh index type
+    */
+-  ElasticsearchTable(RestClient client, ObjectMapper mapper, String indexName, String typeName) {
++  ElasticsearchTable(ElasticsearchTransport transport) {
+     super(Object[].class);
+-    this.restClient = Objects.requireNonNull(client, "client");
+-    try {
+-      this.version = detectVersion(client, mapper);
+-    } catch (IOException e) {
+-      final String message = String.format(Locale.ROOT, "Couldn't detect ES version "
+-          + "for %s/%s", indexName, typeName);
+-      throw new UncheckedIOException(message, e);
+-    }
+-    this.indexName = Objects.requireNonNull(indexName, "indexName");
+-    this.typeName = Objects.requireNonNull(typeName, "typeName");
+-    this.mapper = Objects.requireNonNull(mapper, "mapper");
+-
+-  }
+-
+-  /**
+-   * Detects current Elastic Search version by connecting to a existing instance.
+-   * It is a {@code GET} request to {@code /}. Returned JSON has server information
+-   * (including version).
+-   *
+-   * @param client low-level rest client connected to ES instance
+-   * @param mapper Jackson mapper instance used to parse responses
+-   * @return parsed version from ES, or {@link ElasticsearchVersion#UNKNOWN}
+-   * @throws IOException if couldn't connect to ES
+-   */
+-  private static ElasticsearchVersion detectVersion(RestClient client, ObjectMapper mapper)
+-      throws IOException {
+-    HttpEntity entity = client.performRequest("GET", "/").getEntity();
+-    JsonNode node = mapper.readTree(EntityUtils.toString(entity));
+-    return ElasticsearchVersion.fromString(node.get("version").get("number").asText());
++    this.transport = Objects.requireNonNull(transport, "transport");
++    this.version = transport.version;
++    this.indexName = transport.indexName;
++    this.typeName = transport.typeName;
++    this.mapper = transport.mapper();
+   }
+ 
+   /**
+@@ -154,7 +115,7 @@ public class ElasticsearchTable extends AbstractQueryableTable implements Transl
+    * @param aggregations aggregation functions
+    * @return Enumerator of results
+    */
+-  protected Enumerable<Object> find(List<String> ops,
++  private Enumerable<Object> find(List<String> ops,
+       List<Map.Entry<String, Class>> fields,
+       List<Map.Entry<String, RelFieldCollation.Direction>> sort,
+       List<String> groupBy,
+@@ -188,14 +149,19 @@ public class ElasticsearchTable extends AbstractQueryableTable implements Transl
+       query.put("size", fetch);
+     }
+ 
+-    try {
+-      ElasticsearchJson.Result search = httpRequest(query);
+-      final Function1<ElasticsearchJson.SearchHit, Object> getter =
+-          ElasticsearchEnumerators.getter(fields);
+-      return Linq4j.asEnumerable(search.searchHits().hits()).select(getter);
+-    } catch (IOException e) {
+-      throw new UncheckedIOException(e);
++    final Function1<ElasticsearchJson.SearchHit, Object> getter =
++        ElasticsearchEnumerators.getter(fields);
++
++    Iterable<ElasticsearchJson.SearchHit> iter;
++    if (offset == null) {
++      // apply scrolling when there is no offsets
++      iter = () -> new Scrolling(transport).query(query);
++    } else {
++      final ElasticsearchJson.Result search = transport.search().apply(query);
++      iter = () -> search.searchHits().hits().iterator();
+     }
++
++    return Linq4j.asEnumerable(iter).select(getter);
+   }
+ 
+   private Enumerable<Object> aggregate(List<String> ops,
+@@ -281,7 +247,7 @@ public class ElasticsearchTable extends AbstractQueryableTable implements Transl
+     }
+     ((ObjectNode) agg).remove(AGGREGATIONS);
+ 
+-    ElasticsearchJson.Result res = httpRequest(query);
++    ElasticsearchJson.Result res = transport.search(Collections.emptyMap()).apply(query);
+ 
+     final List<Map<String, Object>> result = new ArrayList<>();
+     if (res.aggregations() != null) {
+@@ -320,30 +286,6 @@ public class ElasticsearchTable extends AbstractQueryableTable implements Transl
+     return Linq4j.asEnumerable(hits.hits()).select(getter);
+   }
+ 
+-  private ElasticsearchJson.Result httpRequest(ObjectNode query) throws IOException {
+-    Objects.requireNonNull(query, "query");
+-    String uri = String.format(Locale.ROOT, "/%s/%s/_search", indexName, typeName);
+-
+-    Hook.QUERY_PLAN.run(query);
+-    final String json = mapper.writeValueAsString(query);
+-
+-    LOGGER.debug("Elasticsearch Query: {}", json);
+-
+-    HttpEntity entity = new StringEntity(json, ContentType.APPLICATION_JSON);
+-    Response response = restClient.performRequest("POST", uri, Collections.emptyMap(), entity);
+-    if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
+-      final String error = EntityUtils.toString(response.getEntity());
+-      final String message = String.format(Locale.ROOT,
+-          "Error while querying Elastic (on %s/%s) status: %s\nQuery:\n%s\nError:\n%s\n",
+-          response.getHost(), response.getRequestLine(), response.getStatusLine(), query, error);
+-      throw new RuntimeException(message);
+-    }
+-
+-    try (InputStream is = response.getEntity().getContent()) {
+-      return mapper.readValue(is, ElasticsearchJson.Result.class);
+-    }
+-  }
+-
+   @Override public RelDataType getRowType(RelDataTypeFactory relDataTypeFactory) {
+     final RelDataType mapType = relDataTypeFactory.createMapType(
+         relDataTypeFactory.createSqlType(SqlTypeName.VARCHAR),
+diff --git a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTransport.java b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTransport.java
+new file mode 100644
+index 000000000..12173d8ac
+--- /dev/null
++++ b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchTransport.java
+@@ -0,0 +1,285 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.elasticsearch;
++
++import org.apache.calcite.runtime.Hook;
++
++import org.apache.http.HttpEntity;
++import org.apache.http.HttpEntityEnclosingRequest;
++import org.apache.http.HttpRequest;
++import org.apache.http.HttpStatus;
++import org.apache.http.client.methods.HttpDelete;
++import org.apache.http.client.methods.HttpEntityEnclosingRequestBase;
++import org.apache.http.client.methods.HttpGet;
++import org.apache.http.client.methods.HttpPost;
++import org.apache.http.client.utils.URIBuilder;
++import org.apache.http.entity.ContentType;
++import org.apache.http.entity.StringEntity;
++import org.apache.http.util.EntityUtils;
++
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.node.ArrayNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.fasterxml.jackson.databind.node.TextNode;
++
++import org.elasticsearch.client.Response;
++import org.elasticsearch.client.RestClient;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.UncheckedIOException;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.Collections;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Objects;
++import java.util.function.Function;
++import java.util.stream.StreamSupport;
++
++/**
++ * Set of predefined functions for REST interaction with elastic search API. Performs
++ * HTTP requests and JSON (de)serialization.
++ */
++final class ElasticsearchTransport {
++
++  private static final Logger LOGGER = LoggerFactory.getLogger(ElasticsearchTable.class);
++
++  static final int DEFAULT_FETCH_SIZE = 5196;
++
++  private final ObjectMapper mapper;
++  private final RestClient restClient;
++
++  final String indexName;
++  final String typeName;
++
++  final ElasticsearchVersion version;
++
++  /**
++   * Default batch size
++   * @see <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/search-request-scroll.html">Scrolling API</a>
++   */
++  final int fetchSize;
++
++  ElasticsearchTransport(final RestClient restClient,
++                         final ObjectMapper mapper,
++                         final String indexName,
++                         final String typeName,
++                         final int fetchSize) {
++    this.mapper = Objects.requireNonNull(mapper, "mapper");
++    this.restClient = Objects.requireNonNull(restClient, "restClient");
++    this.indexName = Objects.requireNonNull(indexName, "indexName");
++    this.typeName = Objects.requireNonNull(typeName, "typeName");
++    this.fetchSize = fetchSize;
++    this.version = version(); // cache version
++  }
++
++  RestClient restClient() {
++    return this.restClient;
++  }
++
++  /**
++   * Detects current Elastic Search version by connecting to a existing instance.
++   * It is a {@code GET} request to {@code /}. Returned JSON has server information
++   * (including version).
++   *
++   * @return parsed version from ES, or {@link ElasticsearchVersion#UNKNOWN}
++   */
++  private ElasticsearchVersion version() {
++    final HttpRequest request = new HttpGet("/");
++    // version extract function
++    final Function<ObjectNode, ElasticsearchVersion> fn = node -> ElasticsearchVersion.fromString(
++        node.get("version").get("number").asText());
++    return rawHttp(ObjectNode.class)
++        .andThen(fn)
++        .apply(request);
++  }
++
++  ObjectMapper mapper() {
++    return mapper;
++  }
++
++  Function<HttpRequest, Response> rawHttp() {
++    return new HttpFunction(restClient);
++  }
++
++  <T> Function<HttpRequest, T> rawHttp(Class<T> responseType) {
++    Objects.requireNonNull(responseType, "responseType");
++    return rawHttp().andThen(new JsonParserFn<>(mapper, responseType));
++  }
++
++  /**
++   * Fetches search results given a scrollId.
++   */
++  Function<String, ElasticsearchJson.Result> scroll() {
++    return scrollId -> {
++      // fetch next scroll
++      final HttpPost request = new HttpPost(URI.create("/_search/scroll"));
++      final ObjectNode payload = mapper.createObjectNode()
++          .put("scroll", "1m")
++          .put("scroll_id", scrollId);
++
++      try {
++        final String json = mapper.writeValueAsString(payload);
++        request.setEntity(new StringEntity(json, ContentType.APPLICATION_JSON));
++        return rawHttp(ElasticsearchJson.Result.class).apply(request);
++      } catch (IOException e) {
++        String message = String.format(Locale.ROOT, "Couldn't fetch next scroll %s", scrollId);
++        throw new UncheckedIOException(message, e);
++      }
++    };
++
++  }
++
++  void closeScroll(Iterable<String> scrollIds) {
++    Objects.requireNonNull(scrollIds, "scrollIds");
++
++    // delete current scroll
++    final URI uri = URI.create("/_search/scroll");
++    // http DELETE with payload
++    final HttpEntityEnclosingRequestBase request = new HttpEntityEnclosingRequestBase() {
++      @Override public String getMethod() {
++        return HttpDelete.METHOD_NAME;
++      }
++    };
++
++    request.setURI(uri);
++    final ObjectNode payload = mapper().createObjectNode();
++    // ES2 expects json array for DELETE scroll API
++    final ArrayNode array = payload.withArray("scroll_id");
++
++    StreamSupport.stream(scrollIds.spliterator(), false)
++        .map(TextNode::new)
++        .forEach(array::add);
++
++    try {
++      final String json = mapper().writeValueAsString(payload);
++      request.setEntity(new StringEntity(json, ContentType.APPLICATION_JSON));
++      rawHttp().apply(request);
++    } catch (IOException | UncheckedIOException e) {
++      LOGGER.warn("Failed to close scroll(s): {}", scrollIds, e);
++    }
++  }
++
++  Function<ObjectNode, ElasticsearchJson.Result> search() {
++    return search(Collections.emptyMap());
++  }
++
++  /**
++   * Search request using HTTP post.
++   */
++  Function<ObjectNode, ElasticsearchJson.Result> search(final Map<String, String> httpParams) {
++    Objects.requireNonNull(httpParams, "httpParams");
++    return query -> {
++      Hook.QUERY_PLAN.run(query);
++      String path = String.format(Locale.ROOT, "/%s/%s/_search", indexName, typeName);
++      final HttpPost post;
++      try {
++        URIBuilder builder = new URIBuilder(path);
++        httpParams.forEach(builder::addParameter);
++        post = new HttpPost(builder.build());
++        final String json = mapper.writeValueAsString(query);
++        LOGGER.debug("Elasticsearch Query: {}", json);
++        post.setEntity(new StringEntity(json, ContentType.APPLICATION_JSON));
++      } catch (URISyntaxException e) {
++        throw new RuntimeException(e);
++      } catch (JsonProcessingException e) {
++        throw new UncheckedIOException(e);
++      }
++
++      return rawHttp(ElasticsearchJson.Result.class).apply(post);
++    };
++  }
++
++  /**
++   * Parses HTTP response into some class using jackson API.
++   * @param <T> result type
++   */
++  private static class JsonParserFn<T> implements Function<Response, T> {
++    private final ObjectMapper mapper;
++    private final Class<T> klass;
++
++    JsonParserFn(final ObjectMapper mapper, final Class<T> klass) {
++      this.mapper = mapper;
++      this.klass = klass;
++    }
++
++    @Override public T apply(final Response response) {
++      try (InputStream is = response.getEntity().getContent()) {
++        return mapper.readValue(is, klass);
++      } catch (IOException e) {
++        final String message = String.format(Locale.ROOT,
++            "Couldn't parse HTTP response %s into %s", response, klass);
++        throw new UncheckedIOException(message, e);
++      }
++    }
++  }
++
++  /**
++   * Basic rest operations interacting with elastic cluster.
++   */
++  private static class HttpFunction implements Function<HttpRequest, Response> {
++
++    private final RestClient restClient;
++
++    HttpFunction(final RestClient restClient) {
++      this.restClient = Objects.requireNonNull(restClient, "restClient");
++    }
++
++    @Override public Response apply(final HttpRequest request) {
++      try {
++        return applyInternal(request);
++      } catch (IOException e) {
++        throw new UncheckedIOException(e);
++      }
++    }
++
++    private Response applyInternal(final HttpRequest request)
++        throws IOException  {
++
++      Objects.requireNonNull(request, "request");
++      final HttpEntity entity = request instanceof HttpEntityEnclosingRequest
++          ? ((HttpEntityEnclosingRequest) request).getEntity() : null;
++
++      final Response response = restClient.performRequest(
++          request.getRequestLine().getMethod(),
++          request.getRequestLine().getUri(),
++          Collections.emptyMap(),
++          entity);
++
++      final String payload = entity != null && entity.isRepeatable()
++          ? EntityUtils.toString(entity) : "<empty>";
++
++      if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
++        final String error = EntityUtils.toString(response.getEntity());
++
++        final String message = String.format(Locale.ROOT,
++            "Error while querying Elastic (on %s/%s) status: %s\nPayload:\n%s\nError:\n%s\n",
++            response.getHost(), response.getRequestLine(),
++            response.getStatusLine(), payload, error);
++        throw new RuntimeException(message);
++      }
++
++      return response;
++    }
++  }
++}
++
++// End ElasticsearchTransport.java
+diff --git a/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/Scrolling.java b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/Scrolling.java
+new file mode 100644
+index 000000000..f947ae5aa
+--- /dev/null
++++ b/elasticsearch/src/main/java/org/apache/calcite/adapter/elasticsearch/Scrolling.java
+@@ -0,0 +1,176 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.calcite.adapter.elasticsearch;
++
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import com.google.common.base.Preconditions;
++import com.google.common.collect.AbstractSequentialIterator;
++import com.google.common.collect.Iterators;
++
++import java.util.Collections;
++import java.util.Iterator;
++import java.util.Objects;
++import java.util.function.Consumer;
++
++/**
++ * <p>"Iterator" which retrieves results lazily and in batches. Uses
++ * <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/search-request-scroll.html">Elastic Scrolling API</a>
++ * to optimally consume large search results.
++ *
++ * <p>This class is <strong>not thread safe</strong>.
++ */
++class Scrolling {
++
++  private final ElasticsearchTransport transport;
++  private final int fetchSize;
++
++  Scrolling(ElasticsearchTransport transport) {
++    this.transport = Objects.requireNonNull(transport, "transport");
++    final int fetchSize = transport.fetchSize;
++    Preconditions.checkArgument(fetchSize > 0,
++        "invalid fetch size. Expected %s > 0", fetchSize);
++    this.fetchSize = fetchSize;
++  }
++
++  Iterator<ElasticsearchJson.SearchHit> query(ObjectNode query) {
++    Objects.requireNonNull(query, "query");
++    final long limit;
++    if (query.has("size")) {
++      limit = query.get("size").asLong();
++      if (fetchSize > limit) {
++        // don't use scrolling when batch size is greater than limit
++        return transport.search().apply(query).searchHits().hits().iterator();
++      }
++    } else {
++      limit = Long.MAX_VALUE;
++    }
++
++    query.put("size", fetchSize);
++    final ElasticsearchJson.Result first = transport
++        .search(Collections.singletonMap("scroll", "1m")).apply(query);
++
++    AutoClosingIterator iterator = new AutoClosingIterator(
++        new SequentialIterator(first, transport, limit),
++        scrollId -> transport.closeScroll(Collections.singleton(scrollId)));
++
++    Iterator<ElasticsearchJson.SearchHit> result = flatten(iterator);
++    // apply limit
++    if (limit != Long.MAX_VALUE) {
++      result = Iterators.limit(result, (int) limit);
++    }
++
++    return result;
++  }
++
++  /**
++   * Combines lazily multiple {@link ElasticsearchJson.Result} into a single iterator of
++   * {@link ElasticsearchJson.SearchHit}.
++   */
++  private static Iterator<ElasticsearchJson.SearchHit> flatten(
++      Iterator<ElasticsearchJson.Result> results) {
++    final Iterator<Iterator<ElasticsearchJson.SearchHit>> inputs = Iterators.transform(results,
++        input -> input.searchHits().hits().iterator());
++    return Iterators.concat(inputs);
++  }
++
++  /**
++   * Observes when existing iterator has ended and clears context (scroll) if any.
++   */
++  private static class AutoClosingIterator implements Iterator<ElasticsearchJson.Result>,
++      AutoCloseable {
++    private final Iterator<ElasticsearchJson.Result> delegate;
++    private final Consumer<String> closer;
++
++    /**
++     * Was {@link #closer} consumer already called ?
++     */
++    private boolean closed;
++
++    /**
++     * Keeps last value of {@code scrollId} in memory so scroll can be released upon termination
++     */
++    private String scrollId;
++
++    private AutoClosingIterator(
++        final Iterator<ElasticsearchJson.Result> delegate,
++        final Consumer<String> closer) {
++      this.delegate = delegate;
++      this.closer = closer;
++    }
++
++    @Override public void close() {
++      if (!closed && scrollId != null) {
++        // close once (if scrollId is present)
++        closer.accept(scrollId);
++      }
++      closed = true;
++    }
++
++    @Override public boolean hasNext() {
++      final boolean hasNext = delegate.hasNext();
++      if (!hasNext) {
++        close();
++      }
++      return hasNext;
++    }
++
++    @Override public ElasticsearchJson.Result next() {
++      ElasticsearchJson.Result next = delegate.next();
++      next.scrollId().ifPresent(id -> scrollId = id);
++      return next;
++    }
++  }
++
++  /**
++   * Iterator which consumes current {@code scrollId} until full search result is fetched
++   * or {@code limit} is reached.
++   */
++  private static class SequentialIterator
++      extends AbstractSequentialIterator<ElasticsearchJson.Result> {
++
++    private final ElasticsearchTransport transport;
++    private final long limit;
++    private long count;
++
++    private SequentialIterator(final ElasticsearchJson.Result first,
++        final ElasticsearchTransport transport, final long limit) {
++      super(first);
++      this.transport = transport;
++      Preconditions.checkArgument(limit >= 0,
++          "limit: %s >= 0", limit);
++      this.limit = limit;
++    }
++
++    @Override protected ElasticsearchJson.Result computeNext(
++        final ElasticsearchJson.Result previous) {
++      final int hits = previous.searchHits().hits().size();
++      if (hits == 0 || count >= limit) {
++        // stop (re-)requesting when limit is reached or no more results
++        return null;
++      }
++
++      count += hits;
++      final String scrollId = previous.scrollId()
++          .orElseThrow(() -> new IllegalStateException("scrollId has to be present"));
++
++      return transport.scroll().apply(scrollId);
++    }
++  }
++}
++
++// End Scrolling.java
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
+index 4895df8ad..73cf6bf01 100644
+--- a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
+@@ -37,12 +37,15 @@ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.sql.Connection;
+ import java.sql.DriverManager;
++import java.sql.ResultSet;
+ import java.sql.SQLException;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
++import java.util.function.Consumer;
+ 
+ /**
+  * Set of tests for ES adapter. Uses real instance via {@link EmbeddedElasticsearchPolicy}. Document
+@@ -55,6 +58,7 @@ public class ElasticSearchAdapterTest {
+ 
+   /** Default index/type name */
+   private static final String ZIPS = "zips";
++  private static final int ZIPS_SIZE = 149;
+ 
+   /**
+    * Used to create {@code zips} index and insert zip data in bulk.
+@@ -177,11 +181,6 @@ public class ElasticSearchAdapterTest {
+         .query("select * from elastic.zips where _MAP['CITY'] = 'BROOKLYN'")
+         .returnsCount(0);
+ 
+-    // limit works
+-    CalciteAssert.that()
+-        .with(newConnectionFactory())
+-        .query("select * from elastic.zips limit 42")
+-        .returnsCount(42);
+ 
+     // limit 0
+     CalciteAssert.that()
+@@ -196,9 +195,31 @@ public class ElasticSearchAdapterTest {
+         + "    ElasticsearchProject(city=[CAST(ITEM($0, 'city')):VARCHAR(20) CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], longitude=[CAST(ITEM(ITEM($0, 'loc'), 0)):FLOAT], latitude=[CAST(ITEM(ITEM($0, 'loc'), 1)):FLOAT], pop=[CAST(ITEM($0, 'pop')):INTEGER], state=[CAST(ITEM($0, 'state')):VARCHAR(2) CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"], id=[CAST(ITEM($0, 'id')):VARCHAR(5) CHARACTER SET \"ISO-8859-1\" COLLATE \"ISO-8859-1$en_US$primary\"])\n"
+         + "      ElasticsearchTableScan(table=[[elastic, zips]])";
+ 
++    Consumer<ResultSet> checker = rset -> {
++      try {
++        final List<String> states = new ArrayList<>();
++        while (rset.next()) {
++          states.add(rset.getString("state"));
++        }
++        for (int i = 0; i < states.size() - 1; i++) {
++          String current = states.get(i);
++          String next = states.get(i + 1);
++          if (current.compareTo(next) > 0) {
++            final String message = String.format(Locale.ROOT,
++                "Not sorted: %s (index:%d) > %s (index:%d) count: %d",
++                current, i, next, i + 1, states.size());
++            throw new AssertionError(message);
++          }
++        }
++      } catch (SQLException e) {
++        throw new RuntimeException(e);
++      }
++    };
++
+     calciteAssert()
+         .query("select * from zips order by state")
+-        .returnsCount(10)
++        .returnsCount(ZIPS_SIZE)
++        .returns(checker)
+         .explainContains(explain);
+   }
+ 
+@@ -305,7 +326,8 @@ public class ElasticSearchAdapterTest {
+                     + "pop:{script: 'params._source.pop'}, "
+                     + "state:{script: 'params._source.state'}, "
+                     + "id:{script: 'params._source.id'}}",
+-                "sort: [ {state: 'asc'}, {pop: 'asc'}]"))
++                "sort: [ {state: 'asc'}, {pop: 'asc'}]",
++                String.format(Locale.ROOT, "size:%s", ElasticsearchTransport.DEFAULT_FETCH_SIZE)))
+         .explainContains(explain);
+   }
+ 
+@@ -323,14 +345,15 @@ public class ElasticSearchAdapterTest {
+ 
+   @Test public void testInPlan() {
+     final String[] searches = {
+-        "'query' : {'constant_score':{filter:{bool:{should:"
++        "query: {'constant_score':{filter:{bool:{should:"
+             + "[{term:{pop:96074}},{term:{pop:99568}}]}}}}",
+-        "'script_fields': {longitude:{script:'params._source.loc[0]'}, "
++        "script_fields: {longitude:{script:'params._source.loc[0]'}, "
+             +  "latitude:{script:'params._source.loc[1]'}, "
+             +  "city:{script: 'params._source.city'}, "
+             +  "pop:{script: 'params._source.pop'}, "
+             +  "state:{script: 'params._source.state'}, "
+-            +  "id:{script: 'params._source.id'}}"
++            +  "id:{script: 'params._source.id'}}",
++        String.format(Locale.ROOT, "size:%d", ElasticsearchTransport.DEFAULT_FETCH_SIZE)
+     };
+ 
+     calciteAssert()
+@@ -344,7 +367,7 @@ public class ElasticSearchAdapterTest {
+   @Test public void testZips() {
+     calciteAssert()
+         .query("select state, city from zips")
+-        .returnsCount(10);
++        .returnsCount(ZIPS_SIZE);
+   }
+ 
+   @Test public void testProject() {
+@@ -362,7 +385,8 @@ public class ElasticSearchAdapterTest {
+                     + "{zero:{script:'0'},"
+                     + "state:{script:'params._source.state'},"
+                     + "city:{script:'params._source.city'}}",
+-                "sort:[{state:'asc'},{city:'asc'}]"));
++                "sort:[{state:'asc'},{city:'asc'}]",
++                String.format(Locale.ROOT, "size:%d", ElasticsearchTransport.DEFAULT_FETCH_SIZE)));
+   }
+ 
+   @Test public void testFilter() {
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/EmbeddedElasticsearchPolicy.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/EmbeddedElasticsearchPolicy.java
+index bac2e6fd5..8089057fb 100644
+--- a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/EmbeddedElasticsearchPolicy.java
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/EmbeddedElasticsearchPolicy.java
+@@ -197,14 +197,18 @@ class EmbeddedElasticsearchPolicy extends ExternalResource {
+     if (client != null) {
+       return client;
+     }
+-    TransportAddress address = httpAddress();
+-    RestClient client = RestClient.builder(new HttpHost(address.getAddress(), address.getPort()))
+-            .build();
++
++    final RestClient client = RestClient.builder(httpHost()).build();
+     closer.add(client);
+     this.client = client;
+     return client;
+   }
+ 
++  HttpHost httpHost() {
++    final TransportAddress address = httpAddress();
++    return new HttpHost(address.getAddress(), address.getPort());
++  }
++
+   /**
+    * HTTP address for rest clients (can be ES native or any other).
+    * @return http address to connect to
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ScrollingTest.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ScrollingTest.java
+new file mode 100644
+index 000000000..5beec1298
+--- /dev/null
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ScrollingTest.java
+@@ -0,0 +1,125 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.calcite.adapter.elasticsearch;
++
++import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.schema.SchemaPlus;
++import org.apache.calcite.test.CalciteAssert;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++
++import org.elasticsearch.client.Response;
++import org.junit.BeforeClass;
++import org.junit.ClassRule;
++import org.junit.Test;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.sql.Connection;
++import java.sql.DriverManager;
++import java.sql.SQLException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.stream.IntStream;
++
++/**
++ * Tests usage of scrolling API like correct results and resource cleanup
++ * (delete scroll after scan).
++ */
++public class ScrollingTest {
++
++  @ClassRule
++  public static final EmbeddedElasticsearchPolicy NODE = EmbeddedElasticsearchPolicy.create();
++
++  private static final String NAME = "scroll";
++  private static final int SIZE = 10;
++
++  @BeforeClass
++  public static void setupInstance() throws Exception {
++    NODE.createIndex(NAME, Collections.singletonMap("value", "long"));
++    final List<ObjectNode> docs = new ArrayList<>();
++    for (int i = 0; i < SIZE; i++) {
++      String json = String.format(Locale.ROOT, "{\"value\": %d}", i);
++      docs.add((ObjectNode) NODE.mapper().readTree(json));
++    }
++    NODE.insertBulk(NAME, docs);
++  }
++
++  private CalciteAssert.ConnectionFactory newConnectionFactory(int fetchSize) {
++    return new CalciteAssert.ConnectionFactory() {
++      @Override public Connection createConnection() throws SQLException {
++        final Connection connection = DriverManager.getConnection("jdbc:calcite:");
++        final SchemaPlus root = connection.unwrap(CalciteConnection.class).getRootSchema();
++        ElasticsearchSchema schema = new ElasticsearchSchema(NODE.restClient(), NODE.mapper(),
++            NAME, null, fetchSize);
++        root.add("elastic", schema);
++        return connection;
++      }
++    };
++  }
++
++  @Test
++  public void scrolling() throws Exception {
++    final String[] expected = IntStream.range(0, SIZE).mapToObj(i -> "V=" + i)
++        .toArray(String[]::new);
++    final String query = String.format(Locale.ROOT, "select _MAP['value'] as v from "
++        + "\"elastic\".\"%s\"", NAME);
++
++    for (int fetchSize: Arrays.asList(1, 2, 3, SIZE / 2, SIZE - 1, SIZE, SIZE + 1, 2 * SIZE)) {
++      CalciteAssert.that()
++          .with(newConnectionFactory(fetchSize))
++          .query(query)
++          .returnsUnordered(expected);
++      assertNoActiveScrolls();
++    }
++  }
++
++  /**
++   * Ensures there are no pending scroll contexts in elastic search cluster.
++   * Queries {@code /_nodes/stats/indices/search} endpoint.
++   * @see <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-stats.html">Indices Stats</a>
++   */
++  private void assertNoActiveScrolls() throws IOException  {
++    // get node stats
++    final Response response = NODE.restClient()
++        .performRequest("GET", "/_nodes/stats/indices/search");
++
++    try (InputStream is = response.getEntity().getContent()) {
++      final ObjectNode node = NODE.mapper().readValue(is, ObjectNode.class);
++      final String path = "/indices/search/scroll_current";
++      final JsonNode scrollCurrent = node.with("nodes").elements().next().at(path);
++      if (scrollCurrent.isMissingNode()) {
++        throw new IllegalStateException("Couldn't find node at " + path);
++      }
++
++      if (scrollCurrent.asInt() != 0) {
++        final String message = String.format(Locale.ROOT, "Expected no active scrolls "
++            + "but got %d. Current index stats %s", scrollCurrent.asInt(), node);
++        throw new AssertionError(message);
++      }
++    }
++  }
++
++
++}
++
++// End ScrollingTest.java
+diff --git a/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java b/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
+index 203e5fe72..80bd1cdc5 100644
+--- a/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
++++ b/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
+@@ -29,16 +29,28 @@ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+-import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.util.DateString;
++import org.apache.calcite.util.TimeString;
++import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+ 
++import com.google.common.base.Preconditions;
++
+ import java.util.ArrayList;
+ import java.util.Collections;
++import java.util.LinkedHashSet;
+ import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.stream.Collectors;
+ 
+-import static org.apache.calcite.sql.type.SqlTypeName.BOOLEAN_TYPES;
++import static org.apache.calcite.sql.type.SqlTypeFamily.TIMESTAMP;
+ import static org.apache.calcite.sql.type.SqlTypeName.CHAR;
+-import static org.apache.calcite.sql.type.SqlTypeName.NUMERIC_TYPES;
++import static org.apache.calcite.sql.type.SqlTypeName.DATE;
++import static org.apache.calcite.sql.type.SqlTypeName.TIME;
++import static org.apache.calcite.sql.type.SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
++import static org.apache.calcite.sql.type.SqlTypeName.TIME_WITH_LOCAL_TIME_ZONE;
+ 
+ /**
+  * Implementation of
+@@ -94,7 +106,28 @@ public class GeodeFilter extends Filter implements GeodeRel {
+      * @return String representation of the literal
+      */
+     private static String literalValue(RexLiteral literal) {
+-      Object value = literal.getValue2();
++      Comparable valueComparable = literal.getValueAs(Comparable.class);
++      Object value;
++
++      switch (literal.getTypeName()) {
++      case TIMESTAMP:
++      case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
++        assert valueComparable instanceof TimestampString;
++        value = "TIMESTAMP '" + valueComparable.toString() + "'";
++        break;
++      case DATE:
++        assert valueComparable instanceof DateString;
++        value = "DATE '" + valueComparable.toString() + "'";
++        break;
++      case TIME:
++      case TIME_WITH_LOCAL_TIME_ZONE:
++        assert valueComparable instanceof TimeString;
++        value = "TIME '" + valueComparable.toString() + "'";
++        break;
++      default:
++        value = literal.getValue3();
++      }
++
+       StringBuilder buf = new StringBuilder();
+       buf.append(value);
+       return buf.toString();
+@@ -131,14 +164,137 @@ public class GeodeFilter extends Filter implements GeodeRel {
+       return Util.toString(predicates, "", " AND ", "");
+     }
+ 
++    /**
++     *  Get the field name for the left node to use for IN SET query
++     */
++    private String getLeftNodeFieldName(RexNode left) {
++      switch (left.getKind()) {
++      case INPUT_REF:
++        final RexInputRef left1 = (RexInputRef) left;
++        return fieldNames.get(left1.getIndex());
++      case CAST:
++        // FIXME This will not work in all cases (for example, we ignore string encoding)
++        return getLeftNodeFieldName(((RexCall) left).operands.get(0));
++      case OTHER_FUNCTION:
++        return left.accept(new GeodeRules.RexToGeodeTranslator(this.fieldNames));
++      default:
++        return null;
++      }
++    }
++
++    /**
++     *  Check if we can use IN SET Query clause to improve query performance
++     */
++    private boolean useInSetQueryClause(List<RexNode> disjunctions) {
++      // Only use the in set for more than one disjunctions
++      if (disjunctions.size() <= 1) {
++        return false;
++      }
++
++      return disjunctions.stream().allMatch(node -> {
++        // IN SET query can only be used for EQUALS
++        if (node.getKind() != SqlKind.EQUALS) {
++          return false;
++        }
++
++        RexCall call = (RexCall) node;
++        final RexNode left = call.operands.get(0);
++        final RexNode right = call.operands.get(1);
++
++        // The right node should always be literal
++        if (right.getKind() != SqlKind.LITERAL) {
++          return false;
++        }
++
++        String name = getLeftNodeFieldName(left);
++        if (name == null) {
++          return false;
++        }
++
++        return true;
++      });
++    }
++
++    /**
++     * Creates OQL IN SET predicate string
++     */
++    private String translateInSet(List<RexNode> disjunctions) {
++      Preconditions.checkArgument(
++          !disjunctions.isEmpty(), "empty disjunctions");
++
++      RexNode firstNode = disjunctions.get(0);
++      RexCall firstCall = (RexCall) firstNode;
++
++      final RexNode left = firstCall.operands.get(0);
++      String name = getLeftNodeFieldName(left);
++
++      Set<String> rightLiteralValueList = new LinkedHashSet<>();
++
++      disjunctions.forEach(node -> {
++        RexCall call = (RexCall) node;
++        RexLiteral rightLiteral = (RexLiteral) call.operands.get(1);
++
++        rightLiteralValueList.add(quoteCharLiteral(rightLiteral));
++      });
++
++      return String.format(Locale.ROOT, "%s IN SET(%s)", name,
++          String.join(", ", rightLiteralValueList));
++    }
++
++    private String getLeftNodeFieldNameForNode(RexNode node) {
++      final RexCall call = (RexCall) node;
++      final RexNode left = call.operands.get(0);
++      return getLeftNodeFieldName(left);
++    }
++
++    private List<RexNode> getLeftNodeDisjunctions(RexNode node, List<RexNode> disjunctions) {
++      List<RexNode> leftNodeDisjunctions = new ArrayList<>();
++      String leftNodeFieldName = getLeftNodeFieldNameForNode(node);
++
++      if (leftNodeFieldName != null) {
++        leftNodeDisjunctions = disjunctions.stream().filter(rexNode -> {
++          RexCall rexCall = (RexCall) rexNode;
++          RexNode rexCallLeft = rexCall.operands.get(0);
++          return leftNodeFieldName.equals(getLeftNodeFieldName(rexCallLeft));
++        }).collect(Collectors.toList());
++      }
++
++      return leftNodeDisjunctions;
++    }
++
+     private String translateOr(List<RexNode> disjunctions) {
+       List<String> predicates = new ArrayList<>();
++
++      List<String> leftFieldNameList = new ArrayList<>();
++      List<String> inSetLeftFieldNameList = new ArrayList<>();
++
+       for (RexNode node : disjunctions) {
+-        if (RelOptUtil.conjunctions(node).size() > 1) {
++        final String leftNodeFieldName = getLeftNodeFieldNameForNode(node);
++        // If any one left node is processed with IN SET predicate
++        // all the nodes are already handled
++        if (inSetLeftFieldNameList.contains(leftNodeFieldName)) {
++          continue;
++        }
++
++        List<RexNode> leftNodeDisjunctions = new ArrayList<>();
++        boolean useInSetQueryClause = false;
++
++        // In case the left field node name is already processed and not applicable
++        // for IN SET query clause, we can skip the checking
++        if (!leftFieldNameList.contains(leftNodeFieldName)) {
++          leftNodeDisjunctions = getLeftNodeDisjunctions(node, disjunctions);
++          useInSetQueryClause = useInSetQueryClause(leftNodeDisjunctions);
++        }
++
++        if (useInSetQueryClause) {
++          predicates.add(translateInSet(leftNodeDisjunctions));
++          inSetLeftFieldNameList.add(leftNodeFieldName);
++        } else if (RelOptUtil.conjunctions(node).size() > 1) {
+           predicates.add("(" + translateMatch(node) + ")");
+         } else {
+           predicates.add(translateMatch2(node));
+         }
++        leftFieldNameList.add(leftNodeFieldName);
+       }
+ 
+       return Util.toString(predicates, "", " OR ", "");
+@@ -224,13 +380,7 @@ public class GeodeFilter extends Filter implements GeodeRel {
+      * Combines a field name, operator, and literal to produce a predicate string.
+      */
+     private String translateOp2(String op, String name, RexLiteral right) {
+-      String valueString = literalValue(right);
+-      SqlTypeName typeName = rowType.getField(name, true, false).getType().getSqlTypeName();
+-      if (NUMERIC_TYPES.contains(typeName) || BOOLEAN_TYPES.contains(typeName)) {
+-        // leave the value as it is
+-      } else if (typeName != SqlTypeName.CHAR) {
+-        valueString = "'" + valueString + "'";
+-      }
++      String valueString = quoteCharLiteral(right);
+       return name + " " + op + " " + valueString;
+     }
+   }
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeAllDataTypesTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeAllDataTypesTest.java
+new file mode 100644
+index 000000000..b7eb38947
+--- /dev/null
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeAllDataTypesTest.java
+@@ -0,0 +1,277 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.geode.rel;
++
++import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.schema.SchemaPlus;
++import org.apache.calcite.test.CalciteAssert;
++
++import org.apache.geode.cache.Cache;
++import org.apache.geode.cache.Region;
++
++import org.junit.BeforeClass;
++import org.junit.Test;
++
++import java.sql.Connection;
++import java.sql.Date;
++import java.sql.DriverManager;
++import java.sql.SQLException;
++import java.sql.Time;
++import java.sql.Timestamp;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Test with different types of data like boolean, time, timestamp
++ */
++public class GeodeAllDataTypesTest extends AbstractGeodeTest {
++
++  @BeforeClass
++  public static void setUp() {
++    Cache cache = POLICY.cache();
++    Region<?, ?> region =  cache.<String, Object>createRegionFactory().create("allDataTypesRegion");
++
++    List<Map> mapList = createMapList();
++
++    new JsonLoader(region).loadMapList(mapList);
++  }
++
++  private static List<Map> createMapList() {
++
++    return Arrays.asList(
++        new HashMap() {{
++          put("booleanValue", true);
++          put("dateValue", Date.valueOf("2018-02-03"));
++          put("timeValue", Time.valueOf("02:22:23"));
++          put("timestampValue", Timestamp.valueOf("2018-02-03 02:22:33"));
++          put("stringValue", "abc");
++          put("floatValue", 1.5678);
++        }},
++        new HashMap() {{
++          put("booleanValue", false);
++          put("dateValue", Date.valueOf("2018-02-04"));
++          put("timeValue", Time.valueOf("03:22:23"));
++          put("timestampValue", Timestamp.valueOf("2018-02-04 04:22:33"));
++          put("stringValue", "def");
++          put("floatValue", 3.5678);
++        }},
++        new HashMap() {{
++          put("booleanValue", true);
++          put("dateValue", Date.valueOf("2018-02-05"));
++          put("timeValue", Time.valueOf("04:22:23"));
++          put("timestampValue", Timestamp.valueOf("2018-02-05 04:22:33"));
++          put("stringValue", "ghi");
++          put("floatValue", 8.9267);
++        }}
++    );
++  }
++
++  private CalciteAssert.ConnectionFactory newConnectionFactory() {
++    return new CalciteAssert.ConnectionFactory() {
++      @Override public Connection createConnection() throws SQLException {
++        final Connection connection = DriverManager.getConnection("jdbc:calcite:lex=JAVA");
++        final SchemaPlus root = connection.unwrap(CalciteConnection.class).getRootSchema();
++
++        root.add("geode",
++            new GeodeSchema(
++                POLICY.cache(),
++                Collections.singleton("allDataTypesRegion")));
++
++        return connection;
++      }
++    };
++  }
++
++  private CalciteAssert.AssertThat calciteAssert() {
++    return CalciteAssert.that()
++        .with(newConnectionFactory());
++  }
++
++  @Test
++  public void testSqlSingleBooleanWhereFilter() {
++    calciteAssert()
++        .query("SELECT booleanValue as booleanValue "
++            + "FROM geode.allDataTypesRegion WHERE booleanValue = true")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT booleanValue AS booleanValue FROM /allDataTypesRegion "
++                + "WHERE booleanValue = true"));
++  }
++
++  @Test
++  public void testSqlSingleDateWhereFilter() {
++    calciteAssert()
++        .query("SELECT dateValue "
++            + "FROM geode.allDataTypesRegion WHERE dateValue = DATE '2018-02-03'")
++        .returnsCount(1)
++        .queryContains(
++            GeodeAssertions.query("SELECT dateValue AS dateValue FROM /allDataTypesRegion "
++                + "WHERE dateValue = DATE '2018-02-03'"));
++
++    calciteAssert()
++        .query("SELECT dateValue "
++            + "FROM geode.allDataTypesRegion WHERE dateValue > DATE '2018-02-03'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT dateValue AS dateValue FROM /allDataTypesRegion "
++                + "WHERE dateValue > DATE '2018-02-03'"));
++
++    calciteAssert()
++        .query("SELECT dateValue "
++            + "FROM geode.allDataTypesRegion WHERE dateValue < DATE '2018-02-03'")
++        .returnsCount(0)
++        .queryContains(
++            GeodeAssertions.query("SELECT dateValue AS dateValue FROM /allDataTypesRegion "
++                + "WHERE dateValue < DATE '2018-02-03'"));
++  }
++
++  @Test
++  public void testSqlSingleTimeWhereFilter() {
++    calciteAssert()
++        .query("SELECT timeValue "
++            + "FROM geode.allDataTypesRegion WHERE timeValue = TIME '02:22:23'")
++        .returnsCount(1)
++        .queryContains(
++            GeodeAssertions.query("SELECT timeValue AS timeValue FROM /allDataTypesRegion "
++                + "WHERE timeValue = TIME '02:22:23'"));
++
++    calciteAssert()
++        .query("SELECT timeValue "
++            + "FROM geode.allDataTypesRegion WHERE timeValue > TIME '02:22:23'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT timeValue AS timeValue FROM /allDataTypesRegion "
++                + "WHERE timeValue > TIME '02:22:23'"));
++
++    calciteAssert()
++        .query("SELECT timeValue "
++            + "FROM geode.allDataTypesRegion WHERE timeValue < TIME '02:22:23'")
++        .returnsCount(0)
++        .queryContains(
++            GeodeAssertions.query("SELECT timeValue AS timeValue FROM /allDataTypesRegion "
++                + "WHERE timeValue < TIME '02:22:23'"));
++  }
++
++  @Test
++  public void testSqlSingleTimestampWhereFilter() {
++    calciteAssert()
++        .query("SELECT timestampValue "
++            + "FROM geode.allDataTypesRegion WHERE timestampValue = TIMESTAMP '2018-02-03 02:22:33'")
++        .returnsCount(1)
++        .queryContains(
++            GeodeAssertions.query("SELECT timestampValue AS timestampValue "
++                + "FROM /allDataTypesRegion "
++                + "WHERE timestampValue = TIMESTAMP '2018-02-03 02:22:33'"));
++
++    calciteAssert()
++        .query("SELECT timestampValue "
++            + "FROM geode.allDataTypesRegion WHERE timestampValue > TIMESTAMP '2018-02-03 02:22:33'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT timestampValue AS timestampValue "
++                + "FROM /allDataTypesRegion "
++                + "WHERE timestampValue > TIMESTAMP '2018-02-03 02:22:33'"));
++
++    calciteAssert()
++        .query("SELECT timestampValue "
++            + "FROM geode.allDataTypesRegion WHERE "
++            + "timestampValue < TIMESTAMP '2018-02-03 02:22:33'")
++        .returnsCount(0)
++        .queryContains(
++            GeodeAssertions.query("SELECT timestampValue AS timestampValue "
++                + "FROM /allDataTypesRegion "
++                + "WHERE timestampValue < TIMESTAMP '2018-02-03 02:22:33'"));
++  }
++
++  @Test
++  public void testSqlMultipleBooleanWhereFilter() {
++    calciteAssert()
++        .query("SELECT booleanValue as booleanValue "
++            + "FROM geode.allDataTypesRegion WHERE booleanValue = true OR booleanValue = false")
++        .returnsCount(3)
++        .queryContains(
++            GeodeAssertions.query("SELECT booleanValue AS booleanValue FROM /allDataTypesRegion "
++                + "WHERE booleanValue IN SET(true, false)"));
++  }
++
++  @Test
++  public void testSqlMultipleDateWhereFilter() {
++    calciteAssert()
++        .query("SELECT dateValue "
++            + "FROM geode.allDataTypesRegion WHERE dateValue = DATE '2018-02-03' OR "
++            + "dateValue = DATE '2018-02-04'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT dateValue AS dateValue FROM /allDataTypesRegion "
++                + "WHERE dateValue IN SET(DATE '2018-02-03', DATE '2018-02-04')"));
++  }
++
++  @Test
++  public void testSqlMultipleTimeWhereFilter() {
++    calciteAssert()
++        .query("SELECT timeValue "
++            + "FROM geode.allDataTypesRegion WHERE timeValue = TIME '02:22:23' OR "
++            + "timeValue = TIME '03:22:23'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT timeValue AS timeValue FROM /allDataTypesRegion "
++                + "WHERE timeValue IN SET(TIME '02:22:23', TIME '03:22:23')"));
++
++  }
++
++  @Test
++  public void testSqlMultipleTimestampWhereFilter() {
++    calciteAssert()
++        .query("SELECT timestampValue "
++            + "FROM geode.allDataTypesRegion WHERE "
++            + "timestampValue = TIMESTAMP '2018-02-03 02:22:33' OR "
++            + "timestampValue = TIMESTAMP '2018-02-05 04:22:33'")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT timestampValue AS "
++                + "timestampValue FROM /allDataTypesRegion "
++                + "WHERE timestampValue IN SET(TIMESTAMP '2018-02-03 02:22:33', "
++                + "TIMESTAMP '2018-02-05 04:22:33')"));
++  }
++
++  @Test
++  public void testSqlWhereWithMultipleOrForAllFields() {
++    calciteAssert()
++        .query("SELECT stringValue "
++            + "FROM geode.allDataTypesRegion WHERE (stringValue = 'abc' OR stringValue = 'def') OR "
++            + "(floatValue = 1.5678 OR floatValue = null) OR "
++            + "(dateValue = DATE '2018-02-05' OR dateValue = DATE '2018-02-06' ) OR "
++            + "(timeValue = TIME '03:22:23' OR timeValue = TIME '07:22:23') OR "
++            + "(timestampValue = TIMESTAMP '2018-02-05 04:22:33' OR "
++            + "timestampValue = TIMESTAMP '2017-02-05 04:22:33') OR "
++            + "(booleanValue = true OR booleanValue = false OR booleanValue = null)")
++        .returnsCount(3)
++        .queryContains(
++            GeodeAssertions.query("SELECT stringValue AS stringValue "
++                + "FROM /allDataTypesRegion WHERE "
++                + "stringValue IN SET('abc', 'def') OR floatValue IN SET(1.5678, null) OR dateValue "
++                + "IN SET(DATE '2018-02-05', DATE '2018-02-06') OR timeValue "
++                + "IN SET(TIME '03:22:23', TIME '07:22:23') OR timestampValue "
++                + "IN SET(TIMESTAMP '2018-02-05 04:22:33', TIMESTAMP '2017-02-05 04:22:33') "
++                + "OR booleanValue IN SET(true, false, null)"));
++  }
++}
++
++// End GeodeAllDataTypesTest.java
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
+index 12cc34eff..9d3a48419 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
+@@ -68,11 +68,14 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+   public void testSelect() {
+     calciteAssert()
+         .query("select * from geode.BookMaster")
+-        .returnsCount(3);
++        .returnsCount(3)
++        .queryContains(GeodeAssertions.query("SELECT * FROM /BookMaster"));
+   }
+ 
+   @Test
+   public void testWhereEqual() {
++    String expectedQuery = "SELECT * FROM /BookMaster WHERE itemNumber = 123";
++
+     calciteAssert()
+         .query("select * from geode.BookMaster WHERE itemNumber = 123")
+         .returnsCount(1)
+@@ -81,7 +84,8 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "Treatises\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeFilter(condition=[=(CAST($0):INTEGER, 123)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(GeodeAssertions.query(expectedQuery));
+   }
+ 
+   @Test
+@@ -95,11 +99,17 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "Treatises\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeFilter(condition=[AND(>($0, 122), <=($0, 123))])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT * FROM /BookMaster "
++              + "WHERE itemNumber > 122 AND itemNumber <= 123"));
+   }
+ 
+   @Test
+   public void testWhereWithOr() {
++    String expectedQuery = "SELECT author AS author FROM /BookMaster "
++        + "WHERE itemNumber IN SET(123, 789)";
++
+     calciteAssert()
+         .query("select author from geode.BookMaster "
+             + "WHERE itemNumber = 123 OR itemNumber = 789")
+@@ -109,7 +119,9 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "  GeodeProject(author=[$4])\n"
+             + "    GeodeFilter(condition=[OR(=(CAST($0):INTEGER, 123), "
+             + "=(CAST($0):INTEGER, 789))])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
+   }
+ 
+   @Test
+@@ -126,7 +138,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "=(CAST($4):VARCHAR CHARACTER SET \"ISO-8859-1\" "
+             + "COLLATE \"ISO-8859-1$en_US$primary\", 'Daisy Mae West'))])\n"
+             + "      GeodeTableScan(table=[[geode, BookMaster]])\n"
+-            + "\n");
++            + "\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT author AS author FROM /BookMaster "
++            + "WHERE (itemNumber > 123 AND itemNumber = 789) OR author = 'Daisy Mae West'"));
+   }
+ 
+   // TODO: Not supported YET
+@@ -151,7 +166,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(author=[$4])\n"
+             + "    GeodeFilter(condition=[>($0, 123)])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT author AS author "
++            + "FROM /BookMaster WHERE itemNumber > 123"));
+   }
+ 
+   @Test
+@@ -164,7 +182,9 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "Treatises\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeSort(fetch=[1])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT * FROM /BookMaster LIMIT 1"));
+   }
+ 
+   @Test
+@@ -178,7 +198,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeSort(sort0=[$0], dir0=[ASC])\n"
+             + "    GeodeProject(yearPublished=[$3])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished "
++            + "FROM /BookMaster ORDER BY yearPublished ASC"));
+   }
+ 
+   @Test
+@@ -192,7 +215,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(yearPublished=[$3])\n"
+             + "    GeodeSort(sort0=[$3], dir0=[ASC], fetch=[2])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished "
++            + "FROM /BookMaster ORDER BY yearPublished ASC LIMIT 2"));
+   }
+ 
+   @Test
+@@ -206,8 +232,8 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "yearPublished=2011; itemNumber=123\n")
+         .queryContains(
+             GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
+-              + "itemNumber AS itemNumber "
+-              + "FROM /BookMaster ORDER BY yearPublished ASC, itemNumber DESC"));
++                + "itemNumber AS itemNumber "
++                + "FROM /BookMaster ORDER BY yearPublished ASC, itemNumber DESC"));
+   }
+ 
+   //
+@@ -230,7 +256,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(yearPublished=[$0])\n"
+             + "    GeodeAggregate(group=[{3, 4}])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
++            + "author AS author FROM /BookMaster GROUP BY yearPublished, author"));
+   }
+ 
+   /**
+@@ -246,7 +275,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "yearPublished=2011\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{3}])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished "
++            + "FROM /BookMaster GROUP BY yearPublished"));
+   }
+ 
+   /**
+@@ -263,7 +295,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "yearPublished=2011; EXPR$1=59.99\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{3}], EXPR$1=[MAX($2)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
++            + "MAX(retailCost) AS EXPR$1 FROM /BookMaster GROUP BY yearPublished"));
+   }
+ 
+   @Test
+@@ -275,7 +310,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .returnsValue("3")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{}], EXPR$0=[COUNT($2)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT COUNT(retailCost) "
++            + "AS EXPR$0 FROM /BookMaster"));
+   }
+ 
+   @Test
+@@ -286,7 +324,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .returns("EXPR$0=3\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{}], EXPR$0=[COUNT()])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT COUNT(itemNumber) "
++            + "AS EXPR$0 FROM /BookMaster"));
+   }
+ 
+   @Test
+@@ -299,7 +340,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "yearPublished=2011; EXPR$1=2\n")
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{3}], EXPR$1=[COUNT($2)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
++            + "COUNT(retailCost) AS EXPR$1 FROM /BookMaster GROUP BY yearPublished"));
+   }
+ 
+   @Test
+@@ -313,7 +357,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{}], EXPR$0=[MAX($2)], EXPR$1=[MIN($2)], EXPR$2=[SUM($2)"
+             + "], EXPR$3=[AVG($2)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT MAX(retailCost) AS EXPR$0, MIN(retailCost) "
++                + "AS EXPR$1, SUM(retailCost) AS EXPR$2, AVG(retailCost) AS EXPR$3 FROM /BookMaster"));
+   }
+ 
+   @Test
+@@ -330,7 +377,11 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{3}], EXPR$1=[MAX($2)], EXPR$2=[MIN($2)], EXPR$3=[SUM($2)"
+             + "], EXPR$4=[AVG($2)])\n"
+-            + "    GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "    GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
++            + "MAX(retailCost) AS EXPR$1, MIN(retailCost) AS EXPR$2, SUM(retailCost) "
++            + "AS EXPR$3, AVG(retailCost) AS EXPR$4 FROM /BookMaster GROUP BY yearPublished"));
+   }
+ 
+   @Test
+@@ -345,7 +396,11 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(yearPublished=[$0], MAXCOST=[$2], author=[$1])\n"
+             + "    GeodeAggregate(group=[{3, 4}], MAXCOST=[MAX($2)])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT yearPublished AS yearPublished, "
++            + "author AS author, MAX(retailCost) AS MAXCOST FROM /BookMaster "
++                + "GROUP BY yearPublished, author"));
+   }
+ 
+   @Test
+@@ -355,7 +410,9 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .returnsCount(2)
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeSort(fetch=[2])\n"
+-            + "    GeodeTableScan(table=[[geode, BookCustomer]])\n");
++            + "    GeodeTableScan(table=[[geode, BookCustomer]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT * FROM /BookCustomer LIMIT 2"));
+   }
+ 
+   @Test
+@@ -370,7 +427,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(primaryAddress=[$3])\n"
+             + "    GeodeSort(fetch=[2])\n"
+-            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n");
++            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT primaryAddress AS primaryAddress "
++            + "FROM /BookCustomer LIMIT 2"));
+   }
+ 
+   @Test
+@@ -383,7 +443,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(city=[ITEM($3, 'city')])\n"
+             + "    GeodeSort(fetch=[2])\n"
+-            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n");
++            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT primaryAddress.city "
++            + "AS city FROM /BookCustomer LIMIT 2"));
+   }
+ 
+   @Test
+@@ -397,7 +460,10 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(EXPR$0=[ITEM($3, 'addressLine2')])\n"
+             + "    GeodeSort(fetch=[2])\n"
+-            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n");
++            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT primaryAddress.addressLine2 "
++            + "AS EXPR$0 FROM /BookCustomer LIMIT 2"));
+   }
+ 
+   @Test
+@@ -413,71 +479,132 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(postalCode=[ITEM($3, 'postalCode')])\n"
+             + "    GeodeFilter(condition=[>(ITEM($3, 'postalCode'), '0')])\n"
+-            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n");
++            + "      GeodeTableScan(table=[[geode, BookCustomer]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT primaryAddress.postalCode AS postalCode "
++            + "FROM /BookCustomer WHERE primaryAddress.postalCode > '0'"));
+   }
+ 
+   @Test
+-  public void testSqlSimple() throws SQLException {
++  public void testSqlSimple() {
+     calciteAssert()
+         .query("SELECT itemNumber FROM geode.BookMaster WHERE itemNumber > 123")
+-        .runs();
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT itemNumber AS itemNumber "
++            + "FROM /BookMaster WHERE itemNumber > 123"));
+   }
+ 
+   @Test
+-  public void testSqlSingleNumberWhereFilter() throws SQLException {
++  public void testSqlSingleNumberWhereFilter() {
+     calciteAssert().query("SELECT * FROM geode.BookMaster "
+-        + "WHERE itemNumber = 123").runs();
++        + "WHERE itemNumber = 123")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT * FROM /BookMaster "
++            + "WHERE itemNumber = 123"));
+   }
+ 
+   @Test
+-  public void testSqlDistinctSort() throws SQLException {
++  public void testSqlDistinctSort() {
+     calciteAssert().query("SELECT DISTINCT itemNumber, author "
+-        + "FROM geode.BookMaster ORDER BY itemNumber, author").runs();
++        + "FROM geode.BookMaster ORDER BY itemNumber, author")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT itemNumber AS "
++            + "itemNumber, author AS author FROM /BookMaster GROUP BY "
++            + "itemNumber, author ORDER BY itemNumber ASC, author ASC"));
+   }
+ 
+   @Test
+-  public void testSqlDistinctSort2() throws SQLException {
++  public void testSqlDistinctSort2() {
+     calciteAssert().query("SELECT itemNumber, author "
+         + "FROM geode.BookMaster GROUP BY itemNumber, author ORDER BY itemNumber, "
+-        + "author").runs();
++        + "author")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT itemNumber AS itemNumber, "
++            + "author AS author FROM /BookMaster GROUP BY itemNumber, "
++            + "author ORDER BY itemNumber ASC, author ASC"));
+   }
+ 
+   @Test
+-  public void testSqlDistinctSort3() throws SQLException {
+-    calciteAssert().query("SELECT DISTINCT * FROM geode.BookMaster").runs();
++  public void testSqlDistinctSort3() {
++    calciteAssert().query("SELECT DISTINCT * FROM geode.BookMaster")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT itemNumber AS itemNumber, "
++            + "description AS description, retailCost AS retailCost, "
++            + "yearPublished AS yearPublished, author AS author, title AS title "
++            + "FROM /BookMaster GROUP BY itemNumber, description, retailCost, "
++            + "yearPublished, author, title"));
+   }
+ 
+ 
+   @Test
+-  public void testSqlLimit2() throws SQLException {
+-    calciteAssert().query("SELECT DISTINCT * FROM geode.BookMaster LIMIT 2").runs();
++  public void testSqlLimit2() {
++    calciteAssert().query("SELECT DISTINCT * FROM geode.BookMaster LIMIT 2")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT itemNumber AS itemNumber, "
++            + "description AS description, retailCost AS retailCost, "
++            + "yearPublished AS yearPublished, author AS author, "
++            + "title AS title FROM /BookMaster GROUP BY itemNumber, "
++            + "description, retailCost, yearPublished, author, title LIMIT 2"));
+   }
+ 
+ 
+   @Test
+-  public void testSqlDisjunciton() throws SQLException {
++  public void testSqlDisjunction() {
++    String expectedQuery = "SELECT author AS author FROM /BookMaster "
++        + "WHERE itemNumber IN SET(789, 123)";
+     calciteAssert().query("SELECT author FROM geode.BookMaster "
+-        + "WHERE itemNumber = 789 OR itemNumber = 123").runs();
++        + "WHERE itemNumber = 789 OR itemNumber = 123").runs()
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
+   }
+ 
+   @Test
+-  public void testSqlConjunciton() throws SQLException {
++  public void testSqlConjunction() {
+     calciteAssert().query("SELECT author FROM geode.BookMaster "
+-        + "WHERE itemNumber = 789 AND author = 'Jim Heavisides'").runs();
++        + "WHERE itemNumber = 789 AND author = 'Jim Heavisides'")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT author AS author FROM /BookMaster "
++            + "WHERE itemNumber = 789 AND author = 'Jim Heavisides'"));
+   }
+ 
+   @Test
+-  public void testSqlBookMasterWhere() throws SQLException {
++  public void testSqlBookMasterWhere() {
+     calciteAssert().query("select author, title from geode.BookMaster "
+         + "WHERE author = 'Jim Heavisides' LIMIT 2")
+-        .runs();
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT author AS author, title AS title FROM /BookMaster "
++            + "WHERE author = 'Jim Heavisides' LIMIT 2"));
+   }
+ 
+   @Test
+-  public void testSqlBookMasterCount() throws SQLException {
+-    calciteAssert().query("select count(*) from geode.BookMaster").runs();
++  public void testSqlBookMasterCount() {
++    calciteAssert().query("select count(*) from geode.BookMaster")
++        .runs()
++        .queryContains(
++            GeodeAssertions.query("SELECT COUNT(itemNumber) AS EXPR$0 FROM /BookMaster"));
+   }
+ 
++  @Test
++  public void testInSetFilterWithNestedStringField() {
++    String expectedQuery = "SELECT primaryAddress.city AS city FROM /BookCustomer "
++        + "WHERE primaryAddress.city IN SET('Topeka', 'San Francisco')";
++
++    calciteAssert()
++        .query("SELECT primaryAddress['city'] AS city\n"
++            + "FROM geode.BookCustomer\n"
++            + "WHERE primaryAddress['city'] = 'Topeka' OR primaryAddress['city'] = 'San Francisco'\n")
++        .returnsCount(3)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
+ }
+ 
+ // End GeodeBookstoreTest.java
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+index 7f23957fa..e0dfa8ba7 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+@@ -24,16 +24,26 @@ import org.apache.calcite.test.CalciteAssert;
+ 
+ import org.apache.geode.cache.Cache;
+ import org.apache.geode.cache.Region;
++import org.apache.geode.cache.query.Query;
++import org.apache.geode.cache.query.QueryService;
++import org.apache.geode.cache.query.SelectResults;
++import org.apache.geode.cache.query.internal.StructImpl;
+ 
+ import org.junit.BeforeClass;
+ import org.junit.Ignore;
+ import org.junit.Test;
+ 
++import java.io.Reader;
++import java.io.StringReader;
+ import java.sql.Connection;
+ import java.sql.DriverManager;
+ import java.sql.SQLException;
+ import java.util.Arrays;
+ import java.util.Collections;
++import java.util.LinkedHashSet;
++import java.util.Locale;
++import java.util.Set;
++import java.util.stream.Collectors;
+ 
+ /**
+  * Tests based on {@code zips-min.json} dataset. Runs automatically as part of CI.
+@@ -53,7 +63,7 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         final Connection connection = DriverManager.getConnection("jdbc:calcite:lex=JAVA");
+         final SchemaPlus root = connection.unwrap(CalciteConnection.class).getRootSchema();
+ 
+-        root.add("geode", new GeodeSchema(POLICY.cache(), Collections.singleton("zips")));
++        root.add("geode", new GeodeSchema(POLICY.cache(), Collections.singletonList("zips")));
+ 
+         // add calcite view programmatically
+         final String viewSql =  "select \"_id\" AS \"id\", \"city\", \"loc\", "
+@@ -109,7 +119,10 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         .returnsCount(51)
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{4}], po=[SUM($3)])\n"
+-            + "    GeodeTableScan(table=[[geode, zips]])\n");
++            + "    GeodeTableScan(table=[[geode, zips]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT state AS state, SUM(pop) AS po "
++            + "FROM /zips GROUP BY state"));
+   }
+ 
+   @Test
+@@ -120,7 +133,10 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         .returnsCount(51)
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeAggregate(group=[{4}], po=[SUM($3)])\n"
+-            + "    GeodeTableScan(table=[[geode, zips]])\n");
++            + "    GeodeTableScan(table=[[geode, zips]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT state AS state, "
++            + "SUM(pop) AS po FROM /zips GROUP BY state"));
+   }
+ 
+   @Test
+@@ -128,7 +144,8 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+     calciteAssert()
+         .query("SELECT MAX(pop) FROM view")
+         .returns("EXPR$0=112047\n")
+-        .queryContains(GeodeAssertions.query("SELECT MAX(pop) AS EXPR$0 FROM /zips"));
++        .queryContains(
++            GeodeAssertions.query("SELECT MAX(pop) AS EXPR$0 FROM /zips"));
+   }
+ 
+   @Test
+@@ -160,7 +177,10 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         .explainContains("PLAN=GeodeToEnumerableConverter\n"
+             + "  GeodeProject(lat=[ITEM($2, 0)], lon=[ITEM($2, 1)])\n"
+             + "    GeodeSort(fetch=[1])\n"
+-            + "      GeodeTableScan(table=[[geode, zips]])\n");
++            + "      GeodeTableScan(table=[[geode, zips]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT loc[0] AS lat, "
++            + "loc[1] AS lon FROM /zips LIMIT 1"));
+   }
+ 
+   @Test
+@@ -174,7 +194,10 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+             + "  GeodeProject(lat=[ITEM($2, 0)], lon=[ITEM($2, 1)])\n"
+             + "    GeodeSort(fetch=[1])\n"
+             + "      GeodeFilter(condition=[<(ITEM($2, 0), 0)])\n"
+-            + "        GeodeTableScan(table=[[geode, zips]])\n");
++            + "        GeodeTableScan(table=[[geode, zips]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT loc[0] AS lat, "
++            + "loc[1] AS lon FROM /zips WHERE loc[0] < 0 LIMIT 1"));
+ 
+     calciteAssert()
+         .query("SELECT loc[0] as lat, loc[1] as lon "
+@@ -184,7 +207,102 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+             + "  GeodeProject(lat=[ITEM($2, 0)], lon=[ITEM($2, 1)])\n"
+             + "    GeodeSort(fetch=[1])\n"
+             + "      GeodeFilter(condition=[>(ITEM($2, 0), 0)])\n"
+-            + "        GeodeTableScan(table=[[geode, zips]])\n");
++            + "        GeodeTableScan(table=[[geode, zips]])\n")
++        .queryContains(
++            GeodeAssertions.query("SELECT loc[0] AS lat, "
++            + "loc[1] AS lon FROM /zips WHERE loc[0] > 0 LIMIT 1"));
++  }
++
++  @Test
++  public void testWhereWithOrForStringField() {
++    String expectedQuery = "SELECT state AS state FROM /zips "
++        + "WHERE state IN SET('MA', 'RI')";
++    calciteAssert()
++        .query("SELECT state as state "
++            + "FROM view WHERE state = 'MA' OR state = 'RI'")
++        .returnsCount(6)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrForNumericField() {
++    calciteAssert()
++        .query("SELECT pop as pop "
++            + "FROM view WHERE pop = 34035 OR pop = 40173")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT pop AS pop FROM /zips WHERE pop IN SET(34035, 40173)"));
++  }
++
++  @Test
++  public void testWhereWithOrForNestedNumericField() {
++    String expectedQuery = "SELECT loc[1] AS lan FROM /zips "
++        + "WHERE loc[1] IN SET(43.218525, 44.098538)";
++
++    calciteAssert()
++        .query("SELECT loc[1] as lan "
++            + "FROM view WHERE loc[1] = 43.218525 OR loc[1] = 44.098538")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrForLargeValueList() throws Exception {
++    Cache cache = POLICY.cache();
++    QueryService queryService = cache.getQueryService();
++    Query query = queryService.newQuery("select state as state from /zips");
++    SelectResults results = (SelectResults) query.execute();
++
++    Set<String> stateList = (Set<String>) results.stream().map(s -> {
++      StructImpl struct = (StructImpl) s;
++      return struct.get("state");
++    })
++        .collect(Collectors.toCollection(LinkedHashSet::new));
++
++    String stateListPredicate = stateList.stream()
++        .map(s -> String.format(Locale.ROOT, "state = '%s'", s))
++        .collect(Collectors.joining(" OR "));
++
++    String stateListStr = "'" + String.join("', '", stateList) + "'";
++
++    String queryToBeExecuted = "SELECT state as state FROM view WHERE " + stateListPredicate;
++
++    String expectedQuery = "SELECT state AS state FROM /zips WHERE state "
++        + "IN SET(" + stateListStr + ")";
++
++    calciteAssert()
++        .query(queryToBeExecuted)
++        .returnsCount(149)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testSqlSingleStringWhereFilter() {
++    String expectedQuery = "SELECT state AS state FROM /zips "
++        + "WHERE state = 'NY'";
++    calciteAssert()
++        .query("SELECT state as state "
++            + "FROM view WHERE state = 'NY'")
++        .returnsCount(3)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrWithEmptyResult() {
++    String expectedQuery = "SELECT state AS state FROM /zips "
++        + "WHERE state IN SET('', null, true, false, 123, 13.892)";
++    calciteAssert()
++        .query("SELECT state as state "
++            + "FROM view WHERE state = '' OR state = null OR "
++            + "state = true OR state = false OR state = true OR "
++            + "state = 123 OR state = 13.892")
++        .returnsCount(0)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
+   }
+ }
+ 
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
+index ea74b4846..90bb5608c 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
+@@ -28,6 +28,8 @@ import java.io.InputStream;
+ import java.io.InputStreamReader;
+ import java.io.Reader;
+ import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+ 
+@@ -51,12 +53,20 @@ class JsonLoader {
+   private void load(Reader reader) throws IOException {
+     Objects.requireNonNull(reader, "reader");
+     try (BufferedReader br = new BufferedReader(reader)) {
+-      int key = 0;
++      List<Map> mapList = new ArrayList<>();
+       for (String line; (line = br.readLine()) != null;) {
+         Map jsonMap = mapper.readValue(line, Map.class);
+-        PdxInstance pdxInstance = mapToPdx(rootPackage, jsonMap);
+-        region.put(key++, pdxInstance);
++        mapList.add(jsonMap);
+       }
++      loadMapList(mapList);
++    }
++  }
++
++  void loadMapList(List<Map> mapList) {
++    int key = 0;
++    for (Map jsonMap : mapList) {
++      PdxInstance pdxInstance = mapToPdx(rootPackage, jsonMap);
++      region.put(key++, pdxInstance);
+     }
+   }
+ 
+diff --git a/plus/pom.xml b/plus/pom.xml
+index 7bbafcc6b..e9f950c00 100644
+--- a/plus/pom.xml
++++ b/plus/pom.xml
+@@ -55,6 +55,14 @@ limitations under the License.
+       <groupId>org.apache.calcite.avatica</groupId>
+       <artifactId>avatica-core</artifactId>
+     </dependency>
++    <dependency>
++      <groupId>org.apache.calcite.avatica</groupId>
++      <artifactId>avatica-server</artifactId>
++    </dependency>
++    <dependency>
++      <groupId>org.eclipse.jetty</groupId>
++      <artifactId>jetty-server</artifactId>
++    </dependency>
+     <dependency>
+       <groupId>com.google.guava</groupId>
+       <artifactId>guava</artifactId>
+@@ -147,6 +155,7 @@ limitations under the License.
+               <!-- ignore "unused but declared" warnings -->
+               <ignoredUnusedDeclaredDependencies>
+                 <ignoredUnusedDeclaredDependency>net.hydromatic:chinook-data-hsqldb</ignoredUnusedDeclaredDependency>
++                <ignoredUnusedDeclaredDependency>org.eclipse.jetty:jetty-server</ignoredUnusedDeclaredDependency>
+                 <ignoredUnusedDeclaredDependency>org.hsqldb:hsqldb</ignoredUnusedDeclaredDependency>
+                 <ignoredUnusedDeclaredDependency>org.incava:java-diff</ignoredUnusedDeclaredDependency>
+               </ignoredUnusedDeclaredDependencies>
+diff --git a/plus/src/main/java/org/apache/calcite/chinook/CalciteConnectionProvider.java b/plus/src/main/java/org/apache/calcite/chinook/CalciteConnectionProvider.java
+index c18e56070..ad9aab88f 100644
+--- a/plus/src/main/java/org/apache/calcite/chinook/CalciteConnectionProvider.java
++++ b/plus/src/main/java/org/apache/calcite/chinook/CalciteConnectionProvider.java
+@@ -32,13 +32,13 @@ import java.util.Properties;
+  */
+ public class CalciteConnectionProvider {
+ 
+-  private static final String DRIVER_URL = "jdbc:calcite:";
++  public static final String DRIVER_URL = "jdbc:calcite:";
+ 
+   public Connection connection() throws IOException, SQLException {
+     return DriverManager.getConnection(DRIVER_URL, provideConnectionInfo());
+   }
+ 
+-  private Properties provideConnectionInfo() throws IOException {
++  public Properties provideConnectionInfo() throws IOException {
+     Properties info = new Properties();
+     info.setProperty("lex", "MYSQL");
+     info.setProperty("model", "inline:" + provideSchema());
+diff --git a/plus/src/main/java/org/apache/calcite/chinook/ChinookAvaticaServer.java b/plus/src/main/java/org/apache/calcite/chinook/ChinookAvaticaServer.java
+new file mode 100644
+index 000000000..6b24ae79b
+--- /dev/null
++++ b/plus/src/main/java/org/apache/calcite/chinook/ChinookAvaticaServer.java
+@@ -0,0 +1,108 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.chinook;
++
++import org.apache.calcite.avatica.Meta;
++import org.apache.calcite.avatica.jdbc.JdbcMeta;
++import org.apache.calcite.avatica.remote.Driver;
++import org.apache.calcite.avatica.server.AvaticaProtobufHandler;
++import org.apache.calcite.avatica.server.HttpServer;
++import org.apache.calcite.avatica.server.Main;
++
++import net.hydromatic.chinook.data.hsqldb.ChinookHsqldb;
++
++import java.io.IOException;
++import java.sql.SQLException;
++import java.util.List;
++
++/**
++ * Wrapping Calcite engine with Avatica tansport for testing JDBC capabilities
++ * between Avatica JDBC transport and Calcite.
++ */
++public class ChinookAvaticaServer {
++  private HttpServer server;
++
++  public void startWithCalcite() throws Exception {
++    final String[] args = {CalciteChinookMetaFactory.class.getName()};
++    this.server = Main.start(args, 0, AvaticaProtobufHandler::new);
++  }
++
++  public void startWithRaw() throws Exception {
++    final String[] args = {RawChinookMetaFactory.class.getName()};
++    this.server = Main.start(args, 0, AvaticaProtobufHandler::new);
++  }
++
++  public String getURL() {
++    return "jdbc:avatica:remote:url=http://localhost:" + server.getPort()
++        + ";serialization=" + Driver.Serialization.PROTOBUF.name();
++  }
++
++  public void stop() {
++    server.stop();
++  }
++
++  /**
++   * Factory for Chinook Calcite database wrapped in meta for Avatica.
++   */
++  public static class CalciteChinookMetaFactory implements Meta.Factory {
++    private static final CalciteConnectionProvider CONNECTION_PROVIDER =
++        new CalciteConnectionProvider();
++
++    private static JdbcMeta instance = null;
++
++    private static JdbcMeta getInstance() {
++      if (instance == null) {
++        try {
++          instance = new JdbcMeta(CalciteConnectionProvider.DRIVER_URL,
++              CONNECTION_PROVIDER.provideConnectionInfo());
++        } catch (SQLException | IOException e) {
++          throw new RuntimeException(e);
++        }
++      }
++      return instance;
++    }
++
++    @Override public Meta create(List<String> args) {
++      return getInstance();
++    }
++  }
++
++  /**
++   * Factory for Chinook Calcite database wrapped in meta for Avatica.
++   */
++  public static class RawChinookMetaFactory implements Meta.Factory {
++    private static JdbcMeta instance = null;
++
++    private static JdbcMeta getInstance() {
++      if (instance == null) {
++        try {
++          instance = new JdbcMeta(ChinookHsqldb.URI,
++              ChinookHsqldb.USER, ChinookHsqldb.PASSWORD);
++        } catch (SQLException e) {
++          throw new RuntimeException(e);
++        }
++      }
++      return instance;
++    }
++
++    @Override public Meta create(List<String> args) {
++      return getInstance();
++    }
++  }
++}
++
++// End ChinookAvaticaServer.java
+diff --git a/plus/src/main/java/org/apache/calcite/chinook/ConnectionFactory.java b/plus/src/main/java/org/apache/calcite/chinook/ConnectionFactory.java
+index 376a793af..cd0ef013a 100644
+--- a/plus/src/main/java/org/apache/calcite/chinook/ConnectionFactory.java
++++ b/plus/src/main/java/org/apache/calcite/chinook/ConnectionFactory.java
+@@ -30,13 +30,13 @@ public class ConnectionFactory implements Quidem.ConnectionFactory {
+   private static final CalciteConnectionProvider CALCITE = new CalciteConnectionProvider();
+ 
+   public Connection connect(String db, boolean bln) throws Exception {
+-    return DBWrapper.valueOf(db).connection();
++    return DatabaseWrapper.valueOf(db).connection();
+   }
+ 
+   /**
+    * Wrapping with Fairy environmental decoration
+    */
+-  private enum DBWrapper {
++  public enum DatabaseWrapper {
+     CALCITE_AS_ADMIN {
+       @Override public Connection connection() throws Exception {
+         EnvironmentFairy.login(EnvironmentFairy.User.ADMIN);
+diff --git a/plus/src/test/java/org/apache/calcite/chinook/RemotePreparedStatementParametersTest.java b/plus/src/test/java/org/apache/calcite/chinook/RemotePreparedStatementParametersTest.java
+new file mode 100644
+index 000000000..ac391499f
+--- /dev/null
++++ b/plus/src/test/java/org/apache/calcite/chinook/RemotePreparedStatementParametersTest.java
+@@ -0,0 +1,76 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.chinook;
++
++import org.junit.Test;
++
++import java.sql.Connection;
++import java.sql.DriverManager;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++
++/**
++ * Tests against parameters in prepared statement when using underlying jdbc subschema
++ */
++public class RemotePreparedStatementParametersTest {
++
++  @Test public void testSimpleStringParameterShouldWorkWithCalcite() throws Exception {
++    // given
++    ChinookAvaticaServer server = new ChinookAvaticaServer();
++    server.startWithCalcite();
++    Connection connection = DriverManager.getConnection(server.getURL());
++    // when
++    PreparedStatement pS =
++        connection.prepareStatement("select * from chinook.artist where name = ?");
++    pS.setString(1, "AC/DC");
++    // then
++    ResultSet resultSet = pS.executeQuery();
++    server.stop();
++  }
++
++  @Test public void testSeveralParametersShouldWorkWithCalcite() throws Exception {
++    // given
++    ChinookAvaticaServer server = new ChinookAvaticaServer();
++    server.startWithCalcite();
++    Connection connection = DriverManager.getConnection(server.getURL());
++    // when
++    PreparedStatement pS =
++        connection.prepareStatement(
++            "select * from chinook.track where name = ? or milliseconds > ?");
++    pS.setString(1, "AC/DC");
++    pS.setInt(2, 10);
++    // then
++    ResultSet resultSet = pS.executeQuery();
++    server.stop();
++  }
++
++  @Test public void testParametersShouldWorkWithRaw() throws Exception {
++    // given
++    ChinookAvaticaServer server = new ChinookAvaticaServer();
++    server.startWithRaw();
++    Connection connection = DriverManager.getConnection(server.getURL());
++    // when
++    PreparedStatement pS =
++        connection.prepareStatement("select * from artist where name = ?");
++    pS.setString(1, "AC/DC");
++    // then
++    ResultSet resultSet = pS.executeQuery();
++    server.stop();
++  }
++}
++
++// End RemotePreparedStatementParametersTest.java
+diff --git a/plus/src/test/java/org/apache/calcite/test/PlusSuite.java b/plus/src/test/java/org/apache/calcite/test/PlusSuite.java
+index 5f8a67a70..94387bbea 100644
+--- a/plus/src/test/java/org/apache/calcite/test/PlusSuite.java
++++ b/plus/src/test/java/org/apache/calcite/test/PlusSuite.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.adapter.os.OsAdapterTest;
+ import org.apache.calcite.adapter.tpcds.TpcdsTest;
+ import org.apache.calcite.adapter.tpch.TpchTest;
+ import org.apache.calcite.chinook.EndToEndTest;
++import org.apache.calcite.chinook.RemotePreparedStatementParametersTest;
+ 
+ import org.junit.runner.RunWith;
+ import org.junit.runners.Suite;
+@@ -32,7 +33,8 @@ import org.junit.runners.Suite;
+     OsAdapterTest.class,
+     TpcdsTest.class,
+     TpchTest.class,
+-    EndToEndTest.class
++    EndToEndTest.class,
++    RemotePreparedStatementParametersTest.class
+     })
+ public class PlusSuite {
+ }
+diff --git a/server/src/main/codegen/config.fmpp b/server/src/main/codegen/config.fmpp
+index c9f938fa2..30c3031dc 100644
+--- a/server/src/main/codegen/config.fmpp
++++ b/server/src/main/codegen/config.fmpp
+@@ -25,6 +25,8 @@ data: {
+         "org.apache.calcite.sql.SqlCreate"
+         "org.apache.calcite.sql.SqlDrop"
+         "org.apache.calcite.sql.ddl.SqlDdlNodes"
++        "java.util.Map"
++        "java.util.HashMap"
+       ]
+ 
+       # List of keywords.
+@@ -33,6 +35,9 @@ data: {
+         "MATERIALIZED"
+         "STORED"
+         "VIRTUAL"
++        "JAR"
++        "FILE"
++        "ARCHIVE"
+       ]
+ 
+       # List of keywords from "keywords" section that are not reserved.
+@@ -344,6 +349,9 @@ data: {
+         "MATERIALIZED"
+         "STORED"
+         "VIRTUAL"
++        "JAR"
++        "FILE"
++        "ARCHIVE"
+       ]
+ 
+       # List of additional join types. Each is a method with no arguments.
+@@ -378,6 +386,7 @@ data: {
+         "SqlCreateTable"
+         "SqlCreateType"
+         "SqlCreateView"
++        "SqlCreateFunction"
+       ]
+ 
+       # List of methods for parsing extensions to "DROP" calls.
+@@ -388,6 +397,7 @@ data: {
+         "SqlDropTable"
+         "SqlDropType"
+         "SqlDropView"
++        "SqlDropFunction"
+       ]
+ 
+       # List of files in @includes directory that have parser method
+diff --git a/server/src/main/codegen/includes/parserImpls.ftl b/server/src/main/codegen/includes/parserImpls.ftl
+index 82210a01e..51ea3b465 100644
+--- a/server/src/main/codegen/includes/parserImpls.ftl
++++ b/server/src/main/codegen/includes/parserImpls.ftl
+@@ -303,6 +303,53 @@ SqlCreate SqlCreateMaterializedView(Span s, boolean replace) :
+     }
+ }
+ 
++private void FunctionJarDef(SqlNodeList usingList) :
++{
++    final SqlDdlNodes.FileType fileType;
++    final SqlNode uri;
++}
++{
++    (
++        <ARCHIVE> { fileType = SqlDdlNodes.FileType.ARCHIVE; }
++    |
++        <FILE> { fileType = SqlDdlNodes.FileType.FILE; }
++    |
++        <JAR> { fileType = SqlDdlNodes.FileType.JAR; }
++    ) {
++        usingList.add(SqlLiteral.createSymbol(fileType, getPos()));
++    }
++    uri = StringLiteral() {
++        usingList.add(uri);
++    }
++}
++
++SqlCreate SqlCreateFunction(Span s, boolean replace) :
++{
++    final boolean ifNotExists;
++    final SqlIdentifier id;
++    final SqlNode className;
++    SqlNodeList usingList = SqlNodeList.EMPTY;
++}
++{
++    <FUNCTION> ifNotExists = IfNotExistsOpt()
++    id = CompoundIdentifier()
++    <AS>
++    className = StringLiteral()
++    [
++        <USING> {
++            usingList = new SqlNodeList(getPos());
++        }
++        FunctionJarDef(usingList)
++        (
++            <COMMA>
++            FunctionJarDef(usingList)
++        )*
++    ] {
++        return SqlDdlNodes.createFunction(s.end(this), replace, ifNotExists,
++            id, className, usingList);
++    }
++}
++
+ SqlDrop SqlDropSchema(Span s, boolean replace) :
+ {
+     final boolean ifExists;
+@@ -364,4 +411,16 @@ SqlDrop SqlDropMaterializedView(Span s, boolean replace) :
+     }
+ }
+ 
++SqlDrop SqlDropFunction(Span s, boolean replace) :
++{
++    final boolean ifExists;
++    final SqlIdentifier id;
++}
++{
++    <FUNCTION> ifExists = IfExistsOpt()
++    id = CompoundIdentifier() {
++        return SqlDdlNodes.dropFunction(s.end(this), ifExists, id);
++    }
++}
++
+ // End parserImpls.ftl
+diff --git a/server/src/main/java/org/apache/calcite/sql/ddl/SqlCreateFunction.java b/server/src/main/java/org/apache/calcite/sql/ddl/SqlCreateFunction.java
+new file mode 100644
+index 000000000..29ccc6bb3
+--- /dev/null
++++ b/server/src/main/java/org/apache/calcite/sql/ddl/SqlCreateFunction.java
+@@ -0,0 +1,97 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.ddl;
++
++import org.apache.calcite.sql.SqlCreate;
++import org.apache.calcite.sql.SqlIdentifier;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.util.Pair;
++import org.apache.calcite.util.Util;
++
++import com.google.common.base.Preconditions;
++
++import java.util.Arrays;
++import java.util.List;
++import java.util.Objects;
++
++/**
++ * Parse tree for {@code CREATE FUNCTION} statement.
++ */
++public class SqlCreateFunction extends SqlCreate {
++  private final SqlIdentifier name;
++  private final SqlNode className;
++  private final SqlNodeList usingList;
++
++  private static final SqlSpecialOperator OPERATOR =
++      new SqlSpecialOperator("CREATE FUNCTION", SqlKind.CREATE_FUNCTION);
++
++  /** Creates a SqlCreateFunction. */
++  public SqlCreateFunction(SqlParserPos pos, boolean replace,
++      boolean ifNotExists, SqlIdentifier name,
++      SqlNode className, SqlNodeList usingList) {
++    super(OPERATOR, pos, replace, ifNotExists);
++    this.name = Objects.requireNonNull(name);
++    this.className = className;
++    this.usingList = Objects.requireNonNull(usingList);
++    Preconditions.checkArgument(usingList.size() % 2 == 0);
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec,
++      int rightPrec) {
++    writer.keyword(getReplace() ? "CREATE OR REPLACE" : "CREATE");
++    writer.keyword("FUNCTION");
++    if (ifNotExists) {
++      writer.keyword("IF NOT EXISTS");
++    }
++    name.unparse(writer, 0, 0);
++    writer.keyword("AS");
++    className.unparse(writer, 0, 0);
++    if (usingList.size() > 0) {
++      writer.keyword("USING");
++      final SqlWriter.Frame frame =
++          writer.startList(SqlWriter.FrameTypeEnum.SIMPLE);
++      for (Pair<SqlLiteral, SqlLiteral> using : pairs()) {
++        writer.sep(",");
++        using.left.unparse(writer, 0, 0); // FILE, URL or ARCHIVE
++        using.right.unparse(writer, 0, 0); // e.g. 'file:foo/bar.jar'
++      }
++      writer.endList(frame);
++    }
++  }
++
++  @SuppressWarnings("unchecked")
++  private List<Pair<SqlLiteral, SqlLiteral>> pairs() {
++    return Util.pairs((List) usingList.getList());
++  }
++
++  @Override public SqlOperator getOperator() {
++    return OPERATOR;
++  }
++
++  @Override public List<SqlNode> getOperandList() {
++    return Arrays.asList(name, className, usingList);
++  }
++}
++
++// End SqlCreateFunction.java
+diff --git a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+index d35e7cc10..f3704367e 100644
+--- a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
++++ b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+@@ -99,6 +99,14 @@ public class SqlDdlNodes {
+         columnList, query);
+   }
+ 
++  /** Creates a CREATE FUNCTION. */
++  public static SqlCreateFunction createFunction(
++      SqlParserPos pos, boolean replace, boolean ifNotExists,
++      SqlIdentifier name, SqlNode className, SqlNodeList usingList) {
++    return new SqlCreateFunction(pos, replace, ifNotExists, name,
++        className, usingList);
++  }
++
+   /** Creates a DROP [ FOREIGN ] SCHEMA. */
+   public static SqlDropSchema dropSchema(SqlParserPos pos, boolean foreign,
+       boolean ifExists, SqlIdentifier name) {
+@@ -129,6 +137,12 @@ public class SqlDdlNodes {
+     return new SqlDropMaterializedView(pos, ifExists, name);
+   }
+ 
++  /** Creates a DROP FUNCTION. */
++  public static SqlDrop dropFunction(SqlParserPos pos,
++      boolean ifExists, SqlIdentifier name) {
++    return new SqlDropFunction(pos, ifExists, name);
++  }
++
+   /** Creates a column declaration. */
+   public static SqlNode column(SqlParserPos pos, SqlIdentifier name,
+       SqlDataTypeSpec dataType, SqlNode expression, ColumnStrategy strategy) {
+@@ -236,6 +250,13 @@ public class SqlDdlNodes {
+       throw new RuntimeException(e);
+     }
+   }
++
++  /** File type for CREATE FUNCTION. */
++  public enum FileType {
++    FILE,
++    JAR,
++    ARCHIVE
++  }
+ }
+ 
+ // End SqlDdlNodes.java
+diff --git a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropFunction.java b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropFunction.java
+new file mode 100644
+index 000000000..bd6c5bd75
+--- /dev/null
++++ b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropFunction.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.ddl;
++
++import org.apache.calcite.sql.SqlIdentifier;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++/**
++ * Parse tree for {@code DROP FUNCTION} statement.
++ */
++public class SqlDropFunction extends SqlDropObject {
++  private static final SqlOperator OPERATOR =
++      new SqlSpecialOperator("DROP FUNCTION", SqlKind.DROP_FUNCTION);
++
++  /** Creates a SqlDropFunction. */
++  public SqlDropFunction(SqlParserPos pos, boolean ifExists,
++      SqlIdentifier name) {
++    super(OPERATOR, pos, ifExists, name);
++  }
++}
++
++// End SqlDropFunction.java
+diff --git a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropObject.java b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropObject.java
+index dacc093d6..ed6e6d467 100644
+--- a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropObject.java
++++ b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDropObject.java
+@@ -91,6 +91,7 @@ abstract class SqlDropObject extends SqlDrop
+             RESOURCE.typeNotFound(name.getSimple()));
+       }
+       break;
++    case OTHER_DDL:
+     default:
+       throw new AssertionError(getKind());
+     }
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerParserTest.java b/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
+index 3bb7c3937..d9628d341 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerParserTest.java
+@@ -210,6 +210,29 @@ public class ServerParserTest extends SqlParserTest {
+     sql(sql).ok(expected);
+   }
+ 
++  @Test public void testCreateOrReplaceFunction() {
++    final String sql = "create or replace function if not exists x.udf\n"
++        + " as 'org.apache.calcite.udf.TableFun.demoUdf'\n"
++        + "using jar 'file:/path/udf/udf-0.0.1-SNAPSHOT.jar',\n"
++        + " jar 'file:/path/udf/udf2-0.0.1-SNAPSHOT.jar',\n"
++        + " file 'file:/path/udf/logback.xml'";
++    final String expected = "CREATE OR REPLACE FUNCTION"
++        + " IF NOT EXISTS `X`.`UDF`"
++        + " AS 'org.apache.calcite.udf.TableFun.demoUdf'"
++        + " USING JAR 'file:/path/udf/udf-0.0.1-SNAPSHOT.jar',"
++        + " JAR 'file:/path/udf/udf2-0.0.1-SNAPSHOT.jar',"
++        + " FILE 'file:/path/udf/logback.xml'";
++    sql(sql).ok(expected);
++  }
++
++  @Test public void testCreateOrReplaceFunction2() {
++    final String sql = "create function \"my Udf\"\n"
++        + " as 'org.apache.calcite.udf.TableFun.demoUdf'";
++    final String expected = "CREATE FUNCTION `my Udf`"
++        + " AS 'org.apache.calcite.udf.TableFun.demoUdf'";
++    sql(sql).ok(expected);
++  }
++
+   @Test public void testDropSchema() {
+     sql("drop schema x")
+         .ok("DROP SCHEMA `X`");
+@@ -270,6 +293,18 @@ public class ServerParserTest extends SqlParserTest {
+         .ok("DROP MATERIALIZED VIEW IF EXISTS `X`");
+   }
+ 
++  @Test public void testDropFunction() {
++    final String sql = "drop function x.udf";
++    final String expected = "DROP FUNCTION `X`.`UDF`";
++    sql(sql).ok(expected);
++  }
++
++  @Test public void testDropFunctionIfExists() {
++    final String sql = "drop function if exists \"my udf\"";
++    final String expected = "DROP FUNCTION IF EXISTS `my udf`";
++    sql(sql).ok(expected);
++  }
++
+ }
+ 
+ // End ServerParserTest.java
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerUnParserTest.java b/server/src/test/java/org/apache/calcite/test/ServerUnParserTest.java
+new file mode 100644
+index 000000000..debf5c4d3
+--- /dev/null
++++ b/server/src/test/java/org/apache/calcite/test/ServerUnParserTest.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++/**
++ * Extension to {@link ServerParserTest} that ensures that every expression can
++ * un-parse successfully.
++ */
++public class ServerUnParserTest extends ServerParserTest {
++  //~ Constructors -----------------------------------------------------------
++
++  public ServerUnParserTest() {
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override protected Tester getTester() {
++    return new UnparsingTesterImpl();
++  }
++
++  @Override protected boolean isUnparserTest() {
++    return true;
++  }
++}
++
++// End ServerUnParserTest.java
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 261c1f112..e43e2558f 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2196,12 +2196,14 @@ ddlStatement:
+   |   createViewStatement
+   |   createMaterializedViewStatement
+   |   createTypeStatement
++  |   createFunctionStatement
+   |   dropSchemaStatement
+   |   dropForeignSchemaStatement
+   |   dropTableStatement
+   |   dropViewStatement
+   |   dropMaterializedViewStatement
+   |   dropTypeStatement
++  |   dropFunctionStatement
+ 
+ createSchemaStatement:
+       CREATE [ OR REPLACE ] SCHEMA [ IF NOT EXISTS ] name
+@@ -2267,6 +2269,14 @@ createMaterializedViewStatement:
+       [ '(' columnName [, columnName ]* ')' ]
+       AS query
+ 
++createFunctionStatement:
++      CREATE [ OR REPLACE ] FUNCTION [ IF NOT EXISTS ] name
++      AS classNameLiteral
++      [ USING  usingFile [, usingFile ]* ]
++
++usingFile:
++      ( JAR | FILE | ARCHIVE ) filePathLiteral
++
+ dropSchemaStatement:
+       DROP SCHEMA [ IF EXISTS ] name
+ 
+@@ -2284,6 +2294,9 @@ dropMaterializedViewStatement:
+ 
+ dropTypeStatement:
+       DROP TYPE [ IF EXISTS ] name
++
++dropFunctionStatement:
++      DROP FUNCTION [ IF EXISTS ] name
+ {% endhighlight %}
+ 
+ In *createTableStatement*, if you specify *AS query*, you may omit the list of
+@@ -2292,3 +2305,6 @@ case it just renames the underlying column.
+ 
+ In *columnGenerator*, if you do not specify `VIRTUAL` or `STORED` for a
+ generated column, `VIRTUAL` is the default.
++
++In *createFunctionStatement* and *usingFile*, *classNameLiteral*
++and *filePathLiteral* are character literals.

@@ -1,0 +1,365 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java b/core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java
+index 2e7e3198c..3eb662327 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/CoreRules.java
+@@ -712,6 +712,10 @@ public class CoreRules {
+   public static final SortProjectTransposeRule SORT_PROJECT_TRANSPOSE =
+       SortProjectTransposeRule.Config.DEFAULT.toRule();
+ 
++  /** Rule that pulls up constant literal under a {@link Sort}. */
++  public static final SortProjectPullUpConstantsRule SORT_PULL_UP_CONSTANTS =
++      SortProjectPullUpConstantsRule.Config.DEFAULT.toRule();
++
+   /** Rule that flattens a {@link Union} on a {@code Union}
+    * into a single {@code Union}. */
+   public static final UnionMergeRule UNION_MERGE =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/SortProjectPullUpConstantsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/SortProjectPullUpConstantsRule.java
+new file mode 100644
+index 000000000..5b9118f85
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/rel/rules/SortProjectPullUpConstantsRule.java
+@@ -0,0 +1,172 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.rel.rules;
++
++import org.apache.calcite.plan.RelOptPredicateList;
++import org.apache.calcite.plan.RelOptRuleCall;
++import org.apache.calcite.plan.RelRule;
++import org.apache.calcite.rel.RelCollation;
++import org.apache.calcite.rel.RelCollations;
++import org.apache.calcite.rel.RelFieldCollation;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.core.Sort;
++import org.apache.calcite.rel.metadata.RelMetadataQuery;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeField;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.Pair;
++
++import org.immutables.value.Value;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.stream.Collectors;
++
++/**
++ * Planner rule that removes constant keys from an
++ * {@link Sort}.
++ *
++ * <p>Constant fields are deduced using
++ * {@link RelMetadataQuery#getPulledUpPredicates(RelNode)}; the input does not
++ * need to be a {@link org.apache.calcite.rel.core.Project}.
++ *
++ * <p>Since the transformed relational expression has to match the original
++ * relational expression, the constants are placed in a projection above the
++ * reduced sort. If those constants are not used, another rule will remove
++ * them from the project.
++ */
++@Value.Enclosing
++public class SortProjectPullUpConstantsRule
++    extends RelRule<SortProjectPullUpConstantsRule.Config>
++    implements TransformationRule {
++
++  protected SortProjectPullUpConstantsRule(Config config) {
++    super(config);
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override public void onMatch(RelOptRuleCall call) {
++    final Sort sort = call.rel(0);
++    final RelNode input = call.rel(1);
++
++    final RelCollation collation = sort.getCollation();
++    final List<Integer> fieldCollationIndexes = collation.getFieldCollations()
++        .stream()
++        .map(RelFieldCollation::getFieldIndex)
++        .collect(Collectors.toList());
++    if (fieldCollationIndexes.isEmpty()) {
++      return;
++    }
++
++    final RexBuilder rexBuilder = sort.getCluster().getRexBuilder();
++    final RelMetadataQuery mq = call.getMetadataQuery();
++    final RelOptPredicateList predicates =
++        mq.getPulledUpPredicates(input);
++    if (RelOptPredicateList.isEmpty(predicates)) {
++      return;
++    }
++
++    final Map<Integer, RexNode> map = new HashMap<>();
++    for (int fieldCollationIndex : fieldCollationIndexes) {
++      final RexInputRef ref =
++          rexBuilder.makeInputRef(input, fieldCollationIndex);
++      if (predicates.constantMap.containsKey(ref)) {
++        map.put(fieldCollationIndex, predicates.constantMap.get(ref));
++      }
++    }
++
++    // None of the sort field expressions is constant. Nothing to do.
++    if (map.isEmpty()) {
++      return;
++    }
++
++    // Input of new top constant project.
++    final RelNode newInputRel;
++    if (map.size() == fieldCollationIndexes.size()) {
++      // All field collations are constants.
++      if (sort.offset == null && sort.fetch == null) {
++        // Neither offset nor fetch in current sort, drop it.
++        newInputRel = input;
++      } else {
++        // Some offset or fetch exist in current sort.
++        newInputRel = sort.copy(sort.getTraitSet(), input, RelCollations.EMPTY);
++      }
++    } else {
++      // Some field collations are not constants.
++      final List<RelFieldCollation> newFieldCollations = new ArrayList<>();
++      for (RelFieldCollation fieldCollation : collation.getFieldCollations()) {
++        final int fieldIndex = fieldCollation.getFieldIndex();
++        if (map.containsKey(fieldIndex)) {
++          continue;
++        }
++        newFieldCollations.add(fieldCollation);
++      }
++      final RelCollation newRelCollation = RelCollations.of(newFieldCollations);
++      newInputRel = sort.copy(sort.getTraitSet(), input, newRelCollation);
++    }
++
++    final RelBuilder relBuilder = call.builder();
++    relBuilder.push(newInputRel);
++
++    // Create a projection back again.
++    List<Pair<RexNode, String>> projects = new ArrayList<>();
++    for (RelDataTypeField field : sort.getRowType().getFieldList()) {
++      final int index = field.getIndex();
++      final RexNode constantNode = map.get(index);
++      final RexNode newExpr;
++      if (constantNode == null) {
++        newExpr = rexBuilder.makeInputRef(newInputRel, index);
++      } else {
++        // Re-generate the constant expression in the project.
++        RelDataType originalType = field.getType();
++        if (originalType.equals(constantNode.getType())) {
++          newExpr = constantNode;
++        } else {
++          newExpr = rexBuilder.makeCast(originalType, constantNode, true);
++        }
++      }
++      projects.add(Pair.of(newExpr, field.getName()));
++    }
++    // Create a top equal project for origin sort.
++    relBuilder.project(Pair.left(projects), Pair.right(projects));
++    call.transformTo(relBuilder.build());
++  }
++
++
++  /** Rule configuration. */
++  @Value.Immutable
++  public interface Config extends RelRule.Config {
++    Config DEFAULT = ImmutableSortProjectPullUpConstantsRule.Config.of()
++        .withOperandSupplier(b0 ->
++            b0.operand(Sort.class)
++                .oneInput(b1 ->
++                    b1.operand(RelNode.class)
++                        .anyInputs()))
++        .as(Config.class);
++
++    @Override default SortProjectPullUpConstantsRule toRule() {
++      return new SortProjectPullUpConstantsRule(this);
++    }
++  }
++
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index a6bddd145..f5dba48a2 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -5530,6 +5530,58 @@ class RelOptRulesTest extends RelOptTestBase {
+         .checkUnchanged();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5035">[CALCITE-5035]
++   * Pull up constant project under sort</a>. */
++  @Test void testSortProjectPullUpConstantsNoFetchLimitAndSortEqualFields() {
++    final String sql = "select e.empno, e.ename, e.deptno\n"
++        + "from sales.emp e\n"
++        + "where e.deptno = 123\n"
++        + "order by e.deptno";
++    sql(sql)
++        .withRule(CoreRules.SORT_PULL_UP_CONSTANTS)
++        .check();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5035">[CALCITE-5035]
++   * Pull up constant project under sort</a>. */
++  @Test void testSortProjectPullUpConstantsNoFetchLimitAndSortMoreFields() {
++    final String sql = "select e.empno, e.ename, e.deptno\n"
++        + "from sales.emp e\n"
++        + "where e.deptno = 123\n"
++        + "order by e.deptno, e.empno";
++    sql(sql)
++        .withRule(CoreRules.SORT_PULL_UP_CONSTANTS)
++        .check();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5035">[CALCITE-5035]
++   * Pull up constant project under sort</a>. */
++  @Test void testSortProjectPullUpConstantsWithFetchLimitAndSortEqualFields() {
++    final String sql = "select e.empno, e.ename, e.deptno\n"
++        + "from sales.emp e\n"
++        + "where e.deptno = 123\n"
++        + "order by e.deptno offset 10";
++    sql(sql)
++        .withRule(CoreRules.SORT_PULL_UP_CONSTANTS)
++        .check();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5035">[CALCITE-5035]
++   * Pull up constant project under sort</a>. */
++  @Test void testSortProjectPullUpConstantsWithFetchLimitAndSortMoreFields() {
++    final String sql = "select e.empno, e.ename, e.deptno\n"
++        + "from sales.emp e\n"
++        + "where e.deptno = 123\n"
++        + "order by e.deptno, e.empno offset 10";
++    sql(sql)
++        .withRule(CoreRules.SORT_PULL_UP_CONSTANTS)
++        .check();
++  }
++
+   @Test void testSortProjectTranspose1() {
+     // This one can be pushed down
+     final String sql = "select d.deptno from sales.dept d\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 161435503..a319ab089 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -12219,6 +12219,104 @@ LogicalProject(DEPTNO=[$0], EMPNO=[$2])
+     LogicalJoin(condition=[=($0, $9)], joinType=[left])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSortProjectPullUpConstantsNoFetchLimitAndSortEqualFields">
++    <Resource name="sql">
++      <![CDATA[select e.empno, e.ename, e.deptno
++from sales.emp e
++where e.deptno = 123
++order by e.deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalSort(sort0=[$2], dir0=[ASC])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++    LogicalFilter(condition=[=($7, 123)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[123])
++  LogicalFilter(condition=[=($7, 123)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSortProjectPullUpConstantsNoFetchLimitAndSortMoreFields">
++    <Resource name="sql">
++      <![CDATA[select e.empno, e.ename, e.deptno
++from sales.emp e
++where e.deptno = 123
++order by e.deptno, e.empno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalSort(sort0=[$2], sort1=[$0], dir0=[ASC], dir1=[ASC])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++    LogicalFilter(condition=[=($7, 123)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[123])
++  LogicalSort(sort0=[$0], dir0=[ASC])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++      LogicalFilter(condition=[=($7, 123)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSortProjectPullUpConstantsWithFetchLimitAndSortEqualFields">
++    <Resource name="sql">
++      <![CDATA[select e.empno, e.ename, e.deptno
++from sales.emp e
++where e.deptno = 123
++order by e.deptno offset 10]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalSort(sort0=[$2], dir0=[ASC], offset=[10])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++    LogicalFilter(condition=[=($7, 123)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[123])
++  LogicalSort(offset=[10])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++      LogicalFilter(condition=[=($7, 123)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSortProjectPullUpConstantsWithFetchLimitAndSortMoreFields">
++    <Resource name="sql">
++      <![CDATA[select e.empno, e.ename, e.deptno
++from sales.emp e
++where e.deptno = 123
++order by e.deptno, e.empno offset 10]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalSort(sort0=[$2], sort1=[$0], dir0=[ASC], dir1=[ASC], offset=[10])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++    LogicalFilter(condition=[=($7, 123)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[123])
++  LogicalSort(sort0=[$0], dir0=[ASC], offset=[10])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], DEPTNO=[$7])
++      LogicalFilter(condition=[=($7, 123)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

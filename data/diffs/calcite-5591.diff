@@ -1,0 +1,156 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+index 0f9d6407b..ad2f033ec 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+@@ -464,6 +464,10 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+     }
+ 
+     switch (targetType.getSqlTypeName()) {
++    case MAP:
++      return valueIsAlwaysNull(sourceType)
++          ? Expressions.constant(null)
++          : defaultExpression.get();
+     case ARRAY:
+     case MULTISET:
+       if (valueIsAlwaysNull(sourceType)) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
+index e957ffed8..02303ca65 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
+@@ -933,7 +933,19 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
+     }
+     // Cast null type (usually from null literals) into target type.
+     if (SqlTypeUtil.isNull(in)) {
+-      return expected.getDefaultConcreteType(factory);
++      // The default concrete type of a collection family has elements of type
++      // ANY, and there is no CAST to such a type. Nothing is known about the
++      // elements of a NULL collection, so give them the type NULL.
++      switch (expected) {
++      case ARRAY:
++        return factory.createArrayType(in, -1);
++      case MULTISET:
++        return factory.createMultisetType(in, -1);
++      case MAP:
++        return factory.createMapType(in, in);
++      default:
++        return expected.getDefaultConcreteType(factory);
++      }
+     }
+     if (SqlTypeUtil.isNumeric(in) && expected == SqlTypeFamily.DECIMAL) {
+       return factory.decimalOf(in);
+diff --git a/core/src/test/resources/sql/functions.iq b/core/src/test/resources/sql/functions.iq
+index 2c0641534..55b624953 100644
+--- a/core/src/test/resources/sql/functions.iq
++++ b/core/src/test/resources/sql/functions.iq
+@@ -1348,4 +1348,66 @@ SELECT SUBSTRING(x'123456' FROM CAST(-3 AS BIGINT) FOR -1) AS c;
+ Substring error: negative substring length not allowed
+ !error
+ 
++# [CALCITE-8094] Collection constructors crash for NULL arguments
++# The argument has type NULL but is not a NULL literal.
++!use scott
++select cardinality(m) as c, element(m) as e
++from (select null as m) as t;
+++---+---+
++| C | E |
+++---+---+
++|   |   |
+++---+---+
++(1 row)
++
++!ok
++
++select cardinality(nullif(null, 1)) as c;
+++---+
++| C |
+++---+
++|   |
+++---+
++(1 row)
++
++!ok
++
++!use sparkfunc
++select map_keys(m) as k, map_values(m) as v, map_entries(m) as e,
++  map_from_arrays(m, array[1]) as a
++from (values (null), (null)) as t(m);
+++---+---+---+---+
++| K | V | E | A |
+++---+---+---+---+
++|   |   |   |   |
++|   |   |   |   |
+++---+---+---+---+
++(2 rows)
++
++!ok
++
++select array_distinct(m) as d, array_size(m) as s, array_max(m) as x,
++  array_compact(m) as c, sort_array(m) as o
++from (select null as m) as t;
+++---+---+---+---+---+
++| D | S | X | C | O |
+++---+---+---+---+---+
++|   |   |   |   |   |
+++---+---+---+---+---+
++(1 row)
++
++!ok
++
++# A cast of an expression of type NULL to a MAP
++select cast(m as map<integer, integer>) as c
++from (select null as m) as t;
+++---+
++| C |
+++---+
++|   |
+++---+
++(1 row)
++
++!ok
++
+ # End functions.iq
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 61cbdf70f..8566fccef 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -13028,6 +13028,40 @@ public class SqlOperatorTest {
+     f.checkScalarExact("cardinality(map['foo', 1, 'bar', 2])", 2);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8094">[CALCITE-8094]
++   * Collection constructors crash for NULL arguments</a>. The argument has
++   * type NULL but is not a NULL literal. */
++  @Test void testCollectionFunctionsWithNullType() {
++    final SqlOperatorFixture f = fixture();
++    f.checkNull("cardinality(nullif(null, 1))");
++    f.checkType("cardinality(nullif(null, 1))", "INTEGER");
++    f.checkNull("element(nullif(null, 1))");
++    f.checkType("element(nullif(null, 1))", "NULL");
++
++    final SqlOperatorFixture f1 = f.withLibrary(SqlLibrary.SPARK);
++    f1.checkNull("map_keys(nullif(null, 1))");
++    f1.checkType("map_keys(nullif(null, 1))", "NULL ARRAY");
++    f1.checkNull("map_values(nullif(null, 1))");
++    f1.checkType("map_values(nullif(null, 1))", "NULL ARRAY");
++    f1.checkNull("map_entries(nullif(null, 1))");
++    f1.checkType("map_entries(nullif(null, 1))",
++        "RecordType(NULL f0, NULL f1) NOT NULL ARRAY");
++    f1.checkNull("map_from_arrays(nullif(null, 1), array[1])");
++    f1.checkType("map_from_arrays(nullif(null, 1), array[1])",
++        "(NULL, INTEGER NOT NULL) MAP");
++    f1.checkNull("map_from_arrays(array[1], nullif(null, 1))");
++    for (String fn : new String[] {"array_distinct", "array_compact", "sort_array"}) {
++      f1.checkNull(fn + "(nullif(null, 1))");
++      f1.checkType(fn + "(nullif(null, 1))", "NULL ARRAY");
++    }
++    f1.checkNull("array_size(nullif(null, 1))");
++    f1.checkType("array_size(nullif(null, 1))", "INTEGER");
++    f1.checkNull("array_max(nullif(null, 1))");
++    f1.checkType("array_max(nullif(null, 1))", "NULL");
++    f1.checkNull("array_min(nullif(null, 1))");
++  }
++
+   @Test void testMemberOfOperator() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.MEMBER_OF, VM_JAVA);

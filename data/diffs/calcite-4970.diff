@@ -1,0 +1,505 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 9b24cf2ad..4d4b67dad 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -3346,6 +3346,21 @@ public abstract class RelOptUtil {
+       // function? Possibly. But it's invalid SQL, so don't go there.
+       return null;
+     }
++    // [CALCITE-7551] Refuse to merge if it would duplicate a
++    // non-deterministic expression (e.g. RAND()).
++    final List<RexNode> bottom = project.getProjects();
++    final int[] refs = new int[bottom.size()];
++    new RexVisitorImpl<Void>(true) {
++      @Override public Void visitInputRef(RexInputRef ref) {
++        refs[ref.getIndex()]++;
++        return null;
++      }
++    }.visitEach(nodes);
++    for (int i = 0; i < refs.length; i++) {
++      if (refs[i] > 1 && !RexUtil.isDeterministic(bottom.get(i))) {
++        return null;
++      }
++    }
+     final List<RexNode> list = pushPastProject(nodes, project);
+     final int bottomCount = RexUtil.nodeCount(project.getProjects());
+     final int topCount = RexUtil.nodeCount(nodes);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+index 3c365222c..18b2aa9a5 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java
+@@ -165,6 +165,18 @@ public class FilterProjectTransposeRule
+       // it can be pushed down. For now we don't support this.
+       return;
+     }
++    // Refuse to transpose if the filter references a projected column whose
++    // expression is non-deterministic (e.g. RAND()). Pushing the filter
++    // below the project would inline that expression into the new filter
++    // condition while the original is still produced by the project above,
++    // splitting one evaluation into two. References to deterministic columns
++    // (even when other columns are non-deterministic) are safe to push.
++    final List<RexNode> projects = project.getProjects();
++    for (int ref : RelOptUtil.InputFinder.bits(filter.getCondition())) {
++      if (!RexUtil.isDeterministic(projects.get(ref))) {
++        return;
++      }
++    }
+     // convert the filter to one that references the child of the project
+     RexNode newCondition =
+         RelOptUtil.pushPastProjectUnlessBloat(filter.getCondition(), project, config.bloat());
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/JoinProjectTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/JoinProjectTransposeRule.java
+index e82f57e96..6adc99e00 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/JoinProjectTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/JoinProjectTransposeRule.java
+@@ -36,9 +36,11 @@ import org.apache.calcite.rex.RexLocalRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
++import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Pair;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -118,6 +120,22 @@ public class JoinProjectTransposeRule
+     return join.getJoinType().projectsRight();
+   }
+ 
++  /** Returns whether {@code conditionRefs} (input references of the join
++   * condition, expressed against the join's combined output) references a
++   * non-deterministic expression of {@code project}, whose first output
++   * field is at {@code offset} in that combined output. */
++  private static boolean referencesNonDeterministic(Project project,
++      ImmutableBitSet conditionRefs, int offset) {
++    final List<RexNode> exprs = project.getProjects();
++    for (int i = 0; i < exprs.size(); i++) {
++      if (conditionRefs.get(offset + i)
++          && !RexUtil.isDeterministic(exprs.get(i))) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   @Override public void onMatch(RelOptRuleCall call) {
+     final Join join = call.rel(0);
+     final JoinRelType joinType = join.getJoinType();
+@@ -157,6 +175,26 @@ public class JoinProjectTransposeRule
+       rightJoinChild = join.getRight();
+     }
+ 
++    // Skip a project when the join condition references one of its
++    // non-deterministic expressions (e.g. RAND()). The merge below inlines
++    // that expression into the new join condition via expandLocalRef while
++    // the project still re-emits it above, splitting one evaluation into
++    // two. Non-deterministic columns that the condition does not reference
++    // are safe to pull up.
++    final ImmutableBitSet conditionRefs =
++        RelOptUtil.InputFinder.bits(join.getCondition());
++    final int nLeftFields = join.getLeft().getRowType().getFieldCount();
++    if (leftProject != null
++        && referencesNonDeterministic(leftProject, conditionRefs, 0)) {
++      leftProject = null;
++      leftJoinChild = join.getLeft();
++    }
++    if (rightProject != null
++        && referencesNonDeterministic(rightProject, conditionRefs, nLeftFields)) {
++      rightProject = null;
++      rightJoinChild = join.getRight();
++    }
++
+     if ((leftProject == null) && (rightProject == null)) {
+       return;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/SemiJoinProjectTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/SemiJoinProjectTransposeRule.java
+index ea4e38633..965377eec 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/SemiJoinProjectTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/SemiJoinProjectTransposeRule.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rel.rules;
+ 
+ import org.apache.calcite.plan.RelOptRuleCall;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelRule;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Join;
+@@ -31,8 +32,10 @@ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Pair;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -77,9 +80,24 @@ public class SemiJoinProjectTransposeRule
+     final Join join = call.rel(0);
+     final Project project = call.rel(1);
+ 
+-    // Convert the LHS semi-join or anti-join keys to reference the child
+-    // projection expression; all projection expressions must be RexInputRefs,
+-    // otherwise, we wouldn't have created this semi-join or anti-join.
++    // Skip when the semi-join condition references one of the project's
++    // non-deterministic expressions (e.g. RAND()). Pulling such a project
++    // above the semi-join inlines that expression into the join condition
++    // via expandLocalRef while the project still re-emits it above,
++    // splitting one evaluation into two. Non-deterministic columns that the
++    // condition does not reference are safe to pull up. See [CALCITE-7551].
++    final ImmutableBitSet conditionRefs =
++        RelOptUtil.InputFinder.bits(join.getCondition());
++    final List<RexNode> projects = project.getProjects();
++    for (int i = 0; i < projects.size(); i++) {
++      if (conditionRefs.get(i) && !RexUtil.isDeterministic(projects.get(i))) {
++        return;
++      }
++    }
++
++    // Convert the LHS semi-join keys to reference the child projection
++    // expression; all projection expressions must be RexInputRefs,
++    // otherwise, we wouldn't have created this semi-join.
+ 
+     // convert the join condition to reflect the LHS with the project
+     // pulled up
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 72d94a5a0..97598e533 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -1591,6 +1591,69 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. JoinProjectTransposeRule must
++   * not pull a project containing a non-deterministic expression above
++   * the join, because it inlines the expression into the new join
++   * condition via {@code mergedProgram.expandLocalRef}. */
++  @Test void testJoinProjectTransposeShouldIgnoreNonDeterministic() {
++    final String sql = "select * from (select empno, rand() as r from emp) e\n"
++        + "join dept d on e.r = d.deptno";
++    sql(sql).withRule(CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE).checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. The transpose is still allowed when
++   * the join condition only references deterministic projected columns,
++   * even if the project also computes a non-deterministic column (here
++   * {@code r} is RAND() but the join is on DEPTNO). */
++  @Test void testJoinProjectTransposeWithUnrelatedNonDeterministic() {
++    final String sql = "select * from (select rand() as r, deptno from emp) e\n"
++        + "join dept d on e.deptno = d.deptno";
++    sql(sql).withRule(CoreRules.JOIN_PROJECT_LEFT_TRANSPOSE).check();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. SemiJoinProjectTransposeRule
++   * uses the same {@code mergePrograms} + {@code expandLocalRef}
++   * pattern as JoinProjectTransposeRule, and must not pull a project
++   * above the semi-join when the condition references one of its
++   * non-deterministic expressions. */
++  @Test void testSemiJoinProjectTransposeShouldIgnoreNonDeterministic() {
++    final String sql = "select * from (select empno, rand() as r from emp) e\n"
++        + "where e.r in (select sal from emp)";
++    sql(sql)
++        .withDecorrelate(false)
++        .withExpand(true)
++        .withPreRule(CoreRules.PROJECT_TO_SEMI_JOIN)
++        .withRule(CoreRules.SEMI_JOIN_PROJECT_TRANSPOSE)
++        .checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. The semi-join transpose is still
++   * allowed when the condition only references deterministic projected
++   * columns, even if the project also computes a non-deterministic column
++   * (here {@code r} is RAND() but the semi-join is on DEPTNO). */
++  @Test void testSemiJoinProjectTransposeWithUnrelatedNonDeterministic() {
++    final String sql = "select * from (select rand() as r, deptno from emp) e\n"
++        + "where e.deptno in (select deptno from dept)";
++    sql(sql)
++        .withDecorrelate(false)
++        .withExpand(true)
++        .withPreRule(CoreRules.PROJECT_TO_SEMI_JOIN)
++        .withRule(CoreRules.SEMI_JOIN_PROJECT_TRANSPOSE)
++        .check();
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1338">[CALCITE-1338]
+    * JoinProjectTransposeRule should not pull a literal above the
+@@ -3285,6 +3348,31 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. FilterProjectTransposeRule must
++   * not pull a filter that references a non-deterministic projected
++   * column below the project. */
++  @Test void testFilterProjectTransposeShouldIgnoreNonDeterministic() {
++    final String sql = "select * from (select rand() as a from emp)\n"
++        + "where a > 0 and a < 1";
++    sql(sql).withRule(CoreRules.FILTER_PROJECT_TRANSPOSE).checkUnchanged();
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. The transpose is still allowed when
++   * the filter only references deterministic projected columns, even if
++   * other columns in the project are non-deterministic (here {@code r} is
++   * RAND() but the filter is on {@code b}). */
++  @Test void testFilterProjectTransposeWithUnrelatedNonDeterministic() {
++    final String sql = "select * from (select rand() as r, deptno as b from emp)\n"
++        + "where b > 0";
++    sql(sql).withRule(CoreRules.FILTER_PROJECT_TRANSPOSE).check();
++  }
++
+   private static final String NOT_STRONG_EXPR =
+       "case when e.sal < 11 then 11 else -1 * e.sal end";
+ 
+@@ -7001,6 +7089,18 @@ class RelOptRulesTest extends RelOptTestBase {
+     sql(sql).withRule(CoreRules.PROJECT_MERGE).checkUnchanged();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Project/Filter/Join transpose and merge rules can duplicate
++   * non-deterministic expressions</a>. ProjectMergeRule must not merge
++   * adjacent projects when doing so would duplicate a non-deterministic
++   * expression. */
++  @Test void testProjectMergeShouldIgnoreNonDeterministic() {
++    final String sql = "select a, a + 1 as b from (select rand() as a from emp)";
++    sql(sql).withRule(CoreRules.PROJECT_MERGE).checkUnchanged();
++  }
++
++
+   @Test void testAggregateProjectPullUpConstants() {
+     final String sql = "select job, empno, sal, sum(sal) as s\n"
+         + "from emp where empno = 10\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index c9f409f8c..4b24573b1 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -6270,4 +6270,13 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+         + "LIMIT 5";
+     sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
+   }
++
++  /** Test case of
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7551">[CALCITE-7551]
++   * Non-deterministic expressions (e.g. {@code RAND()}) should not be
++   * duplicated when projections are merged</a>. */
++  @Test void testRandNotDuplicatedInProjectionMerge() {
++    final String sql = "select a, a + 1 as b from (select rand() as a)";
++    sql(sql).ok();
++  }
+ }
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 4eae45cc8..9e140a0b5 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -5922,6 +5922,42 @@ LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ }))])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testFilterProjectTransposeShouldIgnoreNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select rand() as a from emp)
++where a > 0 and a < 1]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(A=[$0])
++  LogicalFilter(condition=[AND(>($0, CAST(0):DOUBLE NOT NULL), <($0, CAST(1):DOUBLE NOT NULL))])
++    LogicalProject(A=[RAND()])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testFilterProjectTransposeWithUnrelatedNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select rand() as r, deptno as b from emp)
++where b > 0]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(R=[$0], B=[$1])
++  LogicalFilter(condition=[>($1, 0)])
++    LogicalProject(R=[RAND()], B=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(R=[$0], B=[$1])
++  LogicalProject(R=[RAND()], B=[$7])
++    LogicalFilter(condition=[>($7, 0)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -8496,6 +8532,22 @@ LogicalJoin(condition=[=($0, $1)], joinType=[semi])
+     LogicalTableScan(table=[[scott, EMP]])
+   LogicalProject(DEPTNO=[$0])
+     LogicalTableScan(table=[[scott, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinProjectTransposeShouldIgnoreNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select empno, rand() as r from emp) e
++join dept d on e.r = d.deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], R=[$1], DEPTNO=[$2], NAME=[$3])
++  LogicalJoin(condition=[=($1, $4)], joinType=[inner])
++    LogicalProject(EMPNO=[$0], R=[RAND()])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$0], NAME=[$1], DEPTNO0=[CAST($0):DOUBLE NOT NULL])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -8524,6 +8576,30 @@ LogicalProject(DEPTNO=[$0], NAME=[$1], R=[$3], EXPR$1=[$4])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+       LogicalProject(R=[RANK() OVER (ORDER BY $1)], EXPR$1=[+(1, 1)])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinProjectTransposeWithUnrelatedNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select rand() as r, deptno from emp) e
++join dept d on e.deptno = d.deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(R=[$0], DEPTNO=[$1], DEPTNO0=[$2], NAME=[$3])
++  LogicalJoin(condition=[=($1, $2)], joinType=[inner])
++    LogicalProject(R=[RAND()], DEPTNO=[$7])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(R=[$0], DEPTNO=[$1], DEPTNO0=[$2], NAME=[$3])
++  LogicalProject(R=[RAND()], DEPTNO=[$7], DEPTNO0=[$9], NAME=[$10])
++    LogicalJoin(condition=[=($7, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -11998,6 +12074,18 @@ LogicalProject(EXPR$0=[+($0, 1)])
+ })])
+   LogicalProject(X=[ARRAY(1, 2, 3)])
+     LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testProjectMergeShouldIgnoreNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select a, a + 1 as b from (select rand() as a from emp)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(A=[$0], B=[+($0, 1)])
++  LogicalProject(A=[RAND()])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -18022,6 +18110,21 @@ LogicalProject(DNAME=[$1])
+       LogicalAggregate(group=[{0}])
+         LogicalProject($f0=[*(2, $0)])
+           LogicalTableScan(table=[[scott, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSemiJoinProjectTransposeShouldIgnoreNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select empno, rand() as r from emp) e
++where e.r in (select sal from emp)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalJoin(condition=[=($1, $2)], joinType=[semi])
++  LogicalProject(EMPNO=[$0], R=[RAND()])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(SAL=[CAST($5):DOUBLE NOT NULL])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -18040,6 +18143,30 @@ LogicalProject(DNAME=[$1], DEPTNO=[$0])
+   LogicalJoin(condition=[=($0, $10)], joinType=[anti])
+     LogicalTableScan(table=[[scott, DEPT]])
+     LogicalTableScan(table=[[scott, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSemiJoinProjectTransposeWithUnrelatedNonDeterministic">
++    <Resource name="sql">
++      <![CDATA[select * from (select rand() as r, deptno from emp) e
++where e.deptno in (select deptno from dept)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalJoin(condition=[=($1, $2)], joinType=[semi])
++  LogicalProject(R=[RAND()], DEPTNO=[$7])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(DEPTNO=[$0])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(R=[RAND()], DEPTNO=[$7])
++  LogicalJoin(condition=[=($7, $9)], joinType=[semi])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$0])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index b5361cbbd..0eb914167 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -7408,6 +7408,18 @@ LogicalProject(EXPR$0=[= SOME(1970-01-01 01:23:45, ARRAY(1970-01-01 01:23:45, 19
+       <![CDATA[
+ LogicalProject(EXPR$0=[= SOME(1970-01-01 01:23:45, CAST(ARRAY('1970-01-01 01:23:45', '1970-01-01 01:23:46')):TIMESTAMP(0) NOT NULL ARRAY NOT NULL)])
+   LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testRandNotDuplicatedInProjectionMerge">
++    <Resource name="sql">
++      <![CDATA[select a, a + 1 as b from (select rand() as a)]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(A=[$0], B=[+($0, 1)])
++  LogicalProject(A=[RAND()])
++    LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>

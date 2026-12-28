@@ -1,0 +1,379 @@
+{
+ "number": 5276,
+ "title": "[CALCITE-7801] JSON_VALUE(..., RETURNING DOUBLE) throws ClassCastException when the JSON number is an integer",
+ "state": "OPEN",
+ "isDraft": true,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-09-20T21:47:59Z",
+ "updatedAt": "2026-12-24T21:33:47Z",
+ "reviewDecision": null,
+ "mergeable": "MERGEABLE",
+ "additions": 949,
+ "deletions": 39,
+ "changedFiles": 10,
+ "url": "https://github.com/apache/calcite/pull/5276",
+ "body": "`JSON_VALUE` never converted the value it pulled out of the document to the type in the `RETURNING` clause. Its return type is always nullable, so code generation asks `EnumUtils.convert` for `Object` to a *boxed* primitive, and that case falls through to a plain `(Double) x`. The cast only worked when the JSON value already happened to be that class:\n\n```sql\nJSON_VALUE('{\"c\":0}', '$.c' RETURNING DOUBLE)     -- Integer cannot be cast to Double\nJSON_VALUE('{\"c\":0.5}', '$.c' RETURNING INTEGER)  -- Double cannot be cast to Integer\n```\n\n`INTEGER`, `VARCHAR` and `DECIMAL` happened to work; everything else threw. And because the exception escaped the runtime function, `ON ERROR` never saw it. `JSON_QUERY` has the same problem with `RETURNING ... ARRAY`, where the elements are never converted at all, so I fixed both.\n\nThe conversion has to happen inside the runtime function, since that is where the `ON EMPTY`/`ON ERROR` logic lives. It can't simply call `CAST`: that is generated code, chosen from the statically known source and target types, and here the source is only known at run time — the scalar may arrive as an `Integer`, `Double`, `BigInteger`, `String` or `Boolean`. None of that is specific to JSON, so I put it in `SqlFunctions`, next to the `toInt(Object)` family it delegates to:\n\n```java\nSqlFunctions.cast(value, typeName, precision, scale, roundingMode)\nSqlFunctions.castArray(value, elementType, precision, scale, roundingMode)\n```\n\nThese dispatch on the target type and call the same methods cast's generated code would have: `Primitive.integerCast` for the exact numerics, `Primitive.charToDecimalCast` and friends for `DECIMAL`, `truncate`/`truncateOrPad` for character types, the `DateTimeUtils` parsers for datetimes. The type, its precision and scale, and the type system's rounding mode come down from the two implementors as constants. `castArray` converts a nested array at every level, so `RETURNING DOUBLE ARRAY ARRAY` works where it used to throw, and it checks the value against the declared type rather than following whatever shape the value happens to have.\n\nPrecision and scale were being dropped entirely, and now aren't:\n\n```sql\nJSON_VALUE('{\"c\":100}',      '$.c' RETURNING DECIMAL(5,2))  -- was 100,    now 100.00\nJSON_VALUE('{\"c\":\"abcdef\"}', '$.c' RETURNING VARCHAR(3))    -- was abcdef, now abc\nJSON_VALUE('{\"c\":\"2020-01-01 10:20:30.987\"}', '$.c' RETURNING TIMESTAMP(0))  -- was .987, now truncated\n```\n\nDatetimes parse from the JSON string, including both `WITH LOCAL TIME ZONE` types — no time zone needs supplying, because cast passes one only when converting a `TIME` or `TIMESTAMP`, which is a local reading of a clock, and a JSON datetime is always a string. A JSON number is not a datetime, so converting one is an error; Oracle and MySQL agree, PostgreSQL doesn't.\n\n`cast` raises for any target type it doesn't handle, so a conversion failure can no longer escape `ON ERROR`. Cases that used to throw an uncatchable `ClassCastException` now go through it: `RETURNING VARBINARY(n)`; `RETURNING <type> ARRAY` on `JSON_VALUE`, which cannot match anything as Calcite implements it, since `JSON_VALUE` returns a scalar; and a value whose shape does not fit an array `RETURNING` type, such as a JSON object, or an array nested more or less deeply than the type says.\n\n`RETURNING DECIMAL` that yields NULL still doesn't work, here and on main alike, because linq4j's constant-hoisting lifts the conversion out of its null guard. That can be fixed separately.\n",
+ "author": {
+  "login": "wasabii"
+ },
+ "labels": {
+  "nodes": [
+   {
+    "name": "stale"
+   }
+  ]
+ },
+ "comments": {
+  "totalCount": 8,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAcN1NfY="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-09-22T13:25:08Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5276) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [15 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5276&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5276&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5276&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [93.4% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5276&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5276&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5276)\n\n"
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "createdAt": "2026-09-22T23:47:25Z",
+    "body": "So, need advice here probably.... maybe....\r\n\r\nI made VARIANT work. By passing in RTTI. Which the JSON functions do know, at least loosely. They know whether they extracted a String, Integer, etc out of the JSON. So they can safely pass this. But, it turns out, RETURNING ARRAY VARIANT should probably be legal syntax. And on this one I'm stymied. Since the array can be non homogeneous. Or homogeneous. And the existing RTTI types don't have anything for that. I could pass in a List<RTTI>. Or a single one. Or wrap either in another class........\r\n\r\nThis is a pretty narrow case I'm sure. But I'd like this as complete as possible I suppose. And it seems perfectly valid to want to take a JSON_QUERY over a hetereogenious array [1, \"Hello\", false, []], and CAST it to ARRAY VARIANT."
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "createdAt": "2026-09-23T18:04:53Z",
+    "body": "@mihaibudiu I'm going back to the drawing board on this one. I was fundamentally wrong in what cast() needs to be a full cast function. It needs the source type information. Even if it's a runtime cast...it needs to know a specific value is a DATE, as opposed to just an Integer, for it to be a real cast() function. And this subtly matters matters a little bit with pure JSON.\r\n\r\nSo I need to come up with a way to pass the values into cast() with their type metadata. Without using RelDataType.\r\n\r\nI'm thinking to wrap the entire input into cast() with a CastValue object or something, which includes it's type information.\r\n\r\nVariant does already have much of this information in the same way. But it seems weird to require the user of cast() to wrap everything in a VariantValue. And that doesn't really deal with arrays. Which I need to.\r\n\r\nHere's a scenario:\r\n\r\n`[1, 1.0, 1.2, \"01\"]`\r\n\r\n`JSON_QUERY('foo' RETURNING VARCHAR ARRAY)`\r\n\r\nThis should return [\"1\", \"1\", \"1.2\", \"01\"]\r\n\r\nBut also, \"1\", RETURNING TIMESTAMP, should not just assume the Integer that it receices is in fact a DATE. It should probably error.\r\n\r\n1.0 is a NUMBER in JSON. And as a normal even number, it's natural SQL type would just be INTEGER. So it SHOULD lose the decimal place on a varchar conversion. \"1.2\" is a number, but truly is a fraction, so it should be considered a FLOAT/DOUBLE, and thus render it's fractional component. The last one is already a real string. So it just is what it is.\r\n\r\nThis means I need to have JSON_QUERY here pull the array from JSON, and associate natural type information with it. And then run THAT through CAST, which behaves normally. Which it needs that type information to do.\r\n\r\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-09-24T04:51:36Z",
+    "body": "Please consider the fact that a type can be deeply nested, like a `MAP<VARCHAR, MAP<INT INT ARRAY, ROW(INT ARRAY)>>`\r\nA solution should work for arbitrary types the user specifies.\r\n\r\nRTTI is probably one of the right ingredients; I forgot, I added that object exactly for handling VARIANT."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-09-24T04:53:08Z",
+    "body": "BTW: `CAST(variant AS TYPE)` should handle all these cases already, and VARIANT is in some sense a slightly more general form of JSON, so hopefully you should be able to use a similar approach."
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "createdAt": "2026-10-11T20:02:21Z",
+    "body": "@mihaibudiu So what I have found so far.... I have a strong urge to drop my work here, and maybe rebuild around the latest ANSI SQL JSON stuff. I have spent days untangling which parts of the JSON support in Calcite is a standard. Which part is a Calcite specific extension. And which part is a Calcite specific extension that was created to work around something that later became part of a standard. As far as I know. From the 2014 proposal.\r\n\r\nFor instance, there is a JSON_TABLE function. That overlaps with Calcite's usage of RETURNING ARRAY. Apparently RETURNING ARRAY and such isn't part of the standard. Or at least wasn't back then. I have no idea about 2023.\r\n\r\nAnd doing this has made me want to spend money on the ISO standard.\r\n\r\nBefore I do this, if I were to go down such a path, would it even be acceptable to Calcite? It would potentially break stuff. What are the Calcite policies around this?\r\n\r\nIn case you're wondering why I am even working on this. I am building an Azure Cosmos DB adapter, with insane amounts of push down. In that model, I represent every document container as a table, with every document as a ROW, wiht a single column with it's JSON in it. So my entire rule set is about parsing rel expressions witH JSON_* functions in them, and mapping them to backend operations."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-14T17:25:34Z",
+    "body": "Each SQL dialect has different rules for how it implements functions.\r\nCalcite should be flexible enough to support multiple competing implementations of the same function.\r\nJust make sure you choose a clear spec from a specific dialect (even better if multiple dialects agree on the definition) and implement that. \r\n\r\nIf you just want to fix this specific bug while leaving other bugs in, that's also possible, but please file an issue for the bugs that you know you won't be solving."
+   },
+   {
+    "author": {
+     "login": "github-actions"
+    },
+    "createdAt": "2026-12-10T03:42:31Z",
+    "body": "This pull request has been marked as stale due to 30 days of inactivity. It will be closed in 90 days if no further activity occurs. If you think that’s incorrect or this pull request requires a review, please simply write any comment. If closed, you can revive the PR at any time and @mention a reviewer or discuss it on the dev@calcite.apache.org list. Thank you for your contributions."
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 9,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0wOS0yMlQxNzoxNDo0OFq0MjAyNi0wOS0yMlQxNzoxNDo0N1rPAAAAATrKcIc="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T00:16:36Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T01:35:24Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T03:04:33Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T12:29:20Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T12:30:04Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T13:48:53Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T16:55:25Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T16:55:41Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "wasabii"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-22T17:14:47Z",
+    "body": ""
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 4,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wOS0yMlQwMDoyMzo0NlrOpJAPzQ=="
+  },
+  "nodes": [
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-22T00:16:37Z",
+       "body": "A concrete example of equivalent Java code generated would be easier to read than this description."
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T17:14:47Z",
+       "body": "I removed this method and just folded it into the general expression emitters, now that they ended up mostly doing their work in a similar method designed around CastSpec."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java",
+    "comments": {
+     "totalCount": 4,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-22T00:18:19Z",
+       "body": "These 3 (or even 4) fields seem to be a low-level representation of a RelDataType value.\nIt's true that this layer should not depend on types from Rel, but maybe an abstraction packaging them together could be useful."
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T12:29:20Z",
+       "body": "Yeah..... I'm going to ask for your advice on this one.\n\nAnd what the breakdown would be.... I guess the bundle of new things \"returningType\", \"precision\", \"scale\", \"roundingMode\". Could be.... a CastItem or something?"
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T13:48:53Z",
+       "body": "What about BasicSqlTypeRtti?\n\nMaybe that's wrong actually, since it doesn't have precision or scale. And seems to combine CHAR and VARCHAR."
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T16:55:25Z",
+       "body": "Okay. I added a new type named CastSpec. I couldn't really find any existing patterns for naming, etc. So, we can rename this if ya'll don't like it. But the idea is there. It also contains the rounding mode. I'm not totally certain that belongs on CastSpec. It is something a cast needs to know, but it isn't variable per-cast. But, I guess, the semantics can be that CastSpec is what a cast needs, not what might appear in cast-like syntax."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "comments": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-22T00:23:34Z",
+       "body": "why truncate and not use the roundingMode?"
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T12:30:04Z",
+       "body": "This is probably a legit bug. I have to dig into it more."
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T16:55:41Z",
+       "body": "Correct. Did not need to do that."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "comments": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-22T00:23:46Z",
+       "body": "I am curious how you decide the roundingMode"
+      },
+      {
+       "author": {
+        "login": "wasabii"
+       },
+       "createdAt": "2026-09-22T01:35:24Z",
+       "body": "So my understanding is it should behave exactly like CAST does. And that grabs the rounding mode from the TypeSystem. So this should also grab the same. But, also, because the cast() method itself isn't really specifically for JSON_VALUE. It's a dynamic verion of the existing cast code generation. So, it should at least look the same. In case it gets used by more than JSON_VALUE in the future."
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-22T03:04:33Z",
+       "body": "This choice makes sense"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java",
+    "additions": 57,
+    "deletions": 14
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/CastSpec.java",
+    "additions": 139,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java",
+    "additions": 47,
+    "deletions": 14
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "additions": 164,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/util/BuiltInMethod.java",
+    "additions": 5,
+    "deletions": 2
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/runtime/SqlFunctionsCastTest.java",
+    "additions": 240,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "additions": 24,
+    "deletions": 3
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java",
+    "additions": 11,
+    "deletions": 4
+   },
+   {
+    "path": "site/_docs/reference.md",
+    "additions": 12,
+    "deletions": 1
+   },
+   {
+    "path": "testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java",
+    "additions": 250,
+    "deletions": 1
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-09-22T17:41:55Z",
+     "statusCheckRollup": {
+      "state": "FAILURE"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-7801": [
+   "title"
+  ]
+ }
+}

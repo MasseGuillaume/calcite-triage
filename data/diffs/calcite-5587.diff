@@ -1,0 +1,181 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 32fe1a813..8bf3e680f 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -4362,26 +4362,33 @@ public class SqlToRelConverter {
+     }
+     relBuilder.filter(variableSet, havingExpr);
+ 
+-    // implement the SELECT list
+-    relBuilder.project(projects.leftList(), projects.rightList())
+-        .rename(projects.rightList());
+-
+-    RelNode tmpProject = relBuilder.build();
+-
+-    // Check for correlation variables that may be used in the SELECT list
++    final RelNode input = relBuilder.build();
++
++    // Implement the SELECT list. Check for correlation variables that may be
++    // used in the SELECT list. The fields of these variables are the fields of
++    // "input". If the group keys are unique, RelBuilder does not create an
++    // Aggregate, and "input" may be a Project; use LogicalProject.create,
++    // because RelBuilder would merge the two Projects, and the variables would
++    // then refer to a different row.
+     final RelNode finalProject;
+-    final CorrelationUse correlationUse = getCorrelationUse(bb, tmpProject);
++    final CorrelationUse correlationUse =
++        getCorrelationUse(bb,
++            LogicalProject.create(input, ImmutableList.of(),
++                projects.leftList(), projects.rightList(), ImmutableSet.of()));
+     if (correlationUse != null) {
+       assert correlationUse.r instanceof Project;
+       // correlation variables have been normalized in correlationUse.r,
+       // we should use expressions in correlationUse.r
+       Project project1 = (Project) correlationUse.r;
+-      finalProject = relBuilder.push(tmpProject.getInput(0))
++      finalProject = relBuilder.push(input)
+           .project(project1.getProjects(), project1.getRowType().getFieldNames(), true,
+               ImmutableSet.of(correlationUse.id))
+           .build();
+     } else {
+-      finalProject = tmpProject;
++      finalProject = relBuilder.push(input)
++          .project(projects.leftList(), projects.rightList())
++          .rename(projects.rightList())
++          .build();
+     }
+ 
+     bb.setRoot(finalProject, false);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 8ffc876e6..9371fc2bf 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -5286,6 +5286,22 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).withDecorrelate(true).ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8090">[CALCITE-8090]
++   * Correlated sub-query in SELECT uses the wrong column when the GROUP BY keys
++   * are unique</a>. */
++  @Test void testCorrelatedSubQueryWithUniqueGroupKeys() {
++    final String sql = "with t(x, b) as (values (5, 10), (6, 20))\n"
++        + "select b, (select count(*) from emp where emp.deptno = t.b) as c\n"
++        + "from t group by b";
++    // By default, RelBuilder does not create an Aggregate if the keys are
++    // unique; the test fixture changes that.
++    sql(sql).withExpand(false).withDecorrelate(false)
++        .withConfig(c ->
++            c.addRelBuilderConfigTransform(b -> b.withAggregateUnique(false)))
++        .ok();
++  }
++
+   /**
+    * Test case for decorrelating sub-query that has aggregate with
+    * grouping sets.
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 442538ac4..082dcfd87 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -1350,6 +1350,25 @@ LogicalAggregate(group=[{}], EXPR$0=[MAX($0)])
+     LogicalJoin(condition=[=($7, $9)], joinType=[inner])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testCorrelatedSubQueryWithUniqueGroupKeys">
++    <Resource name="sql">
++      <![CDATA[with t(x, b) as (values (5, 10), (6, 20))
++select b, (select count(*) from emp where emp.deptno = t.b) as c
++from t group by b]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(variablesSet=[[$cor0]], B=[$0], C=[$SCALAR_QUERY({
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++  LogicalProject($f0=[0])
++    LogicalFilter(condition=[=($7, $cor0.B)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++})])
++  LogicalProject(B=[$1])
++    LogicalValues(tuples=[[{ 5, 10 }, { 6, 20 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index 869094ff3..0040edd25 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -12060,3 +12060,71 @@ select dname from dept as d where exists (
+ (1 row)
+ 
+ !ok
++
++# [CALCITE-8090] Correlated sub-query in SELECT uses the wrong column when the GROUP BY keys are unique
++# Result validated with DuckDB 2.0.1.
++with t(x, b) as (values (5, 10), (6, 20)),
++     u(b) as (values (10), (30))
++select b, (select count(*) from u where u.b = t.b) as c
++from t group by b;
+++----+---+
++| B  | C |
+++----+---+
++| 10 | 1 |
++| 20 | 0 |
+++----+---+
++(2 rows)
++
++!ok
++
++# Result validated with DuckDB 2.0.1.
++select deptno, loc,
++  (select count(*) from dept as d where d.loc = dept.loc) as c
++from dept group by deptno, loc
++order by deptno;
+++--------+----------+---+
++| DEPTNO | LOC      | C |
+++--------+----------+---+
++|     10 | NEW YORK | 1 |
++|     20 | DALLAS   | 1 |
++|     30 | CHICAGO  | 1 |
++|     40 | BOSTON   | 1 |
+++--------+----------+---+
++(4 rows)
++
++!ok
++
++# With an aggregate function, and a key that is an expression.
++# Result validated with DuckDB 2.0.1.
++select loc, deptno + 1 as d1, count(*) as n,
++  (select dname from dept as d where d.loc = dept.loc) as dname
++from dept group by loc, deptno + 1, deptno
++order by d1;
+++----------+----+---+------------+
++| LOC      | D1 | N | DNAME      |
+++----------+----+---+------------+
++| NEW YORK | 11 | 1 | ACCOUNTING |
++| DALLAS   | 21 | 1 | RESEARCH   |
++| CHICAGO  | 31 | 1 | SALES      |
++| BOSTON   | 41 | 1 | OPERATIONS |
+++----------+----+---+------------+
++(4 rows)
++
++!ok
++
++# With HAVING
++# Result validated with DuckDB 2.0.1.
++select loc, (select dname from dept as d where d.loc = dept.loc) as dname
++from dept group by loc, deptno
++having deptno in (select deptno from emp where emp.deptno = dept.deptno)
++order by dname;
+++----------+------------+
++| LOC      | DNAME      |
+++----------+------------+
++| NEW YORK | ACCOUNTING |
++| DALLAS   | RESEARCH   |
++| CHICAGO  | SALES      |
+++----------+------------+
++(3 rows)
++
++!ok

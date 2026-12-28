@@ -1,0 +1,391 @@
+diff --git a/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java b/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
+index 203e5fe72..815c02dcc 100644
+--- a/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
++++ b/geode/src/main/java/org/apache/calcite/adapter/geode/rel/GeodeFilter.java
+@@ -29,12 +29,16 @@ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.Util;
+ 
+ import java.util.ArrayList;
+ import java.util.Collections;
++import java.util.HashSet;
+ import java.util.List;
++import java.util.Set;
++import java.util.stream.Collectors;
+ 
+ import static org.apache.calcite.sql.type.SqlTypeName.BOOLEAN_TYPES;
+ import static org.apache.calcite.sql.type.SqlTypeName.CHAR;
+@@ -94,7 +98,7 @@ public class GeodeFilter extends Filter implements GeodeRel {
+      * @return String representation of the literal
+      */
+     private static String literalValue(RexLiteral literal) {
+-      Object value = literal.getValue2();
++      Object value = literal.getValue3();
+       StringBuilder buf = new StringBuilder();
+       buf.append(value);
+       return buf.toString();
+@@ -131,10 +135,45 @@ public class GeodeFilter extends Filter implements GeodeRel {
+       return Util.toString(predicates, "", " AND ", "");
+     }
+ 
++    private String getLeftNodeFieldNameForNode(RexNode node) {
++      final RexCall call = (RexCall) node;
++      final RexNode left = call.operands.get(0);
++      return getLeftNodeFieldName(left);
++    }
++
++    private List<RexNode> getLeftNodeDisjunctions(RexNode node, List<RexNode> disjunctions) {
++      List<RexNode> leftNodeDisjunctions = new ArrayList<>();
++      String leftNodeFieldName = getLeftNodeFieldNameForNode(node);
++
++      if (leftNodeFieldName != null) {
++        leftNodeDisjunctions = disjunctions.stream().filter(rexNode -> {
++          RexCall rexCall = (RexCall) rexNode;
++          RexNode rexCallLeft = rexCall.operands.get(0);
++          return leftNodeFieldName.equals(getLeftNodeFieldName(rexCallLeft));
++        }).collect(Collectors.toList());
++      }
++
++      return leftNodeDisjunctions;
++    }
++
+     private String translateOr(List<RexNode> disjunctions) {
+       List<String> predicates = new ArrayList<>();
++      List<String> inSetLeftFieldNameList = new ArrayList<>();
++
+       for (RexNode node : disjunctions) {
+-        if (RelOptUtil.conjunctions(node).size() > 1) {
++        final String leftNodeFieldName = getLeftNodeFieldNameForNode(node);
++        // If any one left node is processed with IN SET predicate
++        // all the nodes are already handled
++        if (inSetLeftFieldNameList.contains(leftNodeFieldName)) {
++          continue;
++        }
++
++        final List<RexNode> leftNodeDisjunctions = getLeftNodeDisjunctions(node, disjunctions);
++
++        if (useInSetQueryClause(leftNodeDisjunctions)) {
++          predicates.add(translateInSet(leftNodeDisjunctions));
++          inSetLeftFieldNameList.add(leftNodeFieldName);
++        } else if (RelOptUtil.conjunctions(node).size() > 1) {
+           predicates.add("(" + translateMatch(node) + ")");
+         } else {
+           predicates.add(translateMatch2(node));
+@@ -233,6 +272,85 @@ public class GeodeFilter extends Filter implements GeodeRel {
+       }
+       return name + " " + op + " " + valueString;
+     }
++
++    /**
++     *  Get the field name for the left node to use for IN SET query
++     */
++    private String getLeftNodeFieldName(RexNode left) {
++      switch (left.getKind()) {
++      case INPUT_REF:
++        final RexInputRef left1 = (RexInputRef) left;
++        return fieldNames.get(left1.getIndex());
++      case CAST:
++        // FIXME This will not work in all cases (for example, we ignore string encoding)
++        return getLeftNodeFieldName(((RexCall) left).operands.get(0));
++      case OTHER_FUNCTION:
++        return left.accept(new GeodeRules.RexToGeodeTranslator(this.fieldNames));
++      default:
++        return null;
++      }
++    }
++
++    /**
++     *  Check if we can use IN SET Query clause to improve query performance
++     */
++    private boolean useInSetQueryClause(List<RexNode> disjunctions) {
++      if (disjunctions.size() == 0) {
++        return false;
++      }
++
++      return disjunctions.stream().allMatch(node -> {
++        // IN SET query can only be used for EQUALS
++        if (node.getKind() != SqlKind.EQUALS) {
++          return false;
++        }
++
++        RexCall call = (RexCall) node;
++        final RexNode left = call.operands.get(0);
++        final RexNode right = call.operands.get(1);
++
++        // The right node should always be literal
++        if (right.getKind() != SqlKind.LITERAL) {
++          return false;
++        }
++
++        String name = getLeftNodeFieldName(left);
++        if (name == null) {
++          return false;
++        }
++
++        return true;
++      });
++    }
++
++    /**
++     * Creates OQL IN SET predicate string
++     */
++    private String translateInSet(List<RexNode> disjunctions) {
++      RexNode firstNode = disjunctions.get(0);
++      RexCall firstCall = (RexCall) firstNode;
++
++      final RexNode left = firstCall.operands.get(0);
++      String name = getLeftNodeFieldName(left);
++
++      Set<String> rightLiteralValueList = new HashSet<>();
++
++      disjunctions.forEach(node -> {
++        RexCall call = (RexCall) node;
++        RexLiteral rightLiteral = (RexLiteral) call.operands.get(1);
++
++        rightLiteralValueList.add(quoteCharLiteral(rightLiteral));
++      });
++
++      final StringBuilder stringBuilder = new StringBuilder();
++
++      stringBuilder.append(name);
++      stringBuilder.append(" IN SET(");
++      stringBuilder.append(String.join(", ", rightLiteralValueList));
++      stringBuilder.append(")");
++
++      return stringBuilder.toString();
++    }
+   }
+ }
+ 
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
+index 12cc34eff..0fdeeca48 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeBookstoreTest.java
+@@ -100,6 +100,9 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+ 
+   @Test
+   public void testWhereWithOr() {
++    String expecteQuery = "SELECT author AS author FROM /BookMaster "
++        + "WHERE itemNumber IN SET(123, 789)";
++
+     calciteAssert()
+         .query("select author from geode.BookMaster "
+             + "WHERE itemNumber = 123 OR itemNumber = 789")
+@@ -109,7 +112,8 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+             + "  GeodeProject(author=[$4])\n"
+             + "    GeodeFilter(condition=[OR(=(CAST($0):INTEGER, 123), "
+             + "=(CAST($0):INTEGER, 789))])\n"
+-            + "      GeodeTableScan(table=[[geode, BookMaster]])\n");
++            + "      GeodeTableScan(table=[[geode, BookMaster]])\n")
++        .queryContains(GeodeAssertions.query(expecteQuery));
+   }
+ 
+   @Test
+@@ -455,13 +459,16 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+ 
+ 
+   @Test
+-  public void testSqlDisjunciton() throws SQLException {
++  public void testSqlDisjunction() throws SQLException {
++    String expectedQuery = "SELECT author AS author FROM /BookMaster "
++        + "WHERE itemNumber IN SET(123, 789)";
+     calciteAssert().query("SELECT author FROM geode.BookMaster "
+-        + "WHERE itemNumber = 789 OR itemNumber = 123").runs();
++        + "WHERE itemNumber = 789 OR itemNumber = 123").runs()
++    .queryContains(GeodeAssertions.query(expectedQuery));
+   }
+ 
+   @Test
+-  public void testSqlConjunciton() throws SQLException {
++  public void testSqlConjunction() throws SQLException {
+     calciteAssert().query("SELECT author FROM geode.BookMaster "
+         + "WHERE itemNumber = 789 AND author = 'Jim Heavisides'").runs();
+   }
+@@ -478,6 +485,18 @@ public class GeodeBookstoreTest extends AbstractGeodeTest {
+     calciteAssert().query("select count(*) from geode.BookMaster").runs();
+   }
+ 
++  @Test
++  public void testInSetFilterWithNestedStringField() {
++    String expectedQuery = "SELECT primaryAddress.city AS city FROM /BookCustomer "
++        + "WHERE primaryAddress.city IN SET('Topeka', 'San Francisco')";
++
++    calciteAssert()
++        .query("SELECT primaryAddress['city'] AS city\n"
++            + "FROM geode.BookCustomer\n"
++            + "WHERE primaryAddress['city'] = 'Topeka' OR primaryAddress['city'] = 'San Francisco'\n")
++        .returnsCount(3)
++        .queryContains(GeodeAssertions.query(expectedQuery));
++  }
+ }
+ 
+ // End GeodeBookstoreTest.java
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+index 7f23957fa..9104b38f8 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+@@ -29,6 +29,8 @@ import org.junit.BeforeClass;
+ import org.junit.Ignore;
+ import org.junit.Test;
+ 
++import java.io.Reader;
++import java.io.StringReader;
+ import java.sql.Connection;
+ import java.sql.DriverManager;
+ import java.sql.SQLException;
+@@ -45,6 +47,25 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+     Cache cache = POLICY.cache();
+     Region<?, ?> region =  cache.<String, Object>createRegionFactory().create("zips");
+     new JsonLoader(region).loadClasspathResource("/zips-mini.json");
++    createTestRegion();
++  }
++
++  private static void createTestRegion() throws Exception {
++    Cache cache = POLICY.cache();
++    Region<?, ?> region =  cache.<String, Object>createRegionFactory().create("TestRegion");
++
++    final StringBuilder stringBuilder = new StringBuilder();
++    stringBuilder.append("{\"foo\": \"abc\", \"bar\": [123, 1.5899], \"baz\": true}");
++    stringBuilder.append("\n");
++    stringBuilder.append("{\"foo\": \"def\", \"bar\": [456, 9.675344], \"baz\": false}");
++    stringBuilder.append("\n");
++    stringBuilder.append("{\"foo\": \"ghi\", \"bar\": [789, 89.7899], \"baz\": true}");
++    stringBuilder.append("\n");
++    stringBuilder.append("{\"foo\": \"jkl\", \"bar\": [572, 8.9234], \"baz\": null}");
++    stringBuilder.append("\n");
++
++    final Reader reader = new StringReader(stringBuilder.toString());
++    new JsonLoader(region).load(reader);
+   }
+ 
+   private CalciteAssert.ConnectionFactory newConnectionFactory() {
+@@ -53,7 +74,7 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         final Connection connection = DriverManager.getConnection("jdbc:calcite:lex=JAVA");
+         final SchemaPlus root = connection.unwrap(CalciteConnection.class).getRootSchema();
+ 
+-        root.add("geode", new GeodeSchema(POLICY.cache(), Collections.singleton("zips")));
++        root.add("geode", new GeodeSchema(POLICY.cache(), Arrays.asList("zips", "TestRegion")));
+ 
+         // add calcite view programmatically
+         final String viewSql =  "select \"_id\" AS \"id\", \"city\", \"loc\", "
+@@ -186,6 +207,103 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+             + "      GeodeFilter(condition=[>(ITEM($2, 0), 0)])\n"
+             + "        GeodeTableScan(table=[[geode, zips]])\n");
+   }
++
++  @Test
++  public void testWhereWithOrForStringField() {
++    String expectedQuery = "SELECT state AS state FROM /zips "
++        + "WHERE state IN SET('RI', 'MA')";
++    calciteAssert()
++        .query("SELECT state as state "
++            + "FROM view WHERE state = 'MA' OR state = 'RI'")
++        .returnsCount(6)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrForNumericField() {
++    calciteAssert()
++        .query("SELECT pop as pop "
++            + "FROM view WHERE pop = 34035 OR pop = 40173")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query("SELECT pop AS pop FROM /zips WHERE pop IN SET(40173, 34035)"));
++  }
++
++  @Test
++  public void testWhereWithOrForNestedNumericField() {
++    String expectedQuery = "SELECT loc[1] AS lan FROM /zips "
++        + "WHERE loc[1] IN SET(44.098538, 43.218525)";
++
++    calciteAssert()
++        .query("SELECT loc[1] as lan "
++            + "FROM view WHERE loc[1] = 43.218525 OR loc[1] = 44.098538")
++        .returnsCount(2)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrForLargeValueList() {
++    String stateListPredicate = "state = 'IL' OR state = 'UT' OR state = 'NJ' OR state = 'AL' "
++        + "OR state = 'TN' OR state = 'OH' OR state = 'MD' OR state = 'CT' OR state = 'PA' "
++        + "OR state = 'SC' OR state = 'VA' OR state = 'ID' OR state = 'NV' OR state = 'MT' "
++        + "OR state = 'WY' OR state = 'MI' OR state = 'ME' OR state = 'KY' OR state = 'NC' "
++        + "OR state = 'MA' OR state = 'SD' OR state = 'IA' OR state = 'AZ' OR state = 'GA' "
++        + "OR state = 'CA' OR state = 'DC' OR state = 'MN' OR state = 'IN' OR state = 'WV' "
++        + "OR state = 'FL' OR state = 'VT' OR state = 'NH' OR state = 'ND' OR state = 'AR' "
++        + "OR state = 'WI' OR state = 'WA' OR state = 'TX' OR state = 'OR' OR state = 'MO' "
++        + "OR state = 'NM' OR state = 'KS' OR state = 'OK' OR state = 'AK' OR state = 'CO' "
++        + "OR state = 'RI' OR state = 'NE' OR state = 'LA' OR state = 'NY' OR state = 'MS' "
++        + "OR state = 'DE' OR state = 'HI'";
++
++    String stateListStr = "'WA', 'FL', 'IN', 'MN', 'TX', 'OR', 'CA', 'DC', 'GA', 'AZ', "
++        + "'MI', 'NC', 'ME', 'IA', 'AR', 'WI', 'MA', 'AK', 'CO', 'NY', 'MS', 'KS', 'MO', "
++        + "'DE', 'HI', 'VT', 'WV', 'NH', 'ND', 'SC', 'VA', 'AL', 'NV', 'MT', 'IL', 'NM', 'OK', "
++        + "'LA', 'RI', 'NE', 'CT', 'PA', 'KY', 'WY', 'UT', 'TN', 'OH', 'NJ', 'ID', 'MD', 'SD'";
++
++    String queryToBeExecuted = "SELECT state as state FROM view WHERE " + stateListPredicate;
++
++    String expectedQuery = "SELECT state AS state FROM /zips WHERE state "
++        + "IN SET(" + stateListStr + ")";
++
++    calciteAssert()
++        .query(queryToBeExecuted)
++        .returnsCount(149)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithOrForBooleanField() {
++    String expectedQuery = "SELECT foo AS foo FROM /TestRegion "
++        + "WHERE baz IN SET(true, false)";
++
++    calciteAssert()
++        .query("SELECT foo as foo "
++            + "FROM geode.TestRegion WHERE baz = true OR baz = false")
++        .returnsCount(3)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
++
++  @Test
++  public void testWhereWithMultipleOr() {
++    String queryToBeExecuted = "SELECT foo as foo "
++        + "FROM geode.TestRegion WHERE (foo = 'abc' OR foo = 'def') OR "
++        + "(bar[0] = 789 OR bar[0] = 572) OR (bar[1] = 1.5899 AND bar[1] = 0.5234) OR "
++        + "(baz = false OR baz = null)";
++
++    String expectedQuery = "SELECT foo AS foo FROM /TestRegion WHERE foo "
++        + "IN SET('def', 'abc') OR bar[0] IN SET(572, 789) OR "
++        + "(bar[1] = 1.5899 AND bar[1] = 0.5234) OR baz IN SET(null, false)";
++
++    calciteAssert()
++        .query(queryToBeExecuted)
++        .returnsCount(4)
++        .queryContains(
++            GeodeAssertions.query(expectedQuery));
++  }
+ }
+ 
+ // End GeodeZipsTest.java
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
+index ea74b4846..d71408dd0 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/JsonLoader.java
+@@ -48,7 +48,7 @@ class JsonLoader {
+     this.mapper = new ObjectMapper();
+   }
+ 
+-  private void load(Reader reader) throws IOException {
++  void load(Reader reader) throws IOException {
+     Objects.requireNonNull(reader, "reader");
+     try (BufferedReader br = new BufferedReader(reader)) {
+       int key = 0;

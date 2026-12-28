@@ -1,0 +1,207 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
+index 8e25a8e45..6940b0b1a 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
+@@ -28,12 +28,13 @@ import org.apache.calcite.util.trace.CalciteTrace;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.slf4j.Logger;
+ 
++import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collection;
++import java.util.Deque;
+ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Set;
+-import java.util.Stack;
+ import java.util.function.Predicate;
+ 
+ import static java.util.Objects.requireNonNull;
+@@ -47,7 +48,6 @@ import static java.util.Objects.requireNonNull;
+  * A Task is a piece of work to be executed, it may apply some rules
+  * or schedule other tasks.
+  */
+-@SuppressWarnings("JdkObsolete")
+ class TopDownRuleDriver implements RuleDriver {
+ 
+   private static final Logger LOGGER = CalciteTrace.getPlannerTaskTracer();
+@@ -62,7 +62,7 @@ class TopDownRuleDriver implements RuleDriver {
+   /**
+    * All tasks waiting for execution.
+    */
+-  private final Stack<Task> tasks = new Stack<>(); // TODO: replace with Deque
++  private final Deque<Task> tasks = new ArrayDeque<>();
+ 
+   /**
+    * A task that is currently applying and may generate new RelNode.
+@@ -350,7 +350,7 @@ class TopDownRuleDriver implements RuleDriver {
+       for (RelNode rel : physicals) {
+         Task task = getOptimizeInputTask(rel, group);
+         if (task != null) {
+-          tasks.add(task);
++          tasks.push(task);
+         }
+       }
+     }
+@@ -602,7 +602,7 @@ class TopDownRuleDriver implements RuleDriver {
+                     requireNonNull(group.getTraitSet().getConvention(),
+                         () -> "convention for " + group))));
+     if (match != null) {
+-      tasks.add(new ApplyRule(match, group, false));
++      tasks.push(new ApplyRule(match, group, false));
+     }
+     return null;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 7d579d184..96fe5a1e4 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -1283,10 +1283,14 @@ public abstract class SqlImplementor {
+ 
+     /** Converts a call to an aggregate function to an expression. */
+     public SqlNode toSql(AggregateCall aggCall) {
+-      return toSql(aggCall.getAggregation(), aggCall.isDistinct(),
++      SqlNode node = toSql(aggCall.getAggregation(), aggCall.isDistinct(),
+           Util.transform(aggCall.rexList, e -> toSql(null, e)),
+           Util.transform(aggCall.getArgList(), this::field),
+           aggCall.filterArg, aggCall.collation, aggCall.isApproximate());
++      if (aggCall.getAggregation().getName().equals("GROUPING_ID")) {
++        node = dialect.rewriteGroupingIdExpr(node);
++      }
++      return node;
+     }
+ 
+     /** Converts a call to an aggregate function, with a given list of operands,
+diff --git a/core/src/main/java/org/apache/calcite/runtime/Pattern.java b/core/src/main/java/org/apache/calcite/runtime/Pattern.java
+index 6fb331d80..dfeaac363 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/Pattern.java
++++ b/core/src/main/java/org/apache/calcite/runtime/Pattern.java
+@@ -18,7 +18,8 @@ package org.apache.calcite.runtime;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
+-import java.util.Stack;
++import java.util.ArrayDeque;
++import java.util.Deque;
+ import java.util.stream.Collectors;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+@@ -68,9 +69,8 @@ public interface Pattern {
+   }
+ 
+   /** Builds a pattern expression. */
+-  @SuppressWarnings("JdkObsolete")
+   class PatternBuilder {
+-    final Stack<Pattern> stack = new Stack<>(); // TODO: replace with Deque
++    final Deque<Pattern> stack = new ArrayDeque<>();
+ 
+     private PatternBuilder() {}
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index 869976f0d..29c472be9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -920,6 +920,17 @@ public class SqlDialect {
+     return aggCall;
+   }
+ 
++  /**
++   * Rewrites GROUPING_ID(...) to GROUPING(...) for dialects that do not
++   * support GROUPING_ID (e.g. PostgreSQL, Presto).
++   *
++   * <p>The default implementation returns the call unchanged. Dialects that
++   * need the rewrite should override this method.
++   */
++  public SqlNode rewriteGroupingIdExpr(SqlNode aggCall) {
++    return aggCall;
++  }
++
+   /**
+    * Helper for rewrites of MAX/MIN.
+    * Some dialects (e.g. Postgres and Redshift), rewrite as
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+index 19342fa40..2921330f7 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+@@ -229,6 +229,13 @@ public class PostgresqlSqlDialect extends SqlDialect {
+     return rewriteMaxMin(aggCall, relDataType);
+   }
+ 
++  @Override public SqlNode rewriteGroupingIdExpr(SqlNode aggCall) {
++    // PostgreSQL does not support GROUPING_ID; rewrite to GROUPING.
++    final SqlCall call = (SqlCall) aggCall;
++    return SqlStdOperatorTable.GROUPING.createCall(
++        call.getParserPosition(), call.getOperandList());
++  }
++
+   @Override public boolean supportsGroupByLiteral() {
+     return false;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PrestoSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/PrestoSqlDialect.java
+index 1d8479aa5..b02402ac0 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/PrestoSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PrestoSqlDialect.java
+@@ -175,6 +175,13 @@ public class PrestoSqlDialect extends SqlDialect {
+     return true;
+   }
+ 
++  @Override public SqlNode rewriteGroupingIdExpr(SqlNode aggCall) {
++    // Presto does not support GROUPING_ID; rewrite to GROUPING.
++    final SqlCall call = (SqlCall) aggCall;
++    return SqlStdOperatorTable.GROUPING.createCall(
++        call.getParserPosition(), call.getOperandList());
++  }
++
+   @Override public CalendarPolicy getCalendarPolicy() {
+     return CalendarPolicy.SHIFT;
+   }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 4e2825bb3..cc77c6436 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -1032,6 +1032,45 @@ class RelToSqlConverterTest {
+     relFn(relFn).ok(expectedSql);
+   }
+ 
++  @Test void testGroupingIdRewriteInPostgresql() {
++    final Function<RelBuilder, RelNode> relFn = b -> b
++        .scan("EMP")
++        .aggregate(b.groupKey(6, 7),
++            b.aggregateCall(SqlStdOperatorTable.GROUPING_ID,
++                b.field("DEPTNO")).as("g"))
++        .build();
++    final String expectedPostgresql = "SELECT \"COMM\", \"DEPTNO\", GROUPING(\"DEPTNO\") AS \"g\"\n"
++        + "FROM \"scott\".\"EMP\"\n"
++        + "GROUP BY \"COMM\", \"DEPTNO\"";
++    relFn(relFn).withPostgresql().ok(expectedPostgresql);
++  }
++
++  @Test void testGroupingIdRewriteInPresto() {
++    final Function<RelBuilder, RelNode> relFn = b -> b
++        .scan("EMP")
++        .aggregate(b.groupKey(6, 7),
++            b.aggregateCall(SqlStdOperatorTable.GROUPING_ID,
++                b.field("DEPTNO")).as("g"))
++        .build();
++    final String expectedPresto = "SELECT \"COMM\", \"DEPTNO\", GROUPING(\"DEPTNO\") AS \"g\"\n"
++        + "FROM \"scott\".\"EMP\"\n"
++        + "GROUP BY \"COMM\", \"DEPTNO\"";
++    relFn(relFn).withPresto().ok(expectedPresto);
++  }
++
++  @Test void testGroupingIdNotRewrittenInDefault() {
++    final Function<RelBuilder, RelNode> relFn = b -> b
++        .scan("EMP")
++        .aggregate(b.groupKey(6, 7),
++            b.aggregateCall(SqlStdOperatorTable.GROUPING_ID,
++                b.field("DEPTNO")).as("g"))
++        .build();
++    final String expectedSql = "SELECT \"COMM\", \"DEPTNO\", GROUPING_ID(\"DEPTNO\") AS \"g\"\n"
++        + "FROM \"scott\".\"EMP\"\n"
++        + "GROUP BY \"COMM\", \"DEPTNO\"";
++    relFn(relFn).ok(expectedSql);
++  }
++
+   /** As {@link #testGroupSuperset()},
+    * but HAVING has one standalone condition. */
+   @Test void testGroupSuperset2() {

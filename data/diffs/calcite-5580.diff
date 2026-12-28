@@ -1,0 +1,343 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+index d390d8031..72eeb9698 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+@@ -754,6 +754,11 @@ public class RelJson {
+         case MINUS:
+         case CAST:
+         case SAFE_CAST:
++        case ARRAY_VALUE_CONSTRUCTOR:
++        case MAP_VALUE_CONSTRUCTOR:
++        case MULTISET_VALUE_CONSTRUCTOR:
++          // The type cannot always be derived from the operands. For example,
++          // an empty ARRAY has no operands.
+           map.put("type", toJson(node.getType()));
+           break;
+         default:
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index b2253c6f1..7ce3be848 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -2346,7 +2346,8 @@ public class RexBuilder {
+         operands.add(
+             makeLiteral(entry.getValue(), mapType.getValueType(), allowCast));
+       }
+-      return makeCall(SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR, operands);
++      return makeValueConstructor(type,
++          SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR, operands);
+     case ARRAY:
+       final ArraySqlType arrayType = (ArraySqlType) type;
+       @SuppressWarnings("unchecked")
+@@ -2356,7 +2357,8 @@ public class RexBuilder {
+         operands.add(
+             makeLiteral(entry, arrayType.getComponentType(), allowCast));
+       }
+-      return makeCall(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands);
++      return makeValueConstructor(type,
++          SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, operands);
+     case MULTISET:
+       final MultisetSqlType multisetType = (MultisetSqlType) type;
+       operands = new ArrayList<>();
+@@ -2367,7 +2369,8 @@ public class RexBuilder {
+         operands.add(e);
+       }
+       if (allowCast) {
+-        return makeCall(SqlStdOperatorTable.MULTISET_VALUE, operands);
++        return makeValueConstructor(type, SqlStdOperatorTable.MULTISET_VALUE,
++            operands);
+       } else {
+         return new RexLiteral((Comparable) FlatLists.of(operands), type,
+             sqlTypeName);
+@@ -2404,6 +2407,17 @@ public class RexBuilder {
+     }
+   }
+ 
++  /** Creates a call to the constructor of an ARRAY, MAP or MULTISET value.
++   *
++   * <p>The type of the call is derived from the operands. If there are no
++   * operands to derive it from, it is {@code type}. */
++  private RexNode makeValueConstructor(RelDataType type, SqlOperator op,
++      List<RexNode> operands) {
++    return operands.isEmpty()
++        ? makeCall(type, op, operands)
++        : makeCall(op, operands);
++  }
++
+   /**
+    * Creates a lambda expression.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/rel/externalize/RelJsonTest.java b/core/src/test/java/org/apache/calcite/rel/externalize/RelJsonTest.java
+index cffdd911d..8af4f708b 100644
+--- a/core/src/test/java/org/apache/calcite/rel/externalize/RelJsonTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/externalize/RelJsonTest.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
++import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.schema.SchemaPlus;
+@@ -37,9 +38,11 @@ import org.apache.calcite.schema.impl.AbstractTable;
+ import org.apache.calcite.sql.SqlExplainFormat;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.fun.SqlLibrary;
+ import org.apache.calcite.sql.fun.SqlLibraryOperatorTableFactory;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
+@@ -56,10 +59,13 @@ import org.apache.calcite.tools.ValidationException;
+ import org.apache.calcite.util.JsonBuilder;
+ 
+ import com.fasterxml.jackson.databind.ObjectMapper;
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
+ 
+ import org.junit.jupiter.api.Test;
+ 
+ import java.io.IOException;
++import java.math.BigDecimal;
+ import java.util.Arrays;
+ import java.util.EnumSet;
+ import java.util.List;
+@@ -316,6 +322,100 @@ public class RelJsonTest {
+     assertThat(plan, containsString("\"NAME\""));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8079">[CALCITE-8079]
++   * RexBuilder.makeLiteral throws for an empty ARRAY, MAP or MULTISET</a>.
++   * The type cannot always be derived from the operands when the collection is
++   * read back: there may be none, or the derived type may be different. */
++  @Test void testCollectionType() {
++    Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
++      final RexBuilder rexBuilder = cluster.getRexBuilder();
++      final RelDataTypeFactory typeFactory = cluster.getTypeFactory();
++      final RelDataType intType =
++          typeFactory.createSqlType(SqlTypeName.INTEGER);
++      final RelDataType varcharType =
++          typeFactory.createTypeWithNullability(
++              typeFactory.createSqlType(SqlTypeName.VARCHAR, 20), true);
++      final RelDataType arrayType =
++          typeFactory.createArrayType(varcharType, -1);
++      final RelDataType nullableIntType =
++          typeFactory.createTypeWithNullability(intType, true);
++      final RexNode one = rexBuilder.makeExactLiteral(BigDecimal.ONE);
++      for (RexNode node
++          : ImmutableList.of(
++              rexBuilder.makeLiteral(ImmutableList.of(), arrayType, true),
++              rexBuilder.makeLiteral(ImmutableMap.of(),
++                  typeFactory.createMapType(intType, arrayType), true),
++              rexBuilder.makeLiteral(ImmutableList.of(),
++                  typeFactory.createMultisetType(arrayType, -1), true),
++              // The derived types have NOT NULL elements
++              rexBuilder.makeCall(
++                  typeFactory.createArrayType(nullableIntType, -1),
++                  SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
++                  ImmutableList.of(one)),
++              rexBuilder.makeCall(
++                  typeFactory.createMapType(intType, nullableIntType),
++                  SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR,
++                  ImmutableList.of(one, one)),
++              rexBuilder.makeCall(
++                  typeFactory.createMultisetType(nullableIntType, -1),
++                  SqlStdOperatorTable.MULTISET_VALUE,
++                  ImmutableList.of(one)))) {
++        final JsonBuilder jsonBuilder = new JsonBuilder();
++        final RelJson relJson = RelJson.create().withJsonBuilder(jsonBuilder);
++        final String json = jsonBuilder.toJsonString(relJson.toJson(node));
++        try {
++          assertThat(json, RelJsonReader.readRex(cluster, json), is(node));
++        } catch (IOException e) {
++          throw new RuntimeException(e);
++        }
++      }
++      return null;
++    });
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8079">[CALCITE-8079]
++   * RexBuilder.makeLiteral throws for an empty ARRAY, MAP or MULTISET</a>.
++   * Previous versions did not write the type of a collection. If it is missing,
++   * it is derived from the operands. */
++  @Test void testCollectionWithoutType() {
++    final String operand = "{\n"
++        + "      \"literal\": 1,\n"
++        + "      \"type\": {\n"
++        + "        \"type\": \"INTEGER\",\n"
++        + "        \"nullable\": false\n"
++        + "      }\n"
++        + "    }";
++    Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
++      final RexBuilder rexBuilder = cluster.getRexBuilder();
++      final RexNode one = rexBuilder.makeExactLiteral(BigDecimal.ONE);
++      for (SqlOperator op
++          : ImmutableList.of(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR,
++              SqlStdOperatorTable.MAP_VALUE_CONSTRUCTOR,
++              SqlStdOperatorTable.MULTISET_VALUE)) {
++        final String json = "{\n"
++            + "  \"op\": {\n"
++            + "    \"name\": \"" + op.getName() + "\",\n"
++            + "    \"kind\": \"" + op.getKind() + "\",\n"
++            + "    \"syntax\": \"SPECIAL\"\n"
++            + "  },\n"
++            + "  \"operands\": [\n"
++            + "    " + operand + ",\n"
++            + "    " + operand + "\n"
++            + "  ]\n"
++            + "}";
++        try {
++          assertThat(json, RelJsonReader.readRex(cluster, json),
++              is(rexBuilder.makeCall(op, one, one)));
++        } catch (IOException e) {
++          throw new RuntimeException(e);
++        }
++      }
++      return null;
++    });
++  }
++
+   /** Returns the {@link TableScan} of this plan. */
+   private static TableScan tableScan(RelNode rel) {
+     if (rel instanceof TableScan) {
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+index fc6322359..06f622fe6 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+@@ -1275,6 +1275,96 @@ class RexBuilderTest {
+     assertThat(rexBuilder.makeZeroRexNode(type), is(equalTo(expected)));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8079">[CALCITE-8079]
++   * RexBuilder.makeLiteral throws for an empty ARRAY, MAP or MULTISET</a>. */
++  @Test void testMakeLiteralForEmptyCollection() {
++    final RelDataTypeFactory typeFactory =
++        new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RexBuilder builder = new RexBuilder(typeFactory);
++    final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
++    final RelDataType nullableIntType =
++        typeFactory.createTypeWithNullability(intType, true);
++    for (RelDataType type : ImmutableList.of(intType, nullableIntType)) {
++      checkEmptyCollection(builder, ImmutableList.of(),
++          typeFactory.createArrayType(type, -1), "ARRAY()");
++      checkEmptyCollection(builder, ImmutableMap.of(),
++          typeFactory.createMapType(type, type), "MAP()");
++      checkEmptyCollection(builder, ImmutableList.of(),
++          typeFactory.createMultisetType(type, -1), "MULTISET()");
++    }
++
++    // If there are elements, the type is still derived from them
++    final RexNode array =
++        builder.makeLiteral(ImmutableList.of(1),
++            typeFactory.createArrayType(nullableIntType, -1), false);
++    assertThat(array.getType().getFullTypeString(),
++        is("INTEGER NOT NULL ARRAY NOT NULL"));
++  }
++
++  private static void checkEmptyCollection(RexBuilder builder, Object value,
++      RelDataType type, String expected) {
++    final RexNode literal = builder.makeLiteral(value, type, true);
++    assertThat(literal, hasToString(expected));
++    assertThat(literal.getType(), is(type));
++
++    final RelDataType nullableType =
++        builder.getTypeFactory().createTypeWithNullability(type, true);
++    final RexNode nullableLiteral =
++        builder.makeLiteral(value, nullableType, true);
++    assertThat(nullableLiteral,
++        hasToString("CAST(" + expected + "):"
++            + nullableType.getFullTypeString()));
++    assertThat(nullableLiteral.getType(), is(nullableType));
++
++    // Without a cast, the type of the literal is not nullable
++    assertThat(builder.makeLiteral(value, type, false).getType(), is(type));
++    assertThat(builder.makeLiteral(value, nullableType, false).getType(),
++        is(type));
++  }
++
++  /** As {@link #testMakeLiteralForEmptyCollection()}, but the empty
++   * collections are inside another ARRAY, MAP, MULTISET or ROW. */
++  @Test void testMakeLiteralForNestedEmptyCollection() {
++    final RelDataTypeFactory typeFactory =
++        new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RexBuilder builder = new RexBuilder(typeFactory);
++    final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
++    final RelDataType arrayType = typeFactory.createArrayType(intType, -1);
++    final RelDataType mapType = typeFactory.createMapType(intType, arrayType);
++    final List<Object> empty = ImmutableList.of();
++    final List<Object> one = ImmutableList.of(1);
++
++    final RelDataType arrayArrayType =
++        typeFactory.createArrayType(arrayType, -1);
++    final RexNode array =
++        builder.makeLiteral(ImmutableList.of(empty, one), arrayArrayType, true);
++    assertThat(array, hasToString("ARRAY(ARRAY(), ARRAY(1))"));
++    assertThat(array.getType(), is(arrayArrayType));
++
++    final RexNode map =
++        builder.makeLiteral(ImmutableMap.of(1, empty, 2, one), mapType, true);
++    assertThat(map, hasToString("MAP(1, ARRAY(), 2, ARRAY(1))"));
++    assertThat(map.getType(), is(mapType));
++
++    final RelDataType multisetType =
++        typeFactory.createMultisetType(arrayType, -1);
++    final RexNode multiset =
++        builder.makeLiteral(ImmutableList.of(empty, one), multisetType, true);
++    assertThat(multiset, hasToString("MULTISET(ARRAY(), ARRAY(1))"));
++    assertThat(multiset.getType(), is(multisetType));
++
++    final RelDataType rowType = typeFactory.builder()
++        .add("a", arrayType)
++        .add("m", mapType)
++        .build();
++    final RexNode row =
++        builder.makeLiteral(ImmutableList.of(empty, ImmutableMap.of()),
++            rowType, true);
++    assertThat(row, hasToString("ROW(ARRAY(), MAP())"));
++    assertThat(row.getType(), is(rowType));
++  }
++
+   @Test void testCreateCoalesce() {
+     RelDataTypeFactory typeFactory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+     RexBuilder b = new RexBuilder(typeFactory);
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java b/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
+index 5c36a133d..039ad437c 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
+@@ -663,4 +663,30 @@ class RexExecutorTest {
+       assertThat(reducedValues.get(0), instanceOf(RexCall.class));
+     });
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8079">[CALCITE-8079]
++   * RexBuilder.makeLiteral throws for an empty ARRAY, MAP or MULTISET</a>.
++   * An expression that evaluates to an empty array prevented the reduction of
++   * all expressions. */
++  @Test void testReduceToEmptyArray() {
++    check((rexBuilder, executor) -> {
++      final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
++      final RelDataType integer =
++          typeFactory.createSqlType(SqlTypeName.INTEGER);
++      final RelDataType arrayType = typeFactory.createArrayType(integer, -1);
++      final RexNode one = rexBuilder.makeLiteral(1, integer, true);
++      final RexNode array =
++          rexBuilder.makeLiteral(ImmutableList.of(1), arrayType, true);
++      final RexNode remove =
++          rexBuilder.makeCall(SqlLibraryOperators.ARRAY_REMOVE, array, one);
++      final RexNode plus =
++          rexBuilder.makeCall(SqlStdOperatorTable.PLUS, one, one);
++      final List<RexNode> reducedValues = new ArrayList<>();
++      executor.reduce(rexBuilder, ImmutableList.of(remove, plus),
++          reducedValues);
++      assertThat(reducedValues, hasToString("[ARRAY(), 2]"));
++      assertThat(reducedValues.get(0).getType(), is(remove.getType()));
++    });
++  }
+ }

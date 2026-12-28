@@ -1,0 +1,220 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java
+index 52b1bbe64..19890679e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdColumnUniqueness.java
+@@ -85,6 +85,9 @@ public class RelMdColumnUniqueness
+   static final Set<SqlKind> PASSTHROUGH_AGGREGATIONS =
+       ImmutableSet.of(SqlKind.MIN, SqlKind.MAX, SqlKind.ANY_VALUE);
+ 
++  private static final Pair<ImmutableBitSet, ImmutableBitSet> NO_NULL_MATCHES =
++      Pair.of(ImmutableBitSet.of(), ImmutableBitSet.of());
++
+   //~ Constructors -----------------------------------------------------------
+ 
+   private RelMdColumnUniqueness() {}
+@@ -317,6 +320,9 @@ public class RelMdColumnUniqueness
+     }
+ 
+     final JoinInfo joinInfo = rel.analyzeCondition();
++    final Pair<ImmutableBitSet, ImmutableBitSet> nullMatches =
++        getNullMatchingKeys(rel, joinInfo, ignoreNulls);
++    final boolean ignoreKeyNulls = ignoreNulls && nullMatches.left.isEmpty();
+     if (rel.getJoinType() == JoinRelType.INNER) {
+       // Joining with a singleton constrains the keys on the other table
+       final Double rightMaxRowCount = mq.getMaxRowCount(right);
+@@ -352,13 +358,7 @@ public class RelMdColumnUniqueness
+         return null;
+       }
+       if (leftUnique) {
+-        Boolean joinRightKeyUnique = mq.areColumnsUnique(right, joinInfo.rightSet(), ignoreNulls);
+-        if (joinRightKeyUnique == null) {
+-          return null;
+-        }
+-        if (joinRightKeyUnique) {
+-          return true;
+-        }
++        return mq.areColumnsUnique(right, joinInfo.rightSet(), ignoreKeyNulls);
+       }
+     }
+     // Similarly, if the columns originate from the right input
+@@ -370,19 +370,51 @@ public class RelMdColumnUniqueness
+         return null;
+       }
+       if (rightUnique) {
+-        Boolean joinLeftKeyUnique = mq.areColumnsUnique(left, joinInfo.leftSet(), ignoreNulls);
+-        if (joinLeftKeyUnique == null) {
+-          return null;
+-        }
+-        if (joinLeftKeyUnique) {
+-          return true;
+-        }
++        return mq.areColumnsUnique(left, joinInfo.leftSet(), ignoreKeyNulls);
+       }
+     }
+ 
+     return false;
+   }
+ 
++  /** Returns the join keys that may match nulls, in each input's ordinals.
++   * Only needed when the output uniqueness check ignores nulls. */
++  static Pair<ImmutableBitSet, ImmutableBitSet> getNullMatchingKeys(Join rel,
++      JoinInfo joinInfo, boolean ignoreNulls) {
++    if (!ignoreNulls || !joinInfo.nullExclusionFlags.contains(false)) {
++      return NO_NULL_MATCHES;
++    }
++    final ImmutableBitSet.Builder left = joinInfo.leftSet().rebuild();
++    final ImmutableBitSet.Builder right = joinInfo.rightSet().rebuild();
++    // The sets track which join keys can still be null in a match.
++    // '=' rejects nulls. IS NOT DISTINCT FROM can match a null only with
++    // another null, so if either key is known to be non-null, remove both.
++    //
++    // A later comparison can constrain an earlier one. For example, in
++    // l.a IS NOT DISTINCT FROM r.b AND l.a = r.c, the first pass removes
++    // l.a and r.c. The next pass removes r.b.
++    //
++    // Each pass can only remove keys. If the sum of the two cardinalities
++    // stays the same, neither set has changed and another pass would
++    // remove nothing.
++    int count;
++    do {
++      count = left.cardinality() + right.cardinality();
++      for (int i = 0; i < joinInfo.leftKeys.size(); i++) {
++        final int leftKey = joinInfo.leftKeys.get(i);
++        final int rightKey = joinInfo.rightKeys.get(i);
++        if (joinInfo.nullExclusionFlags.get(i)
++            || !rel.getLeft().fieldIsNullable(leftKey)
++            || !rel.getRight().fieldIsNullable(rightKey)
++            || !left.get(leftKey) || !right.get(rightKey)) {
++          left.clear(leftKey);
++          right.clear(rightKey);
++        }
++      }
++    } while (count != left.cardinality() + right.cardinality());
++    return Pair.of(left.build(), right.build());
++  }
++
+   /** Returns whether two input keys can form a key of a full join.
+    * Unmatched rows from opposite sides can both have an all-null key
+    * unless some key column is non-nullable before the join.
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java
+index de8962e93..e8b832ede 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUniqueKeys.java
+@@ -42,6 +42,7 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.ImmutableIntList;
++import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -64,6 +65,7 @@ import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.PASSTHROUGH_
+ import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.canCombineFullJoinKeys;
+ import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.canPassThroughKey;
+ import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.getConstantColumnSet;
++import static org.apache.calcite.rel.metadata.RelMdColumnUniqueness.getNullMatchingKeys;
+ 
+ /**
+  * RelMdUniqueKeys supplies a default implementation of
+@@ -263,21 +265,15 @@ public class RelMdUniqueKeys
+ 
+     // locate the columns that participate in equijoins
+     final JoinInfo joinInfo = rel.analyzeCondition();
+-
+-    // determine if either or both the LHS and RHS are unique on the
+-    // equijoin columns
+-    final Boolean leftUnique =
+-        mq.areColumnsUnique(left, joinInfo.leftSet(), ignoreNulls);
+-    final Boolean rightUnique =
+-        mq.areColumnsUnique(right, joinInfo.rightSet(), ignoreNulls);
++    final Pair<ImmutableBitSet, ImmutableBitSet> nullMatches =
++        getNullMatchingKeys(rel, joinInfo, ignoreNulls);
++    final boolean ignoreKeyNulls = ignoreNulls && nullMatches.left.isEmpty();
+ 
+     // if the right hand side is unique on its equijoin columns, then we can
+     // add the unique keys from left if the left hand side is not null
+     // generating
+-    if ((rightUnique != null)
+-        && rightUnique
+-        && (leftSet != null)
+-        && !rel.getJoinType().generatesNullsOnLeft()) {
++    if (leftSet != null && !rel.getJoinType().generatesNullsOnLeft()
++        && Boolean.TRUE.equals(mq.areColumnsUnique(right, joinInfo.rightSet(), ignoreKeyNulls))) {
+       // For unmatched rows, the join column can differ from the constant in the other input.
+       ImmutableBitSet leftConstants = rel.getJoinType().isOuterJoin()
+           ? ImmutableBitSet.of()
+@@ -288,10 +284,8 @@ public class RelMdUniqueKeys
+     }
+ 
+     // same as above except left and right are reversed
+-    if ((leftUnique != null)
+-        && leftUnique
+-        && !rightSet.isEmpty()
+-        && !rel.getJoinType().generatesNullsOnRight()) {
++    if (!rightSet.isEmpty() && !rel.getJoinType().generatesNullsOnRight()
++        && Boolean.TRUE.equals(mq.areColumnsUnique(left, joinInfo.leftSet(), ignoreKeyNulls))) {
+       // rightSet uses join output positions, where the left input columns come first.
+       ImmutableBitSet rightConstants = rel.getJoinType().isOuterJoin()
+           ? ImmutableBitSet.of()
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 7658c9194..256ad8a3f 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -2281,6 +2281,29 @@ public class RelMetadataTest {
+         .assertThatAreColumnsUnique(bitSetOf(0, 1), is(true));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8077">[CALCITE-8077]
++   * RelMdColumnUniqueness can incorrectly infer uniqueness for null-safe joins</a>. */
++  @Test void testNullSafeJoinKeys() {
++    sql("select v.id from (select k from (values (null), (1)) t(k) group by rollup(k)) g\n"
++        + "right join (values (1, null), (2, 1)) v(id, k) on g.k is not distinct from v.k")
++        .assertRowsUnique(true, nullValue(Boolean.class), "Two null keys match id 1")
++        .assertThatUniqueKeysAre(true);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8077">[CALCITE-8077]
++   * RelMdColumnUniqueness can incorrectly infer uniqueness for null-safe joins</a>. */
++  @Test void testNullSafeJoinWithCompositeKey() {
++    // An independent null-safe comparison can still match two groups.
++    sql("select v.id from (values (1, 1, null), (2, null, 1), (3, 1, 1)) v(id, a, b)\n"
++        + "left join (select a, b from (values (1, null), (1, 1)) t(a, b)\n"
++        + "  group by rollup(a, b)) g\n"
++        + "on g.a = v.a and g.b is not distinct from v.b")
++        .assertRowsUnique(true, nullValue(Boolean.class), "The b columns can both be null")
++        .assertThatUniqueKeysAre(true);
++  }
++
+   @Test void testColumnUniquenessForConstantKey() {
+     final String sql = ""
+         + "select *\n"
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index c5107f20e..4079f35b2 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -4123,6 +4123,23 @@ EnumerableCalc(expr#0..4=[{inputs}], expr#5=[IS NOT NULL($t3)], proj#0..2=[{expr
+ !plan
+ !}
+ 
++# [CALCITE-8077] RelMdColumnUniqueness can incorrectly infer uniqueness
++# for null-safe joins
++# Verified against HSQLDB 2.7.2 with SET DATABASE SQL SYNTAX PGS TRUE.
++select unique (
++  select v.id from (values (1, null), (2, 1)) v(id, k)
++  left join (select k from (values (null), (1)) t(k)
++             group by rollup(k)) g on v.k is not distinct from g.k
++) as u;
+++-------+
++| U     |
+++-------+
++| false |
+++-------+
++(1 row)
++
++!ok
++
+ # [CALCITE-4805] Calcite should convert a small IN-list as if the
+ # user had written OR, even if the IN-list contains NULL.
+ 

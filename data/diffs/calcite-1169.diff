@@ -1,0 +1,639 @@
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index bea57906c..43d778f63 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -22,9 +22,11 @@ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelFieldCollation;
++import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.Project;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeFamily;
+@@ -452,6 +454,129 @@ public class RexUtil {
+     return false;
+   }
+ 
++  /**
++   * Simplify the condition to replace the always true condition to RelLiteral true. This is
++   * different with constant reduction cause we do not really make some computation,
++   * the equivalence completely depends on the
++   * RexCall's digest(operator name and operands sequence).
++   *
++   * Supported patterns:
++   * <pre>
++   *   f0 = f0           &rarr; true
++   *   f0 = f0 + 1 - 1   &rarr; true
++   *   f0 = f0 - 1 + 1   &rarr; true
++   *   f0 = f0 AND expr2 &rarr; expr2
++   *   f0 = f0 OR expr2  &rarr; true
++   * </pre>
++   *
++   * @param rexBuilder builder to construct auxiliary RexCall
++   * @param condition  the condition to simplify
++   * @param r          the RelNode this condition applies on,
++   *                   r should always expect to be a Project
++   * @return simplified condition, returns the old condition if nothing simplified
++   */
++  public static RexNode simplifyCondition(RexBuilder rexBuilder, RexNode condition, RelNode r) {
++    if (!(condition instanceof RexCall)
++        || ((RexCall) condition).getOperands().size() != 2) {
++      // Only supports binary RexCall like EQUALS, AND, OR
++      return condition;
++    }
++    final RexNode operand0 = ((RexCall) condition).getOperands().get(0);
++    final RexNode operand1 = ((RexCall) condition).getOperands().get(1);
++
++    if (!(r instanceof LogicalProject)) {
++      return condition;
++    }
++    final List<RexNode> projects = ((LogicalProject) r).getProjects();
++    switch (condition.getKind()) {
++    case EQUALS:
++      if (operand0.equals(operand1)) {
++        return rexBuilder.makeLiteral(true);
++      }
++      final RexNode newExpr = condition.accept(new InputRefReplacer(projects));
++      final RexNode newOperand0 = ((RexCall) newExpr).getOperands().get(0);
++      final RexNode newOperand1 = ((RexCall) newExpr).getOperands().get(1);
++      if (newOperand0.getKind() == SqlKind.PLUS || newOperand0.getKind() == SqlKind.MINUS) {
++        return simplifyConditionInternal(rexBuilder, newOperand1, newOperand0, condition);
++      }
++      if (newOperand1.getKind() == SqlKind.PLUS || newOperand1.getKind() == SqlKind.MINUS) {
++        return simplifyConditionInternal(rexBuilder, newOperand0, newOperand1, condition);
++      }
++      break;
++    case AND: {
++      final RexNode left = ((RexCall) condition).getOperands().get(0);
++      final RexNode right = ((RexCall) condition).getOperands().get(1);
++      final RexNode left1 = simplifyCondition(rexBuilder, left, r);
++      final RexNode right1 = simplifyCondition(rexBuilder, right, r);
++      if (left1.isAlwaysTrue()) {
++        return right1;
++      }
++      if (right1.isAlwaysTrue()) {
++        return left1;
++      }
++      break;
++    }
++    case OR: {
++      final RexNode left = ((RexCall) condition).getOperands().get(0);
++      final RexNode right = ((RexCall) condition).getOperands().get(1);
++      final RexNode left1 = simplifyCondition(rexBuilder, left, r);
++      final RexNode right1 = simplifyCondition(rexBuilder, right, r);
++      if (left1.isAlwaysTrue() || right1.isAlwaysTrue()) {
++        return rexBuilder.makeLiteral(true);
++      }
++      break;
++    }
++    }
++    return condition;
++  }
++
++  private static RexNode simplifyConditionInternal(RexBuilder builder, RexNode equiv,
++      RexNode operand, RexNode condition) {
++    assert operand.getKind() == SqlKind.PLUS || operand.getKind() == SqlKind.MINUS;
++    final RexNode operand0 = ((RexCall) operand).getOperands().get(0);
++    final RexNode operand1 = ((RexCall) operand).getOperands().get(1);
++    switch (operand.getKind()) {
++    case PLUS:
++      if (operand0.equals(builder
++          .makeCall(SqlStdOperatorTable.MINUS, equiv, operand1))
++          || operand1.equals(builder
++          .makeCall(SqlStdOperatorTable.MINUS, equiv, operand0))) {
++        return builder.makeLiteral(true);
++      } else {
++        return condition;
++      }
++    case MINUS:
++      if (operand0.equals(builder
++          .makeCall(SqlStdOperatorTable.PLUS, equiv, operand1))
++          || operand0.equals(builder
++          .makeCall(SqlStdOperatorTable.PLUS, operand1, equiv))
++          || operand1.equals(builder
++          .makeCall(SqlStdOperatorTable.MINUS, operand0, equiv))) {
++        return builder.makeLiteral(true);
++      } else {
++        return condition;
++      }
++    default:
++      return condition;
++    }
++  }
++
++  /**
++   * Replace all the InputRef to the replacing nodes.
++   */
++  private static class InputRefReplacer extends RexShuttle {
++    private final List<RexNode> nodes;
++
++    InputRefReplacer(List<RexNode> nodes) {
++      this.nodes = nodes;
++    }
++
++    @Override public RexNode visitInputRef(RexInputRef inputRef) {
++      assert inputRef.getIndex() < nodes.size();
++      return nodes.get(inputRef.getIndex());
++    }
++  }
++
+   /**
+    * Walks over an expression and determines whether it is constant.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/runtime/FlatLists.java b/core/src/main/java/org/apache/calcite/runtime/FlatLists.java
+index a6ea6567d..2cdaa98ac 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/FlatLists.java
++++ b/core/src/main/java/org/apache/calcite/runtime/FlatLists.java
+@@ -454,8 +454,8 @@ public class FlatLists {
+       }
+       if (o instanceof Flat2List) {
+         Flat2List that = (Flat2List) o;
+-        return Objects.equals(this.t0, that.t0)
+-            && Objects.equals(this.t1, that.t1);
++        return equalAny(this.t0, that.t0)
++            && equalAny(this.t1, that.t1);
+       }
+       if (o instanceof List) {
+         List lo = (List) o;
+@@ -464,6 +464,13 @@ public class FlatLists {
+       return false;
+     }
+ 
++    // Short.valueOf("123") should equals to Integer.valueOf("123").
++    private boolean equalAny(Object v0, Object v1) {
++      return v0 != null && v1 != null
++          ? SqlFunctions.eqAny(v0, v1)
++          : Objects.equals(v0, v1);
++    }
++
+     public int hashCode() {
+       int h = 1;
+       h = h * 31 + Utilities.hash(t0);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 1846a18da..65b61986d 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -947,6 +947,13 @@ public class RelDecorrelator implements ReflectiveVisitor {
+       if (references(operands.get(1), correlation)) {
+         throw new Util.FoundOne(operands.get(0));
+       }
++      RexNode equiv = references2(operands.get(0), operands.get(1), correlation);
++      if (equiv == null) {
++        equiv = references2(operands.get(1), operands.get(0), correlation);
++      }
++      if (equiv != null) {
++        throw new Util.FoundOne(equiv);
++      }
+       break;
+     case AND:
+       for (RexNode operand : ((RexCall) e).getOperands()) {
+@@ -977,6 +984,63 @@ public class RelDecorrelator implements ReflectiveVisitor {
+     }
+   }
+ 
++  /**
++   * Check if there is correlate variable reference in the EQUALS call operand's operands.
++   * Only supports (+, -) operators now.
++   *
++   * Saying we have expression a = $b + 1, the equivalent expr for $b is (a - 1), the whole
++   * inferring logic is:
++   *
++   * <pre>
++   *   a = $b + 1 &rarr; $b = a - 1
++   *   a = 1 + $b &rarr; $b = a - 1
++   *   a = $b - 1 &rarr; $b = a + 1
++   *   a = 1 - $b &rarr; $b = 1 - a
++   * </pre>
++   *
++   * We do not support * and / inferences because divided by 0 is invalid.
++   *
++   * @param equi        The EQUALS operator operand that do not have this
++   *                    correlation reference
++   * @param e           The EQUALS operator operand that expects to
++   *                    reference this correlation
++   * @param correlation The correlation
++   * @return            The equivalent expression for this correlation
++   */
++  private RexNode references2(RexNode equi, RexNode e, CorRef correlation) {
++    final SqlKind kind = e.getKind();
++    // Only supports +, -, *, / operators.
++    if (kind != SqlKind.PLUS
++        && kind != SqlKind.MINUS
++        && kind != SqlKind.TIMES
++        && kind != SqlKind.DIVIDE) {
++      return null;
++    }
++    final RexNode operand0 = ((RexCall) e).getOperands().get(0);
++    final RexNode operand1 = ((RexCall) e).getOperands().get(1);
++    switch (e.getKind()) {
++    case PLUS:
++      if (references(operand0, correlation)) {
++        return relBuilder.call(SqlStdOperatorTable.MINUS, equi, operand1);
++      }
++      if (references(operand1, correlation)) {
++        return relBuilder.call(SqlStdOperatorTable.MINUS, equi, operand0);
++      }
++      break;
++    case MINUS:
++      if (references(operand0, correlation)) {
++        return relBuilder.call(SqlStdOperatorTable.PLUS, equi, operand1);
++      }
++      if (references(operand1, correlation)) {
++        return relBuilder.call(SqlStdOperatorTable.MINUS, operand0, equi);
++      }
++      break;
++    default:
++      // fall through
++    }
++    return null;
++  }
++
+   /** Returns whether one type is just a widening of another.
+    *
+    * <p>For example:<ul>
+@@ -1032,20 +1096,23 @@ public class RelDecorrelator implements ReflectiveVisitor {
+ 
+     // If this Filter has correlated reference, create value generator
+     // and produce the correlated variables in the new output.
+-    if (false) {
+-      if (cm.mapRefRelToCorRef.containsKey(rel)) {
+-        frame = decorrelateInputWithValueGenerator(rel, frame);
+-      }
+-    } else {
+-      frame = maybeAddValueGenerator(rel, frame);
+-    }
++    frame = maybeAddValueGenerator(rel, frame);
+ 
+     final CorelMap cm2 = new CorelMapBuilder().build(rel);
+-
+-    // Replace the filter expression to reference output of the join
+-    // Map filter to the new filter over join
+-    relBuilder.push(frame.r)
+-        .filter(decorrelateExpr(currentRel, map, cm2, rel.getCondition()));
++    final RexNode newCondition = decorrelateExpr(currentRel, map, cm2, rel.getCondition());
++
++    if (RexUtil.simplifyCondition(relBuilder.getRexBuilder(),
++        newCondition,
++        frame.r).isAlwaysTrue()) {
++      // If the filer condition is always true, replace the filter expression
++      // to the new reference output
++      relBuilder.push(frame.r);
++    } else {
++      // Replace the filter expression to reference output of the join
++      // Map filter to the new filter over join
++      relBuilder.push(frame.r)
++          .filter(newCondition);
++    }
+ 
+     // Filter does not change the input ordering.
+     // Filter rel does not permute the input.
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexUtilTest.java b/core/src/test/java/org/apache/calcite/rex/RexUtilTest.java
+new file mode 100644
+index 000000000..93a83ecd3
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/rex/RexUtilTest.java
+@@ -0,0 +1,100 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.calcite.rex;
++
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.schema.SchemaPlus;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParser;
++import org.apache.calcite.test.CalciteAssert;
++import org.apache.calcite.tools.Frameworks;
++import org.apache.calcite.tools.RelBuilder;
++
++import org.junit.Test;
++
++import static org.hamcrest.CoreMatchers.is;
++import static org.junit.Assert.assertThat;
++
++/** Tests for {@link RexUtil}. **/
++public class RexUtilTest {
++  /** Creates a config based on the "scott" schema. */
++  private static Frameworks.ConfigBuilder config() {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    return Frameworks.newConfigBuilder()
++        .parserConfig(SqlParser.Config.DEFAULT)
++        .defaultSchema(CalciteAssert.addSchema(rootSchema, CalciteAssert.SchemaSpec.SCOTT));
++  }
++
++  /** Test {@link RexUtil#simplifyCondition(RexBuilder, RexNode, RelNode)}. */
++  @Test public void testSimplifyCondition() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RexBuilder rexBuilder = builder.getRexBuilder();
++    final RelNode scan = builder.scan("EMP").build();
++    final RexNode inputRef0 = RexInputRef.of(0, scan.getRowType());
++    final RexNode inputRef1 = RexInputRef.of(1, scan.getRowType());
++    final RelNode project = builder.push(scan).project(inputRef0, inputRef1).build();
++    // ref1 > ref0
++    final RexNode expr1 = builder.call(SqlStdOperatorTable.GREATER_THAN, inputRef1, inputRef0);
++
++    // ref0 = ref0 => true
++    final RexNode condition1 = builder.call(SqlStdOperatorTable.EQUALS, inputRef0, inputRef0);
++    final RexNode simplified1 = RexUtil.simplifyCondition(rexBuilder,
++        condition1, project);
++    assertThat(simplified1, is(builder.literal(true)));
++    // ref0 = ref0 AND ref1 > ref0 => ref1 > ref0
++    final RexNode condition2 = builder.call(SqlStdOperatorTable.AND, condition1, expr1);
++    final RexNode simplified2 = RexUtil.simplifyCondition(rexBuilder,
++        condition2, project);
++    assertThat(simplified2, is(expr1));
++    // multiple ANDs
++    final RexNode condition3 = builder.call(SqlStdOperatorTable.AND,
++        condition1,
++        builder.call(SqlStdOperatorTable.AND, condition1, expr1));
++    final RexNode simplified3 = RexUtil.simplifyCondition(rexBuilder, condition3, project);
++    assertThat(simplified3, is(expr1));
++    // ref0 = ref0 OR ref1 > ref0 => true
++    final RexNode condition4 = builder.call(SqlStdOperatorTable.OR, condition1, expr1);
++    final RexNode simplified4 = RexUtil.simplifyCondition(rexBuilder,
++        condition4, project);
++    assertThat(simplified4, is(builder.literal(true)));
++    // multiple ORs
++    final RexNode condition5 = builder.call(SqlStdOperatorTable.OR,
++        expr1,
++        builder.call(SqlStdOperatorTable.OR, condition1, expr1));
++    final RexNode simplified5 = RexUtil.simplifyCondition(rexBuilder, condition5, project);
++    assertThat(simplified5, is(builder.literal(true)));
++    // f0 = f0 + 1 - 1
++    final RexNode condition6 = builder.call(SqlStdOperatorTable.EQUALS,
++        inputRef0,
++        builder.call(SqlStdOperatorTable.MINUS,
++            builder.call(SqlStdOperatorTable.PLUS, inputRef0, builder.literal(1)),
++            builder.literal(1)));
++    final RexNode simplified6 = RexUtil.simplifyCondition(rexBuilder, condition6, project);
++    assertThat(simplified6, is(builder.literal(true)));
++    // f0 = f0 - 1 + 1
++    final RexNode condition7 = builder.call(SqlStdOperatorTable.EQUALS,
++        inputRef0,
++        builder.call(SqlStdOperatorTable.PLUS,
++            builder.call(SqlStdOperatorTable.MINUS, inputRef0, builder.literal(1)),
++            builder.literal(1)));
++    final RexNode simplified7 = RexUtil.simplifyCondition(rexBuilder, condition7, project);
++    assertThat(simplified7, is(builder.literal(true)));
++  }
++}
++
++// End RexUtilTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 35b88419f..c1005a9c3 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -2292,6 +2292,61 @@ public class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  /**
++   * Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2948">[CALCITE-2948]
++   * SqlToRelConverter generates complicated logical plan for in subquery
++   * with non-equi condition</a>.
++   */
++  @Test public void testInSubqueryWithNonEqualCondition() {
++    final String sql = "select deptno\n"
++        + "from EMP e\n"
++        + "where deptno in (select deptno\n"
++        + "from EMP where empno=e.empno+1)";
++    sql(sql).ok();
++  }
++
++  /**
++   * Same as testSubQueryIN but with join condition empno=1+e.empno.
++   */
++  @Test public void testInSubqueryWithNonEqualCondition1() {
++    final String sql = "select deptno\n"
++        + "from EMP e\n"
++        + "where deptno in (select deptno\n"
++        + "from EMP where empno=1+e.empno)";
++    sql(sql).ok();
++  }
++
++  /**
++   * Same as testSubQueryIN but with join condition empno=e.empno-1.
++   */
++  @Test public void testInSubqueryWithNonEqualCondition2() {
++    final String sql = "select deptno\n"
++        + "from EMP e\n"
++        + "where deptno in (select deptno\n"
++        + "from EMP where empno=e.empno-1)";
++    sql(sql).ok();
++  }
++
++  /**
++   * Same as testSubQueryIN but with join condition empno=1-e.empno.
++   */
++  @Test public void testInSubqueryWithNonEqualCondition3() {
++    final String sql = "select deptno\n"
++        + "from EMP e\n"
++        + "where deptno in (select deptno\n"
++        + "from EMP where empno=1-e.empno)";
++    sql(sql).ok();
++  }
++
++  @Test public void testInSubqueryWithNonEqualCondition4() {
++    final String sql = "select deptno "
++        + "from dept d "
++        + "where deptno in (select deptno "
++        + "from EMP where empno=d.deptno+1)";
++    sql(sql).ok();
++  }
++
+   /**
+    * Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-710">[CALCITE-710]
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 466a06597..9baab35c0 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -3321,6 +3321,97 @@ LogicalProject(DEPTNO=[$7])
+       LogicalSort(sort0=[$0], dir0=[ASC], fetch=[1])
+         LogicalProject(DEPTNO=[$7])
+           LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testInSubqueryWithNonEqualCondition">
++        <Resource name="sql">
++            <![CDATA[select deptno
++from EMP e
++where deptno in (select deptno
++from EMP where empno=e.empno+1)]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$7])
++  LogicalJoin(condition=[AND(=($0, $10), =($7, $9))], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalAggregate(group=[{0, 1}])
++      LogicalProject(DEPTNO=[$7], $f9=[-($0, 1)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testInSubqueryWithNonEqualCondition1">
++        <Resource name="sql">
++            <![CDATA[select deptno
++from EMP e
++where deptno in (select deptno
++from EMP where empno=1+e.empno)]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$7])
++  LogicalJoin(condition=[AND(=($0, $10), =($7, $9))], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalAggregate(group=[{0, 1}])
++      LogicalProject(DEPTNO=[$7], $f9=[-($0, 1)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testInSubqueryWithNonEqualCondition2">
++        <Resource name="sql">
++            <![CDATA[select deptno
++from EMP e
++where deptno in (select deptno
++from EMP where empno=e.empno-1)]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$7])
++  LogicalJoin(condition=[AND(=($0, $10), =($7, $9))], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalAggregate(group=[{0, 1}])
++      LogicalProject(DEPTNO=[$7], $f9=[+($0, 1)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testInSubqueryWithNonEqualCondition3">
++        <Resource name="sql">
++            <![CDATA[select deptno
++from EMP e
++where deptno in (select deptno
++from EMP where empno=1-e.empno)]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$7])
++  LogicalJoin(condition=[AND(=($0, $10), =($7, $9))], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalAggregate(group=[{0, 1}])
++      LogicalProject(DEPTNO=[$7], $f9=[-(1, $0)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testInSubqueryWithNonEqualCondition4">
++        <Resource name="sql">
++            <![CDATA[select deptno
++from dept d
++where deptno in (select deptno
++from EMP where empno=d.deptno+1)]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalJoin(condition=[=($0, $3)], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalFilter(condition=[=($1, $0)])
++      LogicalAggregate(group=[{0, 1}])
++        LogicalProject(DEPTNO=[$7], $f9=[-($0, 1)])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/core/src/test/resources/sql/blank.iq b/core/src/test/resources/sql/blank.iq
+index 3af22875f..5106ceebe 100644
+--- a/core/src/test/resources/sql/blank.iq
++++ b/core/src/test/resources/sql/blank.iq
+@@ -82,7 +82,7 @@ EnumerableCalc(expr#0..7=[{inputs}], expr#8=[0], expr#9=[=($t3, $t8)], expr#10=[
+           EnumerableTableScan(table=[[BLANK, TABLE2]])
+     EnumerableCalc(expr#0..1=[{inputs}], expr#2=[true], proj#0..2=[{exprs}])
+       EnumerableAggregate(group=[{0, 1}])
+-        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[IS NOT NULL($t1)], expr#3=[IS NOT NULL($t0)], expr#4=[AND($t2, $t3)], proj#0..1=[{exprs}], $condition=[$t4])
++        EnumerableCalc(expr#0..1=[{inputs}], expr#2=[IS NOT NULL($t1)], proj#0..1=[{exprs}], $condition=[$t2])
+           EnumerableTableScan(table=[[BLANK, TABLE2]])
+ !plan
+ +---+---+
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index d639ae906..762000aaf 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -2031,6 +2031,38 @@ EnumerableCalc(expr#0..1=[{inputs}], EXPR$0=[$t1])
+         EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
++# Test in subquery with non-equi join condition
++select deptno from emp e where deptno in (select deptno from EMP where empno=e.deptno+1);
++ DEPTNO
++--------
++(0 rows)
++
++!ok
++
++EnumerableCalc(expr#0..1=[{inputs}], DEPTNO=[$t1])
++  EnumerableSemiJoin(condition=[AND(=($1, $3), =($1, $2))], joinType=[inner])
++    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++      EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t0):INTEGER NOT NULL], expr#9=[1], expr#10=[-($t8, $t9)], DEPTNO=[$t7], $f8=[$t10])
++      EnumerableTableScan(table=[[scott, EMP]])
++!plan
++
++# Test in subquery with non-equi join condition
++select deptno from EMP e where deptno in (select deptno from EMP where empno=e.empno+22);
++ DEPTNO
++--------
++     30
++(1 row)
++
++!ok
++EnumerableCalc(expr#0..1=[{inputs}], DEPTNO=[$t1])
++  EnumerableSemiJoin(condition=[AND(=($0, $3), =($1, $2))], joinType=[inner])
++    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++      EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t0):INTEGER NOT NULL], expr#9=[22], expr#10=[-($t8, $t9)], DEPTNO=[$t7], $f8=[$t10])
++      EnumerableTableScan(table=[[scott, EMP]])
++!plan
++
+ !use scott
+ 
+ # [CALCITE-1513] Correlated NOT IN query throws AssertionError
+@@ -2054,13 +2086,8 @@ EnumerableAggregate(group=[{}], C=[COUNT()])
+           EnumerableTableScan(table=[[scott, EMP]])
+         EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1:BIGINT], expr#4=[IS NOT NULL($t1)], DNAME=[$t1], $f1=[$t3], $f2=[$t3], $condition=[$t4])
+           EnumerableTableScan(table=[[scott, DEPT]])
+-      EnumerableCalc(expr#0..4=[{inputs}], DEPTNO=[$t2], i=[$t3], DNAME=[$t4], SAL=[$t0])
+-        EnumerableJoin(condition=[=($1, $2)], joinType=[inner])
+-          EnumerableCalc(expr#0=[{inputs}], expr#1=[100], expr#2=[+($t0, $t1)], SAL=[$t0], $f1=[$t2])
+-            EnumerableAggregate(group=[{5}])
+-              EnumerableTableScan(table=[[scott, EMP]])
+-          EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[IS NOT NULL($t1)], DEPTNO=[$t0], i=[$t3], DNAME=[$t1], $condition=[$t4])
+-            EnumerableTableScan(table=[[scott, DEPT]])
++      EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[100], expr#5=[-($t0, $t4)], expr#6=[IS NOT NULL($t1)], DEPTNO=[$t0], i=[$t3], DNAME=[$t1], $f3=[$t5], $condition=[$t6])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # End sub-query.iq

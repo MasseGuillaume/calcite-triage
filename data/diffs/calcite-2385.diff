@@ -1,0 +1,372 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 545943bed..78c4e1427 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -305,6 +305,50 @@ public abstract class RelOptUtil {
+     }
+   }
+ 
++  /**
++   * Transforms a join condition over two inputs to a correlated condition over the right input.
++   *
++   * Replaces references on the left relation with correlating variables and shifts references on
++   * the right relation as needed to be able to put the condition over the right relation.
++   *
++   * For example, given:
++   * <pre>{@code
++   * Join(condition=[($0, $9)])
++   *   Scan(table=[DEPT])
++   *   Scan(table=[EMP])
++   * }</pre>
++   * Returning the {@link RexNode} from the filter condition of:
++   * <pre>{@code
++   * Correlate(correlation=[$cor0])
++   *   Scan(table=[DEPT])
++   *   Filter(condition=[=($cor0.EMPNO, $7)])
++   *     Scan(table=[EMP])
++   * }</pre>
++   *
++   * {@link RexInputRef} to field accesses of {@link RexCorrelVariable}.
++   * @param left Rel fields to be correlated
++   * @param id id to correlate
++   * @param right Rel field to be shifted to the right
++   * @param rexNode expression to be rewritten
++   * @return An expression
++   */
++  public static RexNode transformJoinConditionToCorrelate(RexBuilder rexBuilder,
++      RelNode left, CorrelationId id, RelNode right, RexNode rexNode) {
++    final RelDataType leftRowType = left.getRowType();
++    final int leftCount = leftRowType.getFieldCount();
++    RexShuttle shuttle = new RexShuttle() {
++      @Override public RexNode visitInputRef(RexInputRef inputRef) {
++        if (inputRef.getIndex() < leftCount) {
++          final RexNode v = rexBuilder.makeCorrel(leftRowType, id);
++          return rexBuilder.makeFieldAccess(v, inputRef.getIndex());
++        } else {
++          return rexBuilder.makeInputRef(right, inputRef.getIndex() - leftCount);
++        }
++      }
++    };
++    return shuttle.apply(rexNode);
++  }
++
+   /**
+    * Sets a {@link RelVisitor} going on a given relational expression, and
+    * returns the result.
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java b/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
+index 5bfbcca65..4dcae63cb 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
+@@ -47,6 +47,7 @@ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableSet;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -638,26 +639,35 @@ public class SubQueryRemoveRule
+ 
+   private static void matchJoin(SubQueryRemoveRule rule, RelOptRuleCall call) {
+     final Join join = call.rel(0);
+-    final RelBuilder builder = call.builder();
+-    final RexSubQuery e =
+-        RexUtil.SubQueryFinder.find(join.getCondition());
+-    assert e != null;
+-    final RelOptUtil.Logic logic =
+-        LogicVisitor.find(RelOptUtil.Logic.TRUE,
+-            ImmutableList.of(join.getCondition()), e);
+-    builder.push(join.getLeft());
+-    builder.push(join.getRight());
+-    final int fieldCount = join.getRowType().getFieldCount();
+-    final Set<CorrelationId>  variablesSet =
+-        RelOptUtil.getVariablesUsed(e.rel);
+-    final RexNode target = rule.apply(e, variablesSet,
+-        logic, builder, 2, fieldCount);
+-    final RexShuttle shuttle = new ReplaceSubQueryShuttle(e, target);
+-    builder.join(join.getJoinType(), shuttle.apply(join.getCondition()));
+-    builder.project(fields(builder, join.getRowType().getFieldCount()));
++    assert containsSubQueryAndJoinTypeIsRewritable(join);
++    final RelBuilder builder = call.builder()
++        .push(join.getLeft())
++        .push(join.getRight());
++    final CorrelationId id = join.getCluster().createCorrel();
++    RexNode condition = RelOptUtil.transformJoinConditionToCorrelate(builder.getRexBuilder(),
++        join.getLeft(), id, join.getRight(), join.getCondition());
++    for (RexSubQuery subQuery = RexUtil.SubQueryFinder.find(condition); subQuery != null;
++        subQuery = RexUtil.SubQueryFinder.find(condition)) {
++      final Set<CorrelationId> variablesSet = RelOptUtil.getVariablesUsed(subQuery.rel);
++      final RelOptUtil.Logic logic =
++          LogicVisitor.find(RelOptUtil.Logic.TRUE, ImmutableList.of(condition), subQuery);
++      final int offset = builder.peek().getRowType().getFieldCount();
++      final RexNode target = rule.apply(subQuery, variablesSet, logic, builder, 1, offset);
++      final RexShuttle shuttle = new ReplaceSubQueryShuttle(subQuery, target);
++      condition = shuttle.apply(condition);
++    }
++    builder
++        .filter(condition)
++        .join(join.getJoinType(), builder.literal(true), ImmutableSet.of(id))
++        .project(fields(builder, join.getRowType().getFieldCount()));
+     call.transformTo(builder.build());
+   }
+ 
++  private static boolean containsSubQueryAndJoinTypeIsRewritable(Join join) {
++    return !join.getJoinType().generatesNullsOnLeft()
++        && RexUtil.SubQueryFinder.containsSubQuery(join);
++  }
++
+   /** Shuttle that replaces occurrences of a given
+    * {@link org.apache.calcite.rex.RexSubQuery} with a replacement
+    * expression. */
+@@ -695,7 +705,7 @@ public class SubQueryRemoveRule
+     Config JOIN = EMPTY
+         .withOperandSupplier(b ->
+             b.operand(Join.class)
+-                .predicate(RexUtil.SubQueryFinder::containsSubQuery)
++                .predicate(SubQueryRemoveRule::containsSubQueryAndJoinTypeIsRewritable)
+                 .anyInputs())
+         .withDescription("SubQueryRemoveRule:Join")
+         .as(Config.class)
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index a5706fa1a..554784af0 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -2429,7 +2429,9 @@ public class RelBuilder {
+       case ANTI:
+         // For a LEFT/SEMI/ANTI, predicate must be evaluated first.
+         stack.push(right);
+-        filter(condition.accept(new Shifter(left.rel, id, right.rel)));
++        filter(
++            RelOptUtil.transformJoinConditionToCorrelate(getRexBuilder(),
++                left.rel, id, right.rel, condition));
+         right = stack.pop();
+         break;
+       case INNER:
+@@ -4102,33 +4104,6 @@ public class RelBuilder {
+     }
+   }
+ 
+-  /** Shuttle that shifts a predicate's inputs to the left, replacing early
+-   * ones with references to a
+-   * {@link RexCorrelVariable}. */
+-  private class Shifter extends RexShuttle {
+-    private final RelNode left;
+-    private final CorrelationId id;
+-    private final RelNode right;
+-
+-    Shifter(RelNode left, CorrelationId id, RelNode right) {
+-      this.left = left;
+-      this.id = id;
+-      this.right = right;
+-    }
+-
+-    @Override public RexNode visitInputRef(RexInputRef inputRef) {
+-      final RelDataType leftRowType = left.getRowType();
+-      final RexBuilder rexBuilder = getRexBuilder();
+-      final int leftCount = leftRowType.getFieldCount();
+-      if (inputRef.getIndex() < leftCount) {
+-        final RexNode v = rexBuilder.makeCorrel(leftRowType, id);
+-        return rexBuilder.makeFieldAccess(v, inputRef.getIndex());
+-      } else {
+-        return rexBuilder.makeInputRef(right, inputRef.getIndex() - leftCount);
+-      }
+-    }
+-  }
+-
+   /** Configuration of RelBuilder.
+    *
+    * <p>It is immutable, and all fields are public.
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index d2b53c1d8..d40992570 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -5695,7 +5695,6 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
+-  @Disabled("[CALCITE-1045]")
+   @Test void testExpandJoinIn() {
+     final String sql = "select empno\n"
+         + "from sales.emp left join sales.dept\n"
+@@ -5703,7 +5702,6 @@ class RelOptRulesTest extends RelOptTestBase {
+     checkSubQuery(sql).check();
+   }
+ 
+-  @Disabled("[CALCITE-1045]")
+   @Test void testExpandJoinInComposite() {
+     final String sql = "select empno\n"
+         + "from sales.emp left join sales.dept\n"
+@@ -5719,6 +5717,30 @@ class RelOptRulesTest extends RelOptTestBase {
+     checkSubQuery(sql).check();
+   }
+ 
++  @Test void testJoinOnMultipleCorrelatedSubQueries() {
++    final String sql = ""
++        + "SELECT empno\n"
++        + "FROM emp AS e\n"
++        + "LEFT JOIN dept AS d\n"
++        + "  ON d.deptno = e.deptno\n"
++        + "    AND (e.sal in (\n"
++        + "      SELECT e2.sal FROM emp AS e2\n"
++        + "      WHERE e2.deptno > e.deptno)\n"
++        + "    OR e.sal < (\n"
++        + "      SELECT avg(e2.sal) FROM emp AS e2\n"
++        + "      WHERE e2.deptno = d.deptno)\n"
++        + "    OR e.sal > SOME (\n"
++        + "      SELECT MAX(e2.sal) FROM emp AS e2\n"
++        + "      WHERE e2.sal = e.sal"
++        + "      GROUP BY e2.deptno)\n"
++        + "    OR EXISTS (\n"
++        + "      SELECT e2.deptno FROM emp AS e2\n"
++        + "      WHERE e2.deptno = d.deptno\n"
++        + "      GROUP BY e2.deptno\n"
++        + "      HAVING SUM(e2.sal) > 1000000))";
++    checkSubQuery(sql).check();
++  }
++
+   @Test void testDecorrelateExists() {
+     final String sql = "select * from sales.emp\n"
+         + "where EXISTS (\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index c60297bdd..8f81c45d3 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -3295,9 +3295,9 @@ LogicalProject(DEPTNO=[$7])
+       <![CDATA[
+ LogicalProject(EMPNO=[$0])
+   LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10])
+-    LogicalJoin(condition=[true], joinType=[left])
++    LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-      LogicalJoin(condition=[=($7, $11)], joinType=[inner])
++      LogicalJoin(condition=[=($cor0.DEPTNO, $2)], joinType=[inner])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+         LogicalAggregate(group=[{0}])
+           LogicalProject(DEPTNO=[$7])
+@@ -3329,14 +3329,13 @@ LogicalProject(EMPNO=[$0], DEPTNO=[$7])
+       <![CDATA[
+ LogicalProject(EMPNO=[$0])
+   LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10])
+-    LogicalJoin(condition=[true], joinType=[left])
++    LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-      LogicalJoin(condition=[AND(=($0, $11), =($9, $12))], joinType=[inner])
++      LogicalJoin(condition=[AND(=($cor0.EMPNO, $2), =($0, $3))], joinType=[inner])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-        LogicalAggregate(group=[{0, 1}])
+-          LogicalProject(EMPNO=[$0], DEPTNO=[$7])
+-            LogicalFilter(condition=[<($0, 20)])
+-              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalProject(EMPNO=[$0], DEPTNO=[$7])
++          LogicalFilter(condition=[<($0, 20)])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -3367,9 +3366,9 @@ LogicalProject(DEPTNO=[$7])
+       <![CDATA[
+ LogicalProject(EMPNO=[$0])
+   LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10])
+-    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10], $f0=[$11])
+-      LogicalJoin(condition=[<($11, $12)], joinType=[left])
+-        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalJoin(condition=[true], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalFilter(condition=[<($2, $3)])
+         LogicalJoin(condition=[true], joinType=[left])
+           LogicalJoin(condition=[true], joinType=[left])
+             LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+@@ -4162,6 +4161,93 @@ LogicalProject(EMPNO=[$3], ENAME=[$4], JOB=[$5], MGR=[$6], HIREDATE=[$7], SAL=[$
+ LogicalJoin(condition=[true], joinType=[inner])
+   LogicalTableScan(table=[[scott, EMP]])
+   LogicalTableScan(table=[[scott, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinOnMultipleCorrelatedSubQueries">
++    <Resource name="query">
++      <![CDATA[
++SELECT empno
++FROM emp AS e
++LEFT JOIN dept AS d
++  ON d.deptno = e.deptno
++    AND (e.sal in (
++      SELECT e2.sal FROM emp AS e2
++      WHERE e2.deptno > e.deptno)
++    OR e.sal < (
++      SELECT avg(e2.sal) FROM emp AS e2
++      WHERE e2.deptno = d.deptno)
++    OR EXISTS (
++      SELECT e2.deptno FROM emp AS e2
++      WHERE e2.deptno = d.deptno
++      GROUP BY e2.deptno
++      HAVING SUM(e2.sal) > 1000000))
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10])
++    LogicalCorrelate(correlation=[$cor4], joinType=[left], requiredColumns=[{5, 7}])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalFilter(condition=[AND(=($0, $cor4.DEPTNO), OR(IS NOT NULL($3), <($cor4.SAL, $4), CAST(OR(AND(IS TRUE(>($cor4.SAL, $5)), IS NOT TRUE(OR(IS NULL($8), =($6, 0)))), AND(IS TRUE(>($6, $7)), null, IS NOT TRUE(OR(IS NULL($8), =($6, 0))), IS NOT TRUE(>($cor4.SAL, $5))), AND(>($cor4.SAL, $5), IS NOT TRUE(OR(IS NULL($8), =($6, 0))), IS NOT TRUE(>($cor4.SAL, $5)), IS NOT TRUE(>($6, $7))))):BOOLEAN NOT NULL, IS NOT NULL($9)))])
++        LogicalCorrelate(correlation=[$cor3], joinType=[left], requiredColumns=[{9}])
++          LogicalCorrelate(correlation=[$cor2], joinType=[left], requiredColumns=[{5}])
++            LogicalCorrelate(correlation=[$cor1], joinType=[left], requiredColumns=[{9}])
++              LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])
++                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++                LogicalFilter(condition=[=($cor4.SAL, $0)])
++                  LogicalAggregate(group=[{0, 1}])
++                    LogicalProject(SAL=[$5], i=[true])
++                      LogicalFilter(condition=[>($7, $cor0.DEPTNO)])
++                        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++              LogicalAggregate(group=[{}], EXPR$0=[AVG($0)])
++                LogicalProject(SAL=[$5])
++                  LogicalFilter(condition=[=($7, $cor1.DEPTNO0)])
++                    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++            LogicalProject(m=[$0], c=[$1], d=[$1], trueLiteral=[true])
++              LogicalAggregate(group=[{}], m=[MIN($0)], c=[COUNT()])
++                LogicalProject(EXPR$0=[$1])
++                  LogicalAggregate(group=[{0}], EXPR$0=[MAX($1)])
++                    LogicalProject(DEPTNO=[$7], SAL=[$5])
++                      LogicalFilter(condition=[=($5, $cor2.SAL)])
++                        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++          LogicalAggregate(group=[{0}])
++            LogicalProject(i=[true])
++              LogicalFilter(condition=[>($1, 1000000)])
++                LogicalAggregate(group=[{0}], agg#0=[SUM($1)])
++                  LogicalProject(DEPTNO=[$7], SAL=[$5])
++                    LogicalFilter(condition=[=($7, $cor3.DEPTNO0)])
++                      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(EMPNO=[$0])
++  LogicalJoin(condition=[AND(=($9, $7), OR(IN($5, {
++LogicalProject(SAL=[$5])
++  LogicalFilter(condition=[>($7, $cor0.DEPTNO)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++}), <($5, $SCALAR_QUERY({
++LogicalAggregate(group=[{}], EXPR$0=[AVG($0)])
++  LogicalProject(SAL=[$5])
++    LogicalFilter(condition=[=($7, $cor1.DEPTNO0)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++})), > SOME($5, {
++LogicalProject(EXPR$0=[$1])
++  LogicalAggregate(group=[{0}], EXPR$0=[MAX($1)])
++    LogicalProject(DEPTNO=[$7], SAL=[$5])
++      LogicalFilter(condition=[=($5, $cor2.SAL)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++}), EXISTS({
++LogicalFilter(condition=[>($1, 1000000)])
++  LogicalAggregate(group=[{0}], agg#0=[SUM($1)])
++    LogicalProject(DEPTNO=[$7], SAL=[$5])
++      LogicalFilter(condition=[=($7, $cor3.DEPTNO0)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++})))], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>

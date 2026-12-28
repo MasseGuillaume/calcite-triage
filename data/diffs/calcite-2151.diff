@@ -1,0 +1,425 @@
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index 7479ad297..9be3f0ac9 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -1307,7 +1307,7 @@ public class RexBuilder {
+    * otherwise creates a disjunction, "arg = point0 OR arg = point1 OR ...". */
+   public RexNode makeIn(RexNode arg, List<? extends RexNode> ranges) {
+     if (areAssignable(arg, ranges)) {
+-      final Sarg sarg = toSarg(Comparable.class, ranges, false);
++      final Sarg sarg = toSarg(Comparable.class, arg.getType(), ranges, false);
+       if (sarg != null) {
+         final RexNode range0 = ranges.get(0);
+         return makeCall(SqlStdOperatorTable.SEARCH,
+@@ -1347,7 +1347,7 @@ public class RexBuilder {
+       final Sarg sarg =
+           Sarg.of(false,
+               ImmutableRangeSet.<Comparable>of(
+-                  Range.closed(lowerValue, upperValue)));
++                  Range.closed(lowerValue, upperValue)), arg.getType());
+       return makeCall(SqlStdOperatorTable.SEARCH, arg,
+           makeSearchArgumentLiteral(sarg, lower.getType()));
+     }
+@@ -1359,7 +1359,7 @@ public class RexBuilder {
+   /** Converts a list of expressions to a search argument, or returns null if
+    * not possible. */
+   private static <C extends Comparable<C>> Sarg<C> toSarg(Class<C> clazz,
+-      List<? extends RexNode> ranges, boolean containsNull) {
++      RelDataType type, List<? extends RexNode> ranges, boolean containsNull) {
+     if (ranges.isEmpty()) {
+       // Cannot convert an empty list to a Sarg (by this interface, at least)
+       // because we use the type of the first element.
+@@ -1373,7 +1373,7 @@ public class RexBuilder {
+       }
+       b.add(Range.singleton(value));
+     }
+-    return Sarg.of(containsNull, b.build());
++    return Sarg.of(containsNull, b.build(), type);
+   }
+ 
+   private static <C extends Comparable<C>> C toComparable(Class<C> clazz,
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+index 63b3a326d..3b80f9e80 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+@@ -1902,7 +1902,7 @@ public class RexSimplify {
+         final RexNode simplified = simplifyIs1(SqlKind.IS_NULL, a, unknownAs);
+         if (simplified != null
+             && simplified.isAlwaysFalse()) {
+-          final Sarg sarg2 = Sarg.of(false, sarg.rangeSet);
++          final Sarg sarg2 = Sarg.of(false, sarg.rangeSet, a.getType());
+           final RexLiteral literal2 =
+               rexBuilder.makeLiteral(sarg2, literal.getType(),
+                   literal.getTypeName());
+@@ -2687,7 +2687,7 @@ public class RexSimplify {
+     <C extends Comparable<C>> Sarg<C> build(boolean negate) {
+       final RangeSet rangeSet =
+           negate ? this.rangeSet.complement() : this.rangeSet;
+-      return Sarg.of(containsNull, rangeSet);
++      return Sarg.of(containsNull, rangeSet, ref.getType());
+     }
+ 
+     @Override public RelDataType getType() {
+diff --git a/core/src/main/java/org/apache/calcite/util/RangeSets.java b/core/src/main/java/org/apache/calcite/util/RangeSets.java
+index c98a11e1e..9d5c9a551 100644
+--- a/core/src/main/java/org/apache/calcite/util/RangeSets.java
++++ b/core/src/main/java/org/apache/calcite/util/RangeSets.java
+@@ -307,7 +307,7 @@ public class RangeSets {
+    *
+    * @param <C> Value type
+    * @param <C2> Output value type */
+-  private abstract static
++  abstract static
+       class CopyingHandler<C extends Comparable<C>, C2 extends Comparable<C2>>
+       implements RangeSets.Handler<C, Range<C2>> {
+     abstract C2 convert(C c);
+diff --git a/core/src/main/java/org/apache/calcite/util/Sarg.java b/core/src/main/java/org/apache/calcite/util/Sarg.java
+index 2d460c579..90a72a314 100644
+--- a/core/src/main/java/org/apache/calcite/util/Sarg.java
++++ b/core/src/main/java/org/apache/calcite/util/Sarg.java
+@@ -17,14 +17,21 @@
+ package org.apache.calcite.util;
+ 
+ import org.apache.calcite.linq4j.Ord;
++import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ 
++import com.google.common.collect.DiscreteDomain;
+ import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.Range;
+ import com.google.common.collect.RangeSet;
++import com.google.common.collect.TreeRangeSet;
+ 
++import java.math.BigDecimal;
++import java.util.Collection;
++import java.util.List;
+ import java.util.Objects;
+ import java.util.function.BiConsumer;
++import java.util.stream.Collectors;
+ 
+ /** Set of values (or ranges) that are the target of a search.
+  *
+@@ -64,17 +71,176 @@ public class Sarg<C extends Comparable<C>> implements Comparable<Sarg<C>> {
+   public final RangeSet<C> rangeSet;
+   public final boolean containsNull;
+   public final int pointCount;
++  public final RelDataType type;
+ 
+-  private Sarg(ImmutableRangeSet<C> rangeSet, boolean containsNull) {
+-    this.rangeSet = Objects.requireNonNull(rangeSet);
++  /**
++   * Handler to transform long ranges back to ranges with the original type.
++   *
++   * <p>
++   * Some special processing is applied to the lower bound,
++   * because negative infinity could be replaced with Long.MIN_VALUE when canonizing
++   * the range boundaries. This problem does not exist for the positive infinity,
++   * because the Guava library gives different implementations for
++   * Cut#BelowAll#canonical and Cut#AboveAll#canonical methods.
++   * </p>
++   */
++  private final RangeSets.CopyingHandler<Long, C>
++      fromLongHandler = new RangeSets.CopyingHandler<Long, C>() {
++        @Override C convert(Long value) {
++          return (C) BigDecimal.valueOf(value);
++        }
++
++        @Override public Range<C> atLeast(Long lower) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return Range.all();
++          }
++          return super.atLeast(lower);
++        }
++
++        @Override public Range<C> greaterThan(Long lower) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return Range.all();
++          }
++          return super.greaterThan(lower);
++        }
++
++        @Override public Range<C> closed(Long lower, Long upper) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return (Range<C>) Range.atMost(BigDecimal.valueOf(upper));
++          }
++          return super.closed(lower, upper);
++        }
++
++        @Override public Range<C> closedOpen(Long lower, Long upper) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return (Range<C>) Range.lessThan(BigDecimal.valueOf(upper));
++          }
++          return super.closedOpen(lower, upper);
++        }
++
++        @Override public Range<C> openClosed(Long lower, Long upper) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return (Range<C>) Range.atMost(BigDecimal.valueOf(upper));
++          }
++          return super.openClosed(lower, upper);
++        }
++
++        @Override public Range<C> open(Long lower, Long upper) {
++          if (lower.equals(DiscreteDomain.longs().minValue())) {
++            return (Range<C>) Range.lessThan(BigDecimal.valueOf(upper));
++          }
++          return super.open(lower, upper);
++        }
++      };
++
++  static final Range<Long> EMPTY_RANGE = Range.closedOpen(0L, 0L);
++
++  /**
++   * Transform a range to one with closed boundaries.
++   * This normalizes the range, making subsequent operations easier.
++   */
++  private final RangeSets.CopyingHandler<Long, Long>
++      closeRangeHandler = new RangeSets.CopyingHandler<Long, Long>() {
++
++        @Override Long convert(Long value) {
++          return value;
++        }
++
++        @Override public Range<Long> greaterThan(Long lower) {
++          return Range.atLeast(lower + 1);
++        }
++
++        @Override public Range<Long> lessThan(Long upper) {
++          return Range.atMost(upper - 1);
++        }
++
++        @Override public Range<Long> closedOpen(Long lower, Long upper) {
++          if (lower > upper - 1) {
++            return EMPTY_RANGE;
++          }
++          return Range.closed(lower, upper - 1);
++        }
++
++        @Override public Range<Long> openClosed(Long lower, Long upper) {
++          if (lower + 1 > upper) {
++            return EMPTY_RANGE;
++          }
++          return Range.closed(lower + 1, upper);
++        }
++
++        @Override public Range<Long> open(Long lower, Long upper) {
++          if (lower + 1 > upper - 1) {
++            return EMPTY_RANGE;
++          }
++          return Range.closed(lower + 1, upper - 1);
++        }
++      };
++
++  private Sarg(ImmutableRangeSet<C> rangeSet, boolean containsNull, RelDataType type) {
++    this.type = type;
++    this.rangeSet = simplifyRangeSet(Objects.requireNonNull(rangeSet));
+     this.containsNull = containsNull;
+     this.pointCount = RangeSets.countPoints(rangeSet);
+   }
+ 
+-  /** Creates a search argument. */
++  /**
++   * Creates a search argument.
++   * <p>
++   *   Please note that we need a type argument here,
++   *   because for some discrete types, we can simplify the Sarg by
++   *   merging the underling ranges.
++   * </p>
++   */
+   public static <C extends Comparable<C>> Sarg<C> of(boolean containsNull,
+-      RangeSet<C> rangeSet) {
+-    return new Sarg<>(ImmutableRangeSet.copyOf(rangeSet), containsNull);
++      RangeSet<C> rangeSet, RelDataType type) {
++    return new Sarg<>(ImmutableRangeSet.copyOf(rangeSet), containsNull, type);
++  }
++
++  RangeSet<C> simplifyRangeSet(RangeSet<C> rangeSet) {
++    if (!isDiscreteType(type)) {
++      // nothing to do for non-discrete types.
++      return rangeSet;
++    }
++
++    // transform to long ranges, so range merging can be performed
++    List<Range<Long>> longRanges =  rangeSet.asRanges().stream()
++        .map(r -> RangeSets.copy(r, v -> ((BigDecimal) v).longValue()))
++        .map(r -> RangeSets.map(r, closeRangeHandler)).collect(Collectors.toList());
++
++    // calculate cost of the original range set.
++    SargCost sc = new SargCost();
++    double originalCost = sc.getCost(longRanges);
++
++    // perform range merging
++    RangeSet<Long> longRangeSet = TreeRangeSet.create();
++    longRanges.forEach(r -> longRangeSet.add(r.canonical(DiscreteDomain.longs())));
++
++    // calculate the cost of the new range set.
++    List<Range<Long>> newLongRanges = longRangeSet.asRanges().stream()
++        .map(r -> RangeSets.map(r, closeRangeHandler)).collect(Collectors.toList());
++    double newCost = sc.getCost(newLongRanges);
++
++    if (originalCost <= newCost) {
++      // the new range set is more expensive
++      return rangeSet;
++    }
++
++    // transform back to ranges of the original type.
++    RangeSet<C> newRangeSet = TreeRangeSet.create();
++    newLongRanges.forEach(r -> newRangeSet.add(RangeSets.map(r, fromLongHandler)));
++    return newRangeSet;
++  }
++
++  boolean isDiscreteType(RelDataType type) {
++    switch (type.getSqlTypeName()) {
++    case TINYINT:
++    case SMALLINT:
++    case INTEGER:
++    case BIGINT:
++      return true;
++    default:
++      return false;
++    }
+   }
+ 
+   /**
+@@ -149,4 +315,40 @@ public class Sarg<C extends Comparable<C>> implements Comparable<Sarg<C>> {
+         && rangeSet.complement().asRanges().stream()
+             .allMatch(RangeSets::isPoint);
+   }
++
++  /**
++   * Utility for evaluating the cost of a Sarg.
++   */
++  class SargCost {
++    /**
++     * Cost for a comparison option.
++     */
++    static final double COMPARISON_COST = 1.0;
++
++    /**
++     * Cost of a logical option.
++     */
++    static final double LOGICAL_OP_COST = 0.2;
++
++    /**
++     * Gets the cost of a list of range evaluations combined by logical or.
++     */
++    double getCost(Collection<Range<Long>> ranges) {
++      return (ranges.size() - 1) * LOGICAL_OP_COST
++          + ranges.stream().mapToDouble(r -> getCost(r)).sum();
++    }
++
++    /**
++     * Gets the cost for evaluating a single range.
++     */
++    double getCost(Range<Long> range) {
++      if (range == EMPTY_RANGE) {
++        return 0;
++      } else if (RangeSets.isPoint(range)) {
++        return COMPARISON_COST;
++      } else {
++        return 2 * COMPARISON_COST + LOGICAL_OP_COST;
++      }
++    }
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 1ce9d9e74..0f54bce7a 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -816,7 +816,8 @@ class RelToSqlConverterTest {
+         .build();
+     final String expected = "SELECT *\n"
+         + "FROM \"scott\".\"EMP\"\n"
+-        + "WHERE \"EMPNO\" IN (0, 1, 2, 3) AND \"DEPTNO\" IN (5, 6, 7)";
++        + "WHERE \"EMPNO\" >= 0 AND \"EMPNO\" <= 3 AND (\"DEPTNO\" >= 5 AND "
++        + "\"DEPTNO\" <= 7)";
+     relFn(relFn).ok(expected);
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+index b8888348d..7845a4496 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+@@ -2953,4 +2953,60 @@ class RexProgramTest extends RexProgramTestBase {
+   @Test void testSimplifyVarbinary() {
+     checkSimplifyUnchanged(cast(cast(vInt(), tVarchar(true, 100)), tVarbinary(true)));
+   }
++
++  @Test void testSimplifyInValues() {
++    RexNode a = vIntNotNull(1);
++    RexNode n1 = literal(1);
++    RexNode n2 = literal(2);
++    RexNode n3 = literal(3);
++    RexNode n4 = literal(4);
++    RexNode n5 = literal(5);
++    RexNode n6 = literal(6);
++
++    // range merging performed
++    checkDigest(in(a, n1, n2, n3, n4, n5),
++        "SEARCH(?0.notNullInt1, Sarg[[1‥5]])");
++
++    // range merging performed when values are in a different order
++    checkDigest(in(a, n2, n3, n5, n4, n1),
++        "SEARCH(?0.notNullInt1, Sarg[[1‥5]])");
++
++    // range merging not performed because the merged expr has higher cost
++    checkDigest(in(a, n1, n2, n4, n5),
++        "SEARCH(?0.notNullInt1, Sarg[1, 2, 4, 5])");
++
++    // range merging performed because this time, the simplified expr is cheaper
++    checkDigest(in(a, n1, n2, n4, n5, n6),
++        "SEARCH(?0.notNullInt1, Sarg[[1‥2], [4‥6]])");
++
++    RexNode b = vDecimalNotNull(1);
++
++    // range merging not performed, because we only support discrete types
++    checkDigest(in(b, n1, n2, n3, n4, n5),
++        "SEARCH(?0.notNullDecimal1, Sarg[1, 2, 3, 4, 5])");
++  }
++
++  @Test void testSimplifyDiscreteOrs() {
++    RexNode a = vIntNotNull(1);
++    RexNode n1 = literal(1);
++    RexNode n2 = literal(2);
++    RexNode n3 = literal(3);
++    RexNode n4 = literal(4);
++    RexNode n5 = literal(5);
++    RexNode n6 = literal(6);
++
++    // input: a = 1 or a = 2 or a = 3 or a = 4 or a = 5
++    // simplified: a >= 1 and a <= 5
++    checkSimplify(or(eq(a, n1), eq(a, n2), eq(a, n3), eq(a, n4), eq(a, n5)),
++        "SEARCH(?0.notNullInt1, Sarg[[1‥5]])");
++
++    RexNode b = vIntNotNull(1);
++    RexNode c = vIntNotNull(2);
++
++    // input: (b = 1 or b = 2 or b = 3) or (c = 4 or c = 5 or c = 6)
++    // simplified: (b >= 1 and b <= 3) or (c >=4 and c <= 6)
++    checkSimplify(
++        or(eq(b, n1), eq(b, n2), eq(b, n3), eq(c, n4), eq(c, n5), eq(c, n6)),
++        "OR(SEARCH(?0.notNullInt1, Sarg[[1‥3]]), SEARCH(?0.notNullInt2, Sarg[[4‥6]]))");
++  }
+ }
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 46fdbd0ed..f77b18a68 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -3731,7 +3731,7 @@ group by deptno]]>
+         <Resource name="plan">
+             <![CDATA[
+ LogicalAggregate(group=[{0}], EXPR$1=[SUM($1) FILTER $2], EXPR$2=[COUNT()])
+-  LogicalProject(DEPTNO=[$7], $f1=[*($5, 2)], $f2=[SEARCH($0, Sarg[(-∞‥1), (1‥2), (2‥+∞)])])
++  LogicalProject(DEPTNO=[$7], $f1=[*($5, 2)], $f2=[SEARCH($0, Sarg[(-∞‥0], [3‥+∞)])])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+@@ -6795,7 +6795,7 @@ group by deptno]]>
+         <Resource name="plan">
+             <![CDATA[
+ LogicalAggregate(group=[{0}], EXPR$1=[COLLECT($1) WITHIN GROUP ([2])], EXPR$2=[COUNT()])
+-  LogicalProject(DEPTNO=[$7], EMPNO=[$0], $f2=[SEARCH($0, Sarg[(-∞‥1), (1‥2), (2‥+∞)])])
++  LogicalProject(DEPTNO=[$7], EMPNO=[$0], $f2=[SEARCH($0, Sarg[(-∞‥0], [3‥+∞)])])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>

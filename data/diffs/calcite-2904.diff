@@ -1,0 +1,124 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/FireboltSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/FireboltSqlDialect.java
+index 71ca13187..0a43b6523 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/FireboltSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/FireboltSqlDialect.java
+@@ -28,11 +28,14 @@ import org.apache.calcite.sql.SqlLiteral;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.SqlBetweenOperator;
+ import org.apache.calcite.sql.fun.SqlFloorFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.util.RelToSqlConverterUtil;
+ 
++import org.apache.commons.lang3.StringUtils;
++
+ import com.google.common.collect.ImmutableList;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -42,6 +45,10 @@ import java.util.List;
+ import java.util.Locale;
+ import java.util.regex.Pattern;
+ 
++import static org.apache.calcite.sql.fun.SqlBetweenOperator.LOWER_OPERAND;
++import static org.apache.calcite.sql.fun.SqlBetweenOperator.UPPER_OPERAND;
++import static org.apache.calcite.sql.fun.SqlBetweenOperator.VALUE_OPERAND;
++
+ /**
+  * A SqlDialect implementation for the Firebolt database.
+  */
+@@ -54,6 +61,9 @@ public class FireboltSqlDialect extends SqlDialect {
+   public static final SqlDialect DEFAULT =
+       new FireboltSqlDialect(DEFAULT_CONTEXT);
+ 
++  static final SqlWriter.FrameType FRAME_TYPE =
++      SqlWriter.FrameTypeEnum.create("BETWEEN");
++
+   /** Creates a FireboltSqlDialect. */
+   public FireboltSqlDialect(Context context) {
+     super(context);
+@@ -190,10 +200,33 @@ public class FireboltSqlDialect extends SqlDialect {
+             timeUnitNode.getParserPosition());
+         SqlFloorFunction.unparseDatetimeFunction(writer, call2, "DATE_TRUNC", false);
+         break;
++      case BETWEEN:
++        SqlBetweenOperator sqlBetweenOperator = (SqlBetweenOperator) call.getOperator();
++        if (sqlBetweenOperator.flag == SqlBetweenOperator.Flag.ASYMMETRIC) {
++          final SqlWriter.Frame frame =
++              writer.startList(FRAME_TYPE, StringUtils.EMPTY, StringUtils.EMPTY);
++          call.operand(VALUE_OPERAND).unparse(writer, sqlBetweenOperator.getLeftPrec(), 0);
++          unparseBetweenOperatorRightSide(writer, call, sqlBetweenOperator, frame);
++        } else {
++          super.unparseCall(writer, call, leftPrec, rightPrec);
++        }
++        break;
+ 
+       default:
+         super.unparseCall(writer, call, leftPrec, rightPrec);
+       }
+     }
+   }
++
++  private void unparseBetweenOperatorRightSide(SqlWriter writer, SqlCall call,
++      SqlBetweenOperator sqlBetweenOperator, SqlWriter.Frame frame) {
++    writer.sep(sqlBetweenOperator.getName().contains("NOT BETWEEN") ? "NOT BETWEEN" : "BETWEEN");
++    final SqlNode lower = call.operand(LOWER_OPERAND);
++    final SqlNode upper = call.operand(UPPER_OPERAND);
++    int lowerPrec = new SqlBetweenOperator.AndFinder().containsAnd(lower) ? 100 : 0;
++    lower.unparse(writer, lowerPrec, lowerPrec);
++    writer.sep("AND");
++    upper.unparse(writer, 0, sqlBetweenOperator.getRightPrec());
++    writer.endList(frame);
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
+index 1030eca7a..c280b7cc3 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlBetweenOperator.java
+@@ -256,7 +256,7 @@ public class SqlBetweenOperator extends SqlInfixOperator {
+   /**
+    * Finds an AND operator in an expression.
+    */
+-  private static class AndFinder extends SqlBasicVisitor<Void> {
++  public static class AndFinder extends SqlBasicVisitor<Void> {
+     @Override public Void visit(SqlCall call) {
+       final SqlOperator operator = call.getOperator();
+       if (operator == SqlStdOperatorTable.AND) {
+@@ -265,7 +265,7 @@ public class SqlBetweenOperator extends SqlInfixOperator {
+       return super.visit(call);
+     }
+ 
+-    boolean containsAnd(SqlNode node) {
++    public boolean containsAnd(SqlNode node) {
+       try {
+         node.accept(this);
+         return false;
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index 38da13a74..77b07d27f 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -30,6 +30,7 @@ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlSetOption;
+ import org.apache.calcite.sql.SqlWriterConfig;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.FireboltSqlDialect;
+ import org.apache.calcite.sql.dialect.SparkSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParser.Config;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+@@ -10275,6 +10276,15 @@ public class SqlParserTest {
+     assertThat(hoisted.substitute(SqlParserTest::varToStr), is(expected2));
+   }
+ 
++  @Test void testBetweenShouldNotIncludeAsymmetricKeywordForFireboltDialect() {
++    sql("select * from employee where hire_date BETWEEN ASYMMETRIC TIMESTAMP "
++        + "'2018-03-01 00:00:00' AND TIMESTAMP '2018-03-15 23:59:59.999'\n ")
++        .withDialect(FireboltSqlDialect.DEFAULT)
++        .ok("SELECT *\nFROM \"EMPLOYEE\"\nWHERE (\"HIRE_DATE\" "
++            + "BETWEEN TIMESTAMP '2018-03-01 "
++            + "00:00:00' AND TIMESTAMP '2018-03-15 23:59:59.999')");
++  }
++
+   protected static String varToStr(Hoist.Variable v) {
+     if (v.node instanceof SqlLiteral) {
+       SqlLiteral literal = (SqlLiteral) v.node;

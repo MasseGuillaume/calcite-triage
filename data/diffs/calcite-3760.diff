@@ -1,0 +1,688 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 5387acd8c..6e8e04811 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -71,8 +71,10 @@ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexLocalRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexOver;
++import org.apache.calcite.rex.RexPermuteInputsShuttle;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexShuttle;
++import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexSqlStandardConvertletTable;
+ import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexToSqlNodeConverter;
+@@ -93,6 +95,7 @@ import org.apache.calcite.sql.type.MultisetSqlType;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
++import org.apache.calcite.util.BitSets;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Litmus;
+ import org.apache.calcite.util.Pair;
+@@ -121,6 +124,7 @@ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.BitSet;
+ import java.util.Collection;
++import java.util.Collections;
+ import java.util.Comparator;
+ import java.util.Deque;
+ import java.util.HashMap;
+@@ -130,7 +134,10 @@ import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.NavigableSet;
++import java.util.NoSuchElementException;
+ import java.util.Set;
++import java.util.SortedMap;
++import java.util.TreeMap;
+ import java.util.TreeSet;
+ import java.util.function.Supplier;
+ import java.util.stream.Collectors;
+@@ -4724,4 +4731,306 @@ public abstract class RelOptUtil {
+       this.outerJoin = outerJoin;
+     }
+   }
++
++  /**
++   * Utility to infer predicates from one side of the join that apply on the
++   * other side.
++   *
++   * <p>Contract is:<ul>
++   *
++   * <li>initialize with a {@link org.apache.calcite.rel.core.Join} and
++   * optional predicates applicable on its left and right subtrees.
++   *
++   * <li>you can
++   * then ask it for equivalentPredicate(s) given a predicate.
++   *
++   * </ul>
++   *
++   * <p>So for:
++   * <ol>
++   * <li>'<code>R1(x) join R2(y) on x = y</code>' a call for
++   * equivalentPredicates on '<code>x &gt; 7</code>' will return '
++   * <code>[y &gt; 7]</code>'
++   * <li>'<code>R1(x) join R2(y) on x = y join R3(z) on y = z</code>' a call for
++   * equivalentPredicates on the second join '<code>x &gt; 7</code>' will return
++   * </ol>
++   */
++  public static List<RexNode> inferPredicatesFromJoin(Join joinRel, JoinRelType joinType,
++      List<RexNode> aboveFilters) {
++    RelOptCluster cluster = joinRel.getCluster();
++    RexBuilder rexBuilder = cluster.getRexBuilder();
++    final RexExecutor executor =
++        Util.first(cluster.getPlanner().getExecutor(), RexUtil.EXECUTOR);
++    final RexSimplify simplify =
++        new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, executor);
++    return new JoinConditionBasedPredicateInference(joinRel, joinType, aboveFilters, simplify)
++        .inferPredicates();
++  }
++
++  private static class JoinConditionBasedPredicateInference {
++    final Join joinRel;
++    final JoinRelType joinType;
++    final int nSysFields;
++    final int nFieldsLeft;
++    final int nFieldsRight;
++    final ImmutableBitSet leftFieldsBitSet;
++    final ImmutableBitSet rightFieldsBitSet;
++    final ImmutableBitSet allFieldsBitSet;
++    @SuppressWarnings("JdkObsolete")
++    SortedMap<Integer, BitSet> equivalence;
++    final Map<RexNode, ImmutableBitSet> exprFields;
++    final Set<RexNode> allExprs;
++    final Set<RexNode> equalityPredicates;
++    final List<RexNode> aboveFilters;
++    final RexSimplify simplify;
++
++    JoinConditionBasedPredicateInference(Join joinRel, JoinRelType joinType,
++        List<RexNode> aboveFilters, RexSimplify simplify) {
++      super();
++      this.joinRel = joinRel;
++      this.joinType = joinType;
++      this.simplify = simplify;
++      this.nFieldsLeft = joinRel.getLeft().getRowType().getFieldList().size();
++      this.nFieldsRight = joinRel.getRight().getRowType().getFieldList().size();
++      this.nSysFields = joinRel.getSystemFieldList().size();
++      this.leftFieldsBitSet =
++          ImmutableBitSet.range(nSysFields, nSysFields + nFieldsLeft);
++      this.rightFieldsBitSet =
++          ImmutableBitSet.range(nSysFields + nFieldsLeft,
++              nSysFields + nFieldsLeft + nFieldsRight);
++      this.allFieldsBitSet =
++          ImmutableBitSet.range(0, nSysFields + nFieldsLeft + nFieldsRight);
++
++      this.exprFields = new HashMap<>();
++      this.allExprs = new HashSet<>();
++      this.aboveFilters = aboveFilters;
++
++      for (RexNode r : aboveFilters) {
++        exprFields.put(r, RelOptUtil.InputFinder.bits(r));
++        allExprs.add(r);
++      }
++
++      equivalence = new TreeMap<>();
++      equalityPredicates = new HashSet<>();
++      for (int i = 0; i < nSysFields + nFieldsLeft + nFieldsRight; i++) {
++        equivalence.put(i, BitSets.of(i));
++      }
++
++      // Only process equivalences found in the join conditions. Processing
++      // Equivalences from the left or right side infer predicates that are
++      // already present in the Tree below the join.
++      List<RexNode> exprs = RelOptUtil.conjunctions(joinRel.getCondition());
++
++      final EquivalenceFinder eF = new EquivalenceFinder();
++      exprs.forEach(input -> input.accept(eF));
++
++      equivalence = BitSets.closure(equivalence);
++    }
++
++    public List<RexNode> inferPredicates() {
++      final List<RexNode> inferredPredicates = new ArrayList<>();
++      final Set<RexNode> allExprs = new HashSet<>(this.allExprs);
++      switch (joinType) {
++      case SEMI:
++      case INNER:
++      case LEFT:
++      case ANTI:
++        infer(aboveFilters, allExprs, inferredPredicates,
++            joinType == JoinRelType.LEFT ? rightFieldsBitSet : allFieldsBitSet);
++        break;
++      default:
++        break;
++      }
++      switch (joinType) {
++      case SEMI:
++      case INNER:
++      case RIGHT:
++        infer(aboveFilters, allExprs, inferredPredicates,
++            joinType == JoinRelType.RIGHT ? leftFieldsBitSet : allFieldsBitSet);
++        break;
++      default:
++        break;
++      }
++      return inferredPredicates;
++    }
++
++    private void infer(List<RexNode> aboveFilters, Set<RexNode> allExprs,
++        List<RexNode> inferredPredicates, ImmutableBitSet inferringFields) {
++      for (RexNode r : aboveFilters) {
++        if (equalityPredicates.contains(r)) {
++          continue;
++        }
++        for (Mapping m : mappings(r)) {
++          RexNode tr =
++              r.accept(
++                  new RexPermuteInputsShuttle(m, joinRel.getInput(0),
++                      joinRel.getInput(1)));
++          // Filter predicates can be already simplified, so we should work with
++          // simplified RexNode versions as well. It also allows to prevent of having
++          // some duplicates in result pulledUpPredicates
++          RexNode simplifiedTarget =
++              simplify.simplifyFilterPredicates(RelOptUtil.conjunctions(tr));
++          if (simplifiedTarget == null) {
++            simplifiedTarget = joinRel.getCluster().getRexBuilder().makeLiteral(false);
++          }
++          if (checkTarget(inferringFields, allExprs, tr)
++              && checkTarget(inferringFields, allExprs, simplifiedTarget)) {
++            inferredPredicates.add(simplifiedTarget);
++            allExprs.add(simplifiedTarget);
++          }
++        }
++      }
++    }
++
++    Iterable<Mapping> mappings(final RexNode predicate) {
++      final ImmutableBitSet fields =
++          requireNonNull(exprFields.get(predicate),
++              () -> "exprFields.get(predicate) is null for " + predicate);
++      if (fields.cardinality() == 0) {
++        return Collections.emptyList();
++      }
++      return () -> new ExprsItr(fields);
++    }
++
++    private static boolean checkTarget(ImmutableBitSet inferringFields,
++        Set<RexNode> allExprs, RexNode tr) {
++      return inferringFields.contains(RelOptUtil.InputFinder.bits(tr))
++          && !allExprs.contains(tr)
++          && !isAlwaysTrue(tr);
++    }
++
++    /**
++     * Find expressions of the form 'col_x = col_y'.
++     */
++    class EquivalenceFinder extends RexVisitorImpl<Void> {
++      protected EquivalenceFinder() {
++        super(true);
++      }
++
++      @Override public Void visitCall(RexCall call) {
++        if (call.getOperator().getKind() == SqlKind.EQUALS) {
++          int lPos = pos(call.getOperands().get(0));
++          int rPos = pos(call.getOperands().get(1));
++          if (lPos != -1 && rPos != -1) {
++            markAsEquivalent(lPos, rPos);
++            equalityPredicates.add(call);
++          }
++        }
++        return null;
++      }
++    }
++
++    private void markAsEquivalent(int p1, int p2) {
++      BitSet b =
++          requireNonNull(equivalence.get(p1),
++              () -> "equivalence.get(p1) for " + p1);
++      b.set(p2);
++
++      b =
++          requireNonNull(equivalence.get(p2),
++              () -> "equivalence.get(p2) for " + p2);
++      b.set(p1);
++    }
++
++    class ExprsItr implements Iterator<Mapping> {
++      final int[] columns;
++      final BitSet[] columnSets;
++      final int[] iterationIdx;
++      @Nullable Mapping nextMapping;
++      boolean firstCall;
++
++      @SuppressWarnings("JdkObsolete")
++      ExprsItr(ImmutableBitSet fields) {
++        nextMapping = null;
++        columns = new int[fields.cardinality()];
++        columnSets = new BitSet[fields.cardinality()];
++        iterationIdx = new int[fields.cardinality()];
++        for (int j = 0, i = fields.nextSetBit(0); i >= 0; i = fields
++            .nextSetBit(i + 1), j++) {
++          columns[j] = i;
++          int fieldIndex = i;
++          columnSets[j] =
++              requireNonNull(equivalence.get(i),
++                  () -> "equivalence.get(i) is null for " + fieldIndex
++                      + ", " + equivalence);
++          iterationIdx[j] = 0;
++        }
++        firstCall = true;
++      }
++
++      @Override public boolean hasNext() {
++        if (firstCall) {
++          initializeMapping();
++          firstCall = false;
++        } else {
++          computeNextMapping(iterationIdx.length - 1);
++        }
++        return nextMapping != null;
++      }
++
++      @Override public Mapping next() {
++        if (nextMapping == null) {
++          throw new NoSuchElementException();
++        }
++        return nextMapping;
++      }
++
++      @Override public void remove() {
++        throw new UnsupportedOperationException();
++      }
++
++      private void computeNextMapping(int level) {
++        int t = columnSets[level].nextSetBit(iterationIdx[level]);
++        if (t < 0) {
++          if (level == 0) {
++            nextMapping = null;
++          } else {
++            int tmp = columnSets[level].nextSetBit(0);
++            requireNonNull(nextMapping, "nextMapping").set(columns[level], tmp);
++            iterationIdx[level] = tmp + 1;
++            computeNextMapping(level - 1);
++          }
++        } else {
++          requireNonNull(nextMapping, "nextMapping").set(columns[level], t);
++          iterationIdx[level] = t + 1;
++        }
++      }
++
++      private void initializeMapping() {
++        nextMapping =
++            Mappings.create(MappingType.PARTIAL_FUNCTION,
++                nSysFields + nFieldsLeft + nFieldsRight,
++                nSysFields + nFieldsLeft + nFieldsRight);
++        for (int i = 0; i < columnSets.length; i++) {
++          BitSet c = columnSets[i];
++          int t = c.nextSetBit(iterationIdx[i]);
++          if (t < 0) {
++            nextMapping = null;
++            return;
++          }
++          nextMapping.set(columns[i], t);
++          iterationIdx[i] = t + 1;
++        }
++      }
++    }
++
++    private static int pos(RexNode expr) {
++      if (expr instanceof RexInputRef) {
++        return ((RexInputRef) expr).getIndex();
++      }
++      return -1;
++    }
++
++    private static boolean isAlwaysTrue(RexNode predicate) {
++      if (predicate instanceof RexCall) {
++        RexCall c = (RexCall) predicate;
++        if (c.getOperator().getKind() == SqlKind.EQUALS) {
++          int lPos = pos(c.getOperands().get(0));
++          int rPos = pos(c.getOperands().get(1));
++          return lPos != -1 && lPos == rPos;
++        }
++      }
++      return predicate.isAlwaysTrue();
++    }
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
+index f9b64bc1c..26bbaa4a1 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterJoinRule.java
+@@ -108,6 +108,14 @@ public abstract class FilterJoinRule<C extends FilterJoinRule.Config>
+     // (t1.a = 1 OR t1.b = 3)
+     // (t2.a = 2 OR t2.b = 4)
+ 
++    // infer filter conditions with simplified joinType
++    final List<RexNode> inferredPredicates =
++        config.enablePredicatesInference()
++            ? RelOptUtil.inferPredicatesFromJoin(join, joinType, origAboveFilters)
++            : new ArrayList<>();
++
++    aboveFilters.addAll(inferredPredicates);
++
+     // Try to push down above filters. These are typically where clause
+     // filters. They can be pushed down if they are not on the NULL
+     // generating side.
+@@ -124,6 +132,27 @@ public abstract class FilterJoinRule<C extends FilterJoinRule.Config>
+       filterPushed = true;
+     }
+ 
++    // Not all derived predicates are valuable, many of those are repeated, e.g. for query:
++    //
++    //   select * from table1 join table2
++    //     on table1.x = table2.x and table1.y = table2.y
++    //   where table1.x + table2.y < 1200
++    //
++    // based on these conditions, we can infer the following new filter conditions:
++    //   cond1: table1.x + table1.y < 1200, which can be pushed down to table1,
++    //   cond2: table2.x + table2.y < 1200, which can be pushed down to table2,
++    //   cond3: table2.x + table1.y < 1200, which is repeated and should be removed.
++    //
++    // Basically, if a derived filter cannot be pushed down, it should be removed.
++    // So here try to remove these possible repeated predicates like cond3.
++    // TODO: try to remove original but no more useful conditions like table1.x + table2.y < 1200
++    inferredPredicates.removeAll(leftFilters);
++    inferredPredicates.removeAll(rightFilters);
++    inferredPredicates.removeAll(origAboveFilters);
++    inferredPredicates.removeAll(origAboveFilters);
++    aboveFilters.removeAll(inferredPredicates);
++    joinFilters.removeAll(inferredPredicates);
++
+     // Move join filters up if needed
+     validateJoinFilters(aboveFilters, joinFilters, join, joinType);
+ 
+@@ -452,7 +481,8 @@ public abstract class FilterJoinRule<C extends FilterJoinRule.Config>
+           .of((join, joinType, exp) -> true)
+           .withOperandSupplier(b ->
+               b.operand(Join.class).anyInputs())
+-          .withSmart(true);
++          .withSmart(true)
++          .withEnablePredicatesInference(false);
+ 
+       @Override default JoinConditionPushRule toRule() {
+         return new JoinConditionPushRule(this);
+@@ -512,7 +542,8 @@ public abstract class FilterJoinRule<C extends FilterJoinRule.Config>
+               .withOperandSupplier(b0 ->
+                   b0.operand(Filter.class).oneInput(b1 ->
+                       b1.operand(Join.class).anyInputs()))
+-              .withSmart(true);
++              .withSmart(true)
++              .withEnablePredicatesInference(false);
+ 
+       @Override default FilterIntoJoinRule toRule() {
+         return new FilterIntoJoinRule(this);
+@@ -537,9 +568,22 @@ public abstract class FilterJoinRule<C extends FilterJoinRule.Config>
+       return false;
+     }
+ 
++    /** Whether to enable predicates inference. In some cases, this can be useful,
++     * as it can try to infer more filter conditions based on the current conditions
++     * to reduce the amount of data involved in the calculation. However, predicate
++     * inference will try to enumerate all possible combinations, which can take a lot
++     * of time and space when the cardinality is large. Please be careful when enabling
++     * this unless you know exactly what you are doing. */
++    @Value.Default default boolean enablePredicatesInference() {
++      return false;
++    }
++
+     /** Sets {@link #isSmart()}. */
+     Config withSmart(boolean smart);
+ 
++    /** Sets {@link #enablePredicatesInference()}. */
++    Config withEnablePredicatesInference(boolean enablePredicatesInference);
++
+     /** Predicate that returns whether a filter is valid in the ON clause of a
+      * join for this particular kind of join. If not, Calcite will push it back to
+      * above the join. */
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 7e58a5b77..197802526 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -2967,6 +2967,97 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  private static RelOptRule getPredicatesInferenceEnabledFilterIntoJoinRule() {
++    return CoreRules.FILTER_INTO_JOIN.config
++        .withSmart(true)
++        .withEnablePredicatesInference(true)
++        .as(FilterJoinRule.FilterIntoJoinRule.FilterIntoJoinRuleConfig.class)
++        .toRule();
++  }
++
++  private static RelOptRule getPredicatesInferenceEnabledJoinConditionPushRule() {
++    return CoreRules.JOIN_CONDITION_PUSH.config
++        .withSmart(true)
++        .withEnablePredicatesInference(true)
++        .as(FilterJoinRule.JoinConditionPushRule.JoinConditionPushRuleConfig.class)
++        .toRule();
++  }
++
++  /** Test case for predicates inference for Inner Join */
++  @Test void testJoinPredicatesInference1() {
++    // test simple inference
++    final String sql = "SELECT *\n"
++        + "FROM sales.dept d INNER JOIN sales.emp e\n"
++        + "ON d.deptno = e.deptno\n"
++        + "WHERE e.deptno < 20 AND d.deptno > 10";
++
++    sql(sql)
++        .withRule(
++            getPredicatesInferenceEnabledFilterIntoJoinRule(),
++            getPredicatesInferenceEnabledJoinConditionPushRule())
++        .check();
++  }
++
++  /** Test case for predicates inference for Inner Join */
++  @Test void testJoinPredicatesInference2() {
++    // test range merging
++    final String sql = "SELECT *\n"
++        + "FROM sales.dept d INNER JOIN sales.emp e\n"
++        + "ON d.deptno = e.deptno\n"
++        + "WHERE e.deptno < 40 AND e.deptno > 20 AND d.deptno > 10 AND d.deptno < 30";
++
++    sql(sql)
++        .withRule(
++            getPredicatesInferenceEnabledFilterIntoJoinRule(),
++            getPredicatesInferenceEnabledJoinConditionPushRule())
++        .check();
++  }
++
++  /** Test case for predicates inference for Inner Join */
++  @Test void testJoinPredicatesInference3() {
++    // test 'in' predicates
++    final String sql = "SELECT *\n"
++        + "FROM sales.dept d INNER JOIN sales.emp e\n"
++        + "ON d.deptno = e.deptno\n"
++        + "WHERE e.deptno in (20, 30, 40)";
++
++    sql(sql)
++        .withRule(
++            getPredicatesInferenceEnabledFilterIntoJoinRule(),
++            getPredicatesInferenceEnabledJoinConditionPushRule())
++        .check();
++  }
++
++  /** Test case for predicates inference for Inner Join */
++  @Test void testJoinPredicatesInference4() {
++    // test expression
++    final String sql = "SELECT *\n"
++        + "FROM sales.emp e INNER JOIN sales.bonus b\n"
++        + "ON e.deptno = b.sal AND e.empno = b.comm\n"
++        + "WHERE e.deptno + b.comm < 100";
++
++    sql(sql)
++        .withRule(
++            getPredicatesInferenceEnabledFilterIntoJoinRule(),
++            getPredicatesInferenceEnabledJoinConditionPushRule())
++        .check();
++  }
++
++  /** Test case for predicates inference for Left Outer Join */
++  @Test void testJoinPredicatesInference5() {
++    // test simple inference
++    final String sql = "SELECT *\n"
++        + "FROM sales.dept d LEFT JOIN sales.emp e\n"
++        + "ON d.deptno = e.deptno\n"
++        + "WHERE e.deptno < 20 AND d.deptno > 10";
++
++    sql(sql)
++        .withRule(
++            getPredicatesInferenceEnabledFilterIntoJoinRule(),
++            getPredicatesInferenceEnabledJoinConditionPushRule())
++        .check();
++  }
++
+   /** Tests that filters are combined if they are identical. */
+   @Test void testMergeFilter() {
+     final String sql = "select name from (\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 855a6d568..9b2053326 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -5746,6 +5746,142 @@ LogicalProject(DEPTNO=[$7])
+     LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
+       LogicalFilter(condition=[IS NOT NULL($3)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinPredicatesInference1">
++    <Resource name="sql">
++      <![CDATA[SELECT *
++FROM sales.dept d INNER JOIN sales.emp e
++ON d.deptno = e.deptno
++WHERE e.deptno < 20 AND d.deptno > 10]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalFilter(condition=[AND(<($9, 20), >($0, 10))])
++    LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++    LogicalFilter(condition=[SEARCH($0, Sarg[(10..20)])])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalFilter(condition=[SEARCH($7, Sarg[(10..20)])])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinPredicatesInference2">
++    <Resource name="sql">
++      <![CDATA[SELECT *
++FROM sales.dept d INNER JOIN sales.emp e
++ON d.deptno = e.deptno
++WHERE e.deptno < 40 AND e.deptno > 20 AND d.deptno > 10 AND d.deptno < 30]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalFilter(condition=[AND(<($9, 40), >($9, 20), >($0, 10), <($0, 30))])
++    LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++    LogicalFilter(condition=[SEARCH($0, Sarg[(20..30)])])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalFilter(condition=[SEARCH($7, Sarg[(20..30)])])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinPredicatesInference3">
++    <Resource name="sql">
++      <![CDATA[SELECT *
++FROM sales.dept d INNER JOIN sales.emp e
++ON d.deptno = e.deptno
++WHERE e.deptno in (20, 30, 40)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalFilter(condition=[OR(=($9, 20), =($9, 30), =($9, 40))])
++    LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++    LogicalFilter(condition=[SEARCH($0, Sarg[20, 30, 40])])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalFilter(condition=[SEARCH($7, Sarg[20, 30, 40])])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinPredicatesInference4">
++    <Resource name="sql">
++      <![CDATA[SELECT *
++FROM sales.emp e INNER JOIN sales.bonus b
++ON e.deptno = b.sal AND e.empno = b.comm
++WHERE e.deptno + b.comm < 100]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], ENAME0=[$9], JOB0=[$10], SAL0=[$11], COMM0=[$12])
++  LogicalFilter(condition=[<(+($7, $12), 100)])
++    LogicalJoin(condition=[AND(=($7, $11), =($0, $12))], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalTableScan(table=[[CATALOG, SALES, BONUS]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], ENAME0=[$9], JOB0=[$10], SAL0=[$11], COMM0=[$12])
++  LogicalJoin(condition=[AND(=($7, $11), =($0, $12), <(+($7, $12), 100))], joinType=[inner])
++    LogicalFilter(condition=[<(+($7, $0), 100)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalFilter(condition=[<(+($2, $3), 100)])
++      LogicalTableScan(table=[[CATALOG, SALES, BONUS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJoinPredicatesInference5">
++    <Resource name="sql">
++      <![CDATA[SELECT *
++FROM sales.dept d LEFT JOIN sales.emp e
++ON d.deptno = e.deptno
++WHERE e.deptno < 20 AND d.deptno > 10]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalFilter(condition=[AND(<($9, 20), >($0, 10))])
++    LogicalJoin(condition=[=($0, $9)], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[CAST($2):INTEGER], ENAME=[CAST($3):VARCHAR(20)], JOB=[CAST($4):VARCHAR(10)], MGR=[$5], HIREDATE=[CAST($6):TIMESTAMP(0)], SAL=[CAST($7):INTEGER], COMM=[CAST($8):INTEGER], DEPTNO0=[CAST($9):INTEGER], SLACKER=[CAST($10):BOOLEAN])
++    LogicalJoin(condition=[=($0, $9)], joinType=[inner])
++      LogicalFilter(condition=[SEARCH($0, Sarg[(10..20)])])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalFilter(condition=[SEARCH($7, Sarg[(10..20)])])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

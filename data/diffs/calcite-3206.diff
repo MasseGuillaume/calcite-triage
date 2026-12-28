@@ -1,0 +1,208 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+index 3dd420ea2..56f3f2c97 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+@@ -1099,20 +1099,7 @@ public class RelToSqlConverter extends SqlImplementor
+     final List<SqlNode> orderBySqlList = new ArrayList<>();
+     if (e.getOrderKeys() != null) {
+       for (RelFieldCollation fc : e.getOrderKeys().getFieldCollations()) {
+-        if (fc.nullDirection != RelFieldCollation.NullDirection.UNSPECIFIED) {
+-          boolean first =
+-              fc.nullDirection == RelFieldCollation.NullDirection.FIRST;
+-          SqlNode nullDirectionNode =
+-              dialect.emulateNullDirection(context.field(fc.getFieldIndex()),
+-                  first, fc.direction.isDescending());
+-          if (nullDirectionNode != null) {
+-            orderBySqlList.add(nullDirectionNode);
+-            fc =
+-                new RelFieldCollation(fc.getFieldIndex(), fc.getDirection(),
+-                    RelFieldCollation.NullDirection.UNSPECIFIED);
+-          }
+-        }
+-        orderBySqlList.add(context.toSql(fc));
++        context.addOrderItem(orderBySqlList, fc);
+       }
+     }
+     final SqlNodeList orderByList =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 6517440c5..ac76a4f54 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -1122,6 +1122,11 @@ public abstract class SqlImplementor {
+     }
+ 
+     void addOrderItem(List<SqlNode> orderByList, RelFieldCollation field) {
++      // If the field being ordered on is a Literal value, we can safely skip it.
++      if (!dialect.getConformance().isSortByLiteralAllowed()
++          && field(field.getFieldIndex()) instanceof SqlLiteral) {
++        return;
++      }
+       if (field.nullDirection != RelFieldCollation.NullDirection.UNSPECIFIED) {
+         final boolean first =
+             field.nullDirection == RelFieldCollation.NullDirection.FIRST;
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+index 3205a48b4..2b6988b61 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+@@ -49,6 +49,10 @@ public abstract class SqlAbstractConformance implements SqlConformance {
+     return SqlConformanceEnum.DEFAULT.isSortByOrdinal();
+   }
+ 
++  @Override public boolean isSortByLiteralAllowed() {
++    return SqlConformanceEnum.DEFAULT.isSortByLiteralAllowed();
++  }
++
+   @Override public boolean isSortByAlias() {
+     return SqlConformanceEnum.DEFAULT.isSortByAlias();
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+index b8501f02f..0f0a5bd45 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+@@ -303,6 +303,21 @@ public interface SqlConformance {
+    */
+   boolean isInsertSubsetColumnsAllowed();
+ 
++  /**
++   * Whether the dialect is able to ORDER BY literal values.
++   *
++   * <p>This flag is used to filter out literal values in the
++   * order by clause of dialects that don't support them.
++   *
++   * <p>Returns false if the dialect errors when a literal
++   * value is present in ORDER BY, true otherwise.
++   *
++   * <p>Among the built-in conformance levels, false in
++   * {@link SqlConformanceEnum#BIG_QUERY};
++   * true otherwise
++   */
++  boolean isSortByLiteralAllowed();
++
+   /**
+    * Whether directly alias array items in UNNEST.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+index a610f19f1..1d1403a39 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+@@ -161,6 +161,15 @@ public enum SqlConformanceEnum implements SqlConformance {
+     }
+   }
+ 
++  @Override public boolean isSortByLiteralAllowed() {
++    switch (this) {
++    case BIG_QUERY:
++      return false;
++    default:
++      return true;
++    }
++  }
++
+   @Override public boolean isSortByAlias() {
+     switch (this) {
+     case DEFAULT:
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
+index c8e2f7cdd..3e7a94b24 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
+@@ -95,6 +95,10 @@ public class SqlDelegatingConformance implements SqlConformance {
+     return delegate.isInsertSubsetColumnsAllowed();
+   }
+ 
++  @Override public boolean isSortByLiteralAllowed() {
++    return delegate.isSortByLiteralAllowed();
++  }
++
+   @Override public boolean allowAliasUnnestItems() {
+     return delegate.allowAliasUnnestItems();
+   }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 3eafff29d..dc89642f8 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.rel.hint.HintStrategyTable;
+ import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalFilter;
++import org.apache.calcite.rel.rel2sql.RelToSqlConverterTest.Sql;
+ import org.apache.calcite.rel.rules.AggregateJoinTransposeRule;
+ import org.apache.calcite.rel.rules.AggregateProjectMergeRule;
+ import org.apache.calcite.rel.rules.CoreRules;
+@@ -54,6 +55,7 @@ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlWriter;
+ import org.apache.calcite.sql.SqlWriterConfig;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.BigQuerySqlDialect;
+ import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.dialect.HiveSqlDialect;
+ import org.apache.calcite.sql.dialect.JethroDataSqlDialect;
+@@ -1917,7 +1919,13 @@ class RelToSqlConverterTest {
+         .dialect(nonOrdinalDialect())
+         .ok("SELECT JOB, ENAME\n"
+             + "FROM scott.EMP\n"
+-            + "ORDER BY 1, '23', 12, ENAME, 34 DESC NULLS LAST");
++            + "ORDER BY 1, '23', 12, ENAME, 34 DESC NULLS LAST")
++        // In the case the dialect cannot ORDER BY literal values (such as BigQuery)
++        // remove them entirely.
++        .dialect(BigQuerySqlDialect.DEFAULT)
++        .ok("SELECT JOB, ENAME\n"
++            + "FROM scott.EMP\n"
++            + "ORDER BY ENAME IS NULL, ENAME");
+   }
+ 
+   @Test void testNoNeedRewriteOrderByConstantsForOver() {
+@@ -1928,6 +1936,41 @@ class RelToSqlConverterTest {
+         + "FROM \"foodmart\".\"employee\"");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5724">[CALCITE-5724]
++   * Test the ORDER BY is properly removed when all literal nodes are filtered out
++   * in a dialect that doesn't support ORDER BY literals</a>.
++   */
++  @Test void testRemoveEmptyOrderByClause() {
++    String query = "select 5, \"product_id\" from \"product\"\n"
++        + "order by 1";
++    final String expectedBq = "SELECT 5, product_id\n"
++        + "FROM foodmart.product";
++    final String expectedMySql = "SELECT 5, `product_id`\n"
++        + "FROM `foodmart`.`product`\n"
++        + "ORDER BY 5 IS NULL, '5'";
++    sql(query)
++        .withBigQuery()
++        .ok(expectedBq)
++        .withMysql()
++        .ok(expectedMySql);
++  }
++
++  @Test void testRemoveNonOrdinaryLiterals() {
++    String query = "select date '2000-01-01' as d, \"product_id\" from \"product\"\n"
++        + "order by d";
++    final String expectedBq = "SELECT DATE '2000-01-01' AS D, product_id\n"
++        + "FROM foodmart.product";
++    final String expectedMySql = "SELECT DATE '2000-01-01' AS `D`, `product_id`\n"
++        + "FROM `foodmart`.`product`\n"
++        + "ORDER BY DATE '2000-01-01' IS NULL, DATE '2000-01-01'";
++    sql(query)
++        .withBigQuery()
++        .ok(expectedBq)
++        .withMysql()
++        .ok(expectedMySql);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5510">[CALCITE-5510]
+    * RelToSqlConverter don't support sort by ordinal when sort by column is an expression</a>.
+diff --git a/piglet/src/main/java/org/apache/calcite/piglet/PigRelToSqlConverter.java b/piglet/src/main/java/org/apache/calcite/piglet/PigRelToSqlConverter.java
+index 752cd7ccf..6c2e9048b 100644
+--- a/piglet/src/main/java/org/apache/calcite/piglet/PigRelToSqlConverter.java
++++ b/piglet/src/main/java/org/apache/calcite/piglet/PigRelToSqlConverter.java
+@@ -102,7 +102,7 @@ public class PigRelToSqlConverter extends RelToSqlConverter {
+ 
+       final List<SqlNode> orderList = Expressions.list();
+       for (RelFieldCollation orderKey : winGroup.collation().getFieldCollations()) {
+-        orderList.add(builder.context.toSql(orderKey));
++        builder.addOrderItem(orderList, orderKey);
+       }
+ 
+       final SqlNode sqlWindow =

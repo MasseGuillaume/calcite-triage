@@ -1,0 +1,193 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
+index 94ef9c321..cff5babb7 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
+@@ -55,6 +55,7 @@ import java.util.Set;
+ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel {
+ 
+   private final ImmutableBitSet requiredColumns;
++  private final Join originalJoin;
+   protected EnumerableBatchNestedLoopJoin(
+       RelOptCluster cluster,
+       RelTraitSet traits,
+@@ -63,9 +64,11 @@ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel
+       RexNode condition,
+       Set<CorrelationId> variablesSet,
+       ImmutableBitSet requiredColumns,
+-      JoinRelType joinType) {
++      JoinRelType joinType,
++      Join originalJoin) {
+     super(cluster, traits, ImmutableList.of(), left, right, condition, variablesSet, joinType);
+     this.requiredColumns = requiredColumns;
++    this.originalJoin = originalJoin;
+   }
+ 
+   public static EnumerableBatchNestedLoopJoin create(
+@@ -74,7 +77,8 @@ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel
+       RexNode condition,
+       ImmutableBitSet requiredColumns,
+       Set<CorrelationId> variablesSet,
+-      JoinRelType joinType) {
++      JoinRelType joinType,
++      Join originalJoin) {
+     final RelOptCluster cluster = left.getCluster();
+     final RelMetadataQuery mq = cluster.getMetadataQuery();
+     final RelTraitSet traitSet =
+@@ -89,7 +93,12 @@ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel
+         condition,
+         variablesSet,
+         requiredColumns,
+-        joinType);
++        joinType,
++        originalJoin);
++  }
++
++  public Join getOriginalJoin() {
++    return originalJoin;
+   }
+ 
+   @Override public @Nullable Pair<RelTraitSet, List<RelTraitSet>> passThroughTraits(
+@@ -116,7 +125,7 @@ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel
+       RexNode condition, RelNode left, RelNode right, JoinRelType joinType,
+       boolean semiJoinDone) {
+     return new EnumerableBatchNestedLoopJoin(getCluster(), traitSet,
+-        left, right, condition, variablesSet, requiredColumns, joinType);
++        left, right, condition, variablesSet, requiredColumns, joinType, originalJoin);
+   }
+ 
+   @Override public @Nullable RelOptCost computeSelfCost(
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoinRule.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoinRule.java
+index d7accbd70..5c326dd7d 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoinRule.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoinRule.java
+@@ -147,7 +147,8 @@ public class EnumerableBatchNestedLoopJoinRule
+             join.getCondition(),
+             requiredColumns.build(),
+             correlationIds,
+-            join.getJoinType()));
++            join.getJoinType(),
++            join));
+   }
+ 
+   /** Rule configuration. */
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java
+index b7393823b..9c5995bd2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdRowCount.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rel.metadata;
+ 
++import org.apache.calcite.adapter.enumerable.EnumerableBatchNestedLoopJoin;
+ import org.apache.calcite.adapter.enumerable.EnumerableLimit;
+ import org.apache.calcite.plan.volcano.RelSubset;
+ import org.apache.calcite.rel.RelNode;
+@@ -181,6 +182,11 @@ public class RelMdRowCount
+     return mq.getRowCount(rel.getInput());
+   }
+ 
++  // Ensures that EnumerableBatchNestedLoopJoin has the same rowCount as the join that originated it
++  public @Nullable Double getRowCount(EnumerableBatchNestedLoopJoin join, RelMetadataQuery mq) {
++    return mq.getRowCount(join.getOriginalJoin());
++  }
++
+   public @Nullable Double getRowCount(Join rel, RelMetadataQuery mq) {
+     return RelMdUtil.getJoinRowCount(mq, rel, rel.getCondition());
+   }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 24155414e..864a430d9 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ package org.apache.calcite.test;
++
++import org.apache.calcite.adapter.enumerable.EnumerableBatchNestedLoopJoin;
+ import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+ import org.apache.calcite.adapter.enumerable.EnumerableLimit;
+ import org.apache.calcite.adapter.enumerable.EnumerableMergeJoin;
+@@ -796,6 +798,41 @@ public class RelMetadataTest {
+     sql(sql).assertThatRowCount(is(1D), is(1D), is(1D));
+   }
+ 
++  @Test void testRowCountEnumerableBatchNestedLoopJoin() {
++    final List<JoinRelType> supportedBatchNestedLoopJoinTypes =
++        Arrays.asList(JoinRelType.INNER, JoinRelType.LEFT, JoinRelType.SEMI, JoinRelType.ANTI);
++
++    for (JoinRelType joinRelType : supportedBatchNestedLoopJoinTypes) {
++      final RelBuilder builder = RelBuilder.create(RelBuilderTest.config().build());
++      final RelNode relNode1 = builder
++          .scan("EMP")
++          .project(builder.field("DEPTNO"))
++          .scan("DEPT")
++          .project(builder.field("DEPTNO"))
++          .join(
++              joinRelType,
++              builder.equals(
++                  builder.field(2, 0, 0),
++                  builder.field(2, 1, 0)))
++          .build();
++
++      final RelMetadataQuery mq = relNode1.getCluster().getMetadataQuery();
++      assertThat(relNode1, instanceOf(LogicalJoin.class));
++      final Double rowCount1 = mq.getRowCount(relNode1);
++
++      // Program to convert LogicalJoin into EnumerableBatchNestedLoopJoin
++      final HepProgram program = new HepProgramBuilder()
++          .addRuleInstance(EnumerableRules.ENUMERABLE_BATCH_NESTED_LOOP_JOIN_RULE)
++          .build();
++      final HepPlanner hepPlanner = new HepPlanner(program);
++      hepPlanner.setRoot(relNode1);
++      final RelNode relNode2 = hepPlanner.findBestExp();
++      assertThat(relNode2, instanceOf(EnumerableBatchNestedLoopJoin.class));
++      final Double rowCount2 = mq.getRowCount(relNode2);
++      assertThat(rowCount2, equalTo(rowCount1));
++    }
++  }
++
+   // ----------------------------------------------------------------------
+   // Tests for computeSelfCost.cpu
+   // ----------------------------------------------------------------------
+diff --git a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableBatchNestedLoopJoinTest.java b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableBatchNestedLoopJoinTest.java
+index 36e141a8d..ff6191101 100644
+--- a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableBatchNestedLoopJoinTest.java
++++ b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableBatchNestedLoopJoinTest.java
+@@ -226,6 +226,8 @@ class EnumerableBatchNestedLoopJoinTest {
+             + "join locations l on e.empid <> l.empid and d.deptno = l.empid")
+         .withHook(Hook.PLANNER, (Consumer<RelOptPlanner>) planner -> {
+           planner.removeRule(EnumerableRules.ENUMERABLE_CORRELATE_RULE);
++          planner.removeRule(EnumerableRules.ENUMERABLE_MERGE_JOIN_RULE);
++          planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+           // Use a small batch size, otherwise we will run into Janino's
+           // "InternalCompilerException: Code of method grows beyond 64 KB".
+           planner.addRule(
+diff --git a/core/src/test/resources/org/apache/calcite/rel/metadata/janino/GeneratedMetadata_RowCountHandler.java b/core/src/test/resources/org/apache/calcite/rel/metadata/janino/GeneratedMetadata_RowCountHandler.java
+index cef8019f1..cec12251e 100644
+--- a/core/src/test/resources/org/apache/calcite/rel/metadata/janino/GeneratedMetadata_RowCountHandler.java
++++ b/core/src/test/resources/org/apache/calcite/rel/metadata/janino/GeneratedMetadata_RowCountHandler.java
+@@ -60,7 +60,9 @@ public final class GeneratedMetadata_RowCountHandler
+   private java.lang.Double getRowCount_(
+       org.apache.calcite.rel.RelNode r,
+       org.apache.calcite.rel.metadata.RelMetadataQuery mq) {
+-    if (r instanceof org.apache.calcite.adapter.enumerable.EnumerableLimit) {
++    if (r instanceof org.apache.calcite.adapter.enumerable.EnumerableBatchNestedLoopJoin) {
++      return provider0.getRowCount((org.apache.calcite.adapter.enumerable.EnumerableBatchNestedLoopJoin) r, mq);
++    } else if (r instanceof org.apache.calcite.adapter.enumerable.EnumerableLimit) {
+       return provider0.getRowCount((org.apache.calcite.adapter.enumerable.EnumerableLimit) r, mq);
+     } else if (r instanceof org.apache.calcite.plan.volcano.RelSubset) {
+       return provider0.getRowCount((org.apache.calcite.plan.volcano.RelSubset) r, mq);
+diff --git a/site/_docs/history.md b/site/_docs/history.md
+index 553ca1c58..2f49683b3 100644
+--- a/site/_docs/history.md
++++ b/site/_docs/history.md
+@@ -43,6 +43,9 @@ z.
+ #### Breaking Changes
+ {: #breaking-1-37-0}
+ 
++* Due to [<a href="https://issues.apache.org/jira/browse/CALCITE-6236">CALCITE-6236</a>] `EnumerableBatchNestedLoopJoin`
++  now requires an additional parameter when it is created: the `Join` that originated it.
++
+ Compatibility: This release is tested on Linux, macOS, Microsoft Windows;
+ using JDK/OpenJDK versions 8 to 19;
+ Guava versions 21.0 to 32.1.3-jre;

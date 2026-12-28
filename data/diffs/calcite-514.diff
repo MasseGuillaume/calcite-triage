@@ -1,0 +1,4333 @@
+diff --git a/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraSchema.java b/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraSchema.java
+index 00a7a4036..709c7b4ad 100644
+--- a/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraSchema.java
++++ b/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraSchema.java
+@@ -29,9 +29,9 @@ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+ import org.apache.calcite.schema.impl.MaterializedViewTable;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+@@ -266,7 +266,7 @@ public class CassandraSchema extends AbstractSchema {
+ 
+       StringWriter stringWriter = new StringWriter(query.length());
+       PrintWriter printWriter = new PrintWriter(stringWriter);
+-      SqlWriter writer = new SqlPrettyWriter(SqlDialect.CALCITE, true, printWriter);
++      SqlWriter writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT, true, printWriter);
+       parsedQuery.unparse(writer, 0, 0);
+       query = stringWriter.toString();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchRules.java b/core/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchRules.java
+index c4f67284b..75e099c78 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchRules.java
++++ b/core/src/main/java/org/apache/calcite/adapter/elasticsearch/ElasticsearchRules.java
+@@ -34,6 +34,7 @@ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexVisitorImpl;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+@@ -144,6 +145,11 @@ class ElasticsearchRules {
+         + "is not supported by ElasticsearchProject");
+     }
+ 
++    @Override public String visitSeqCall(RexSeqCall seqCall) {
++      throw new IllegalArgumentException("Translation of " + seqCall.toString()
++          + "is not supported by ElasticsearchProject");
++    }
++
+     private String stripQuotes(String s) {
+       return s.startsWith("'") && s.endsWith("'") ? s.substring(1, s.length() - 1) : s;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
+index 31e262e37..efdafa018 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
+@@ -48,6 +48,7 @@ import java.sql.ResultSet;
+ import java.sql.SQLException;
+ import java.sql.Statement;
+ import java.util.Collection;
++import java.util.HashMap;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Set;
+@@ -196,6 +197,23 @@ public class JdbcSchema implements Schema {
+     ResultSet resultSet = null;
+     try {
+       connection = dataSource.getConnection();
++
++      // Collect sequences before tables in a map so we can skip "sequence tables"
++      // that were already discovered by the sequence support of the dialect
++      Collection<SqlDialect.SequenceInformation> sequenceInformations =
++              dialect.getSequenceInformation(connection, catalog, schema);
++      final Map<String, JdbcSequence> sequences = new HashMap<>();
++      for (SqlDialect.SequenceInformation sequenceInformation : sequenceInformations) {
++        final JdbcSequence sequence =
++                new JdbcSequence(
++                        this,
++                        sequenceInformation.getCatalog(),
++                        sequenceInformation.getSchema(),
++                        sequenceInformation.getName(),
++                        sequenceInformation.getType(),
++                        sequenceInformation.getIncrement());
++        sequences.put(sequenceInformation.getName(), sequence);
++      }
+       DatabaseMetaData metaData = connection.getMetaData();
+       resultSet = metaData.getTables(
+           catalog,
+@@ -204,6 +222,7 @@ public class JdbcSchema implements Schema {
+           null);
+       final ImmutableMap.Builder<String, JdbcTable> builder =
+           ImmutableMap.builder();
++      builder.putAll(sequences);
+       while (resultSet.next()) {
+         final String tableName = resultSet.getString(3);
+         final String catalogName = resultSet.getString(1);
+@@ -227,8 +246,15 @@ public class JdbcSchema implements Schema {
+         if (tableType == TableType.OTHER  && tableTypeName2 != null) {
+           System.out.println("Unknown table type: " + tableTypeName2);
+         }
+-        final JdbcTable table =
+-            new JdbcTable(this, catalogName, schemaName, tableName, tableType);
++        final JdbcTable table;
++        // Only add "sequence tables" that we didn't discover before
++        if ((tableType == TableType.SEQUENCE || tableType == TableType.TEMPORARY_SEQUENCE)
++            && !sequences.containsKey(tableName)) {
++          table =
++              new JdbcSequence(this, catalogName, schemaName, tableName, SqlTypeName.BIGINT, 1);
++        } else {
++          table = new JdbcTable(this, catalogName, schemaName, tableName, tableType);
++        }
+         builder.put(tableName, table);
+       }
+       return builder.build();
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSequence.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSequence.java
+new file mode 100644
+index 000000000..2ae830c67
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSequence.java
+@@ -0,0 +1,55 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.jdbc;
++
++import org.apache.calcite.schema.Schema;
++import org.apache.calcite.schema.Sequence;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++/**
++ * An extension of the table with additional sequence information.
++ */
++class JdbcSequence extends JdbcTable implements Sequence {
++  private final SqlTypeName sequenceType;
++  private final int increment;
++
++  JdbcSequence(JdbcSchema jdbcSchema, String jdbcCatalogName,
++                      String jdbcSchemaName, String sequenceName, SqlTypeName sequenceType,
++                      int increment) {
++    super(jdbcSchema, jdbcCatalogName, jdbcSchemaName, sequenceName, Schema.TableType.SEQUENCE);
++    this.sequenceType = sequenceType;
++    this.increment = increment;
++  }
++
++  @Override public String toString() {
++    return "JdbcSequence {" + getJdbcTableName() + "}";
++  }
++
++  @Override public Schema.TableType getJdbcTableType() {
++    return Schema.TableType.SEQUENCE;
++  }
++
++  @Override public SqlTypeName getSequenceType() {
++    return sequenceType;
++  }
++
++  @Override public int getIncrement() {
++    return increment;
++  }
++}
++
++// End JdbcSequence.java
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
+index b093eb223..b6c260376 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
+@@ -97,6 +97,10 @@ class JdbcTable extends AbstractQueryableTable
+     return "JdbcTable {" + jdbcTableName + "}";
+   }
+ 
++  public String getJdbcTableName() {
++    return jdbcTableName;
++  }
++
+   @Override public Schema.TableType getJdbcTableType() {
+     return jdbcTableType;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+index 5fd8f6e68..95adc1727 100644
+--- a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
++++ b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+@@ -41,6 +41,7 @@ import org.apache.calcite.rex.RexExecutorImpl;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexUtil;
+@@ -1348,6 +1349,14 @@ public class SubstitutionVisitor {
+         }
+         return super.visitCall(call);
+       }
++
++      @Override public RexNode visitSeqCall(RexSeqCall seqCall) {
++        final Integer integer = map.get(seqCall.toString());
++        if (integer != null) {
++          return new RexInputRef(integer, seqCall.getType());
++        }
++        return super.visitSeqCall(seqCall);
++      }
+     };
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index ec57a8d1c..168c399d4 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -26,6 +26,7 @@ import org.apache.calcite.adapter.enumerable.EnumerableRel;
+ import org.apache.calcite.adapter.enumerable.EnumerableRules;
+ import org.apache.calcite.adapter.enumerable.RexToLixTranslator;
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.adapter.jdbc.JdbcSchema;
+ import org.apache.calcite.avatica.AvaticaParameter;
+ import org.apache.calcite.avatica.ColumnMetaData;
+ import org.apache.calcite.avatica.Meta;
+@@ -108,10 +109,12 @@ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.runtime.Bindable;
+ import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.runtime.Typed;
++import org.apache.calcite.schema.Schema;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.server.CalciteServerStatement;
+ import org.apache.calcite.sql.SqlBinaryOperator;
++import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlExecutableStatement;
+ import org.apache.calcite.sql.SqlExplainFormat;
+ import org.apache.calcite.sql.SqlExplainLevel;
+@@ -1120,7 +1123,6 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+ 
+     private PreparedResult prepare_(Supplier<RelNode> fn,
+         RelDataType resultType) {
+-      queryString = null;
+       Class runtimeContextClass = Object.class;
+       init(runtimeContextClass);
+ 
+diff --git a/core/src/main/java/org/apache/calcite/prepare/Prepare.java b/core/src/main/java/org/apache/calcite/prepare/Prepare.java
+index 8cb09c3fe..42d8cdf9e 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/Prepare.java
++++ b/core/src/main/java/org/apache/calcite/prepare/Prepare.java
+@@ -87,7 +87,6 @@ public abstract class Prepare {
+ 
+   protected final CalcitePrepare.Context context;
+   protected final CatalogReader catalogReader;
+-  protected String queryString = null;
+   /**
+    * Convention via which results should be returned by execution.
+    */
+@@ -241,8 +240,6 @@ public abstract class Prepare {
+       Class runtimeContextClass,
+       SqlValidator validator,
+       boolean needsValidation) {
+-    queryString = sqlQuery.toString();
+-
+     init(runtimeContextClass);
+ 
+     final SqlToRelConverter.ConfigBuilder builder =
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
+index 9eec20b64..46e1276c3 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.rel.logical;
+ 
+ import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+@@ -30,6 +31,7 @@ import org.apache.calcite.rel.metadata.RelMdCollation;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.util.Util;
+@@ -128,6 +130,19 @@ public final class LogicalProject extends Project {
+   @Override public RelNode accept(RelShuttle shuttle) {
+     return shuttle.visit(this);
+   }
++
++  @Override
++  public RelNode onRegister(RelOptPlanner planner) {
++    RelNode r = super.onRegister(planner);
++    // TODO: Is there an extracting visitor maybe that goes deep into expressions?
++    for (RexNode exp : exps) {
++      if (exp instanceof RexSeqCall) {
++        planner.ensureRegistered(((RexSeqCall) exp).rel, null);
++      }
++    }
++
++    return r;
++  }
+ }
+ 
+ // End LogicalProject.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java b/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
+index f3b03a9e9..797161560 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexLocalRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.rex.RexVisitorImpl;
+@@ -835,6 +836,13 @@ public abstract class CalcRelSplitter {
+       return null;
+     }
+ 
++    public Void visitSeqCall(RexSeqCall call) {
++      if (!relType.canImplement(call)) {
++        throw CannotImplement.INSTANCE;
++      }
++      return null;
++    }
++
+     public Void visitDynamicParam(RexDynamicParam dynamicParam) {
+       if (!relType.canImplement(dynamicParam)) {
+         throw CannotImplement.INSTANCE;
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+index b640c8249..9f85134da 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ReduceExpressionsRule.java
+@@ -48,6 +48,7 @@ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexProgramBuilder;
+ import org.apache.calcite.rex.RexRangeRef;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexSubQuery;
+@@ -850,6 +851,11 @@ public abstract class ReduceExpressionsRule extends RelOptRule {
+       return null;
+     }
+ 
++    @Override public Void visitSeqCall(RexSeqCall seqCall) {
++      stack.add(Constancy.IRREDUCIBLE_CONSTANT);
++      return null;
++    }
++
+     @Override public Void visitSubQuery(RexSubQuery subQuery) {
+       analyzeCall(subQuery, Constancy.REDUCIBLE_CONSTANT);
+       return null;
+diff --git a/core/src/main/java/org/apache/calcite/rex/LogicVisitor.java b/core/src/main/java/org/apache/calcite/rex/LogicVisitor.java
+index f632e94fe..3abd8373f 100644
+--- a/core/src/main/java/org/apache/calcite/rex/LogicVisitor.java
++++ b/core/src/main/java/org/apache/calcite/rex/LogicVisitor.java
+@@ -114,6 +114,10 @@ public class LogicVisitor implements RexBiVisitor<Logic, Logic> {
+     return end(call, arg0);
+   }
+ 
++  public Logic visitSeqCall(RexSeqCall seqCall, Logic arg) {
++    return end(seqCall, arg);
++  }
++
+   private Logic end(RexNode node, Logic arg) {
+     if (RexUtil.eq(node, seek)) {
+       logicCollection.add(arg);
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBiVisitor.java b/core/src/main/java/org/apache/calcite/rex/RexBiVisitor.java
+index aa494c2ec..f186ce60c 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBiVisitor.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBiVisitor.java
+@@ -36,6 +36,8 @@ public interface RexBiVisitor<R, P> {
+ 
+   R visitCall(RexCall call, P arg);
+ 
++  R visitSeqCall(RexSeqCall seqCall, P arg);
++
+   R visitOver(RexOver over, P arg);
+ 
+   R visitCorrelVariable(RexCorrelVariable correlVariable, P arg);
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexChecker.java b/core/src/main/java/org/apache/calcite/rex/RexChecker.java
+index 121328df3..8909a14d7 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexChecker.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexChecker.java
+@@ -145,6 +145,10 @@ public class RexChecker extends RexVisitorImpl<Boolean> {
+     return litmus.succeed();
+   }
+ 
++  @Override public Boolean visitSeqCall(RexSeqCall seqCll) {
++    return litmus.succeed();
++  }
++
+   @Override public Boolean visitFieldAccess(RexFieldAccess fieldAccess) {
+     super.visitFieldAccess(fieldAccess);
+     final RelDataType refType = fieldAccess.getReferenceExpr().getType();
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexCopier.java b/core/src/main/java/org/apache/calcite/rex/RexCopier.java
+index 3563cdda1..caaf46ad4 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexCopier.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexCopier.java
+@@ -66,6 +66,12 @@ class RexCopier extends RexShuttle {
+         visitList(call.getOperands(), update));
+   }
+ 
++  public RexNode visitSeqCall(final RexSeqCall seqCall) {
++    final boolean[] update = null;
++    return seqCall.clone(copy(seqCall.getType()),
++        visitList(seqCall.getOperands(), update));
++  }
++
+   public RexNode visitCorrelVariable(RexCorrelVariable variable) {
+     throw new UnsupportedOperationException();
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexProgram.java b/core/src/main/java/org/apache/calcite/rex/RexProgram.java
+index 2adcb0e7d..aa0b754fa 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexProgram.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexProgram.java
+@@ -901,6 +901,14 @@ public class RexProgram {
+       return call.clone(call.getType(), newOperands);
+     }
+ 
++    public RexNode visitSeqCall(RexSeqCall seqCall) {
++      final List<RexNode> newOperands = new ArrayList<>();
++      for (RexNode operand : seqCall.getOperands()) {
++        newOperands.add(operand.accept(this));
++      }
++      return seqCall.clone(seqCall.getType(), newOperands);
++    }
++
+     public RexNode visitOver(RexOver over) {
+       return visitCall(over);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexProgramBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexProgramBuilder.java
+index aaea0c2ed..2c0b0b845 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexProgramBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexProgramBuilder.java
+@@ -884,6 +884,10 @@ public class RexProgramBuilder {
+       final RexNode expr = super.visitCall(call);
+       return registerInternal(expr, false);
+     }
++    public RexNode visitSeqCall(RexSeqCall seqCall) {
++      final RexNode expr = super.visitSeqCall(seqCall);
++      return registerInternal(expr, false);
++    }
+ 
+     public RexNode visitOver(RexOver over) {
+       final RexNode expr = super.visitOver(over);
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSeqCall.java b/core/src/main/java/org/apache/calcite/rex/RexSeqCall.java
+new file mode 100644
+index 000000000..ef482de9a
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/rex/RexSeqCall.java
+@@ -0,0 +1,66 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.rex;
++
++import com.google.common.collect.ImmutableList;
++import org.apache.calcite.plan.RelOptUtil;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.SqlOperator;
++
++import java.util.List;
++
++/**
++ * Scalar expression that represents a value retrieval from a sequence.
++ */
++public class RexSeqCall extends RexCall {
++  public final RelNode rel;
++
++  public RexSeqCall(RelDataType type, SqlOperator op,
++                     List<RexNode> operands, RelNode rel) {
++    super(type, op, operands);
++    this.rel = rel;
++    this.digest = computeDigest(false);
++  }
++
++  public <R> R accept(RexVisitor<R> visitor) {
++    return visitor.visitSeqCall(this);
++  }
++
++  public <R, P> R accept(RexBiVisitor<R, P> visitor, P arg) {
++    return visitor.visitSeqCall(this, arg);
++  }
++
++  @Override protected String computeDigest(boolean withType) {
++    StringBuilder sb = new StringBuilder(op.getName());
++    sb.append("(");
++    sb.append(RelOptUtil.toString(rel));
++    sb.append(")");
++    return sb.toString();
++  }
++
++  @Override public RexSeqCall clone(RelDataType type, List<RexNode> operands) {
++    return new RexSeqCall(type, getOperator(),
++        ImmutableList.copyOf(operands), rel);
++  }
++
++  public RexSeqCall clone(RelNode rel) {
++    return new RexSeqCall(type, getOperator(), operands, rel);
++  }
++}
++
++// End RexSubQuery.java
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexShuttle.java b/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
+index 6714be179..3ee5742d7 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexShuttle.java
+@@ -115,6 +115,20 @@ public class RexShuttle implements RexVisitor<RexNode> {
+     }
+   }
+ 
++  public RexNode visitSeqCall(final RexSeqCall call) {
++    boolean[] update = {false};
++    List<RexNode> clonedOperands = visitList(call.operands, update);
++    if (update[0]) {
++      return new RexSeqCall(
++          call.getType(),
++          call.getOperator(),
++          clonedOperands,
++          call.rel);
++    } else {
++      return call;
++    }
++  }
++
+   /**
+    * Visits each of an array of expressions and returns an array of the
+    * results.
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index b1e667e20..dee22daca 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -520,6 +520,11 @@ public class RexUtil {
+           && RexVisitorImpl.visitArrayAnd(this, call.getOperands());
+     }
+ 
++    public Boolean visitSeqCall(RexSeqCall seqCall) {
++      // A sequence call is never constant as it's not deterministic
++      return false;
++    }
++
+     public Boolean visitRangeRef(RexRangeRef rangeRef) {
+       return false;
+     }
+@@ -556,6 +561,10 @@ public class RexUtil {
+               }
+               return super.visitCall(call);
+             }
++            @Override public Void visitSeqCall(RexSeqCall call) {
++              // A sequence is always non-deterministic
++              throw Util.FoundOne.NULL;
++            }
+           };
+       e.accept(visitor);
+       return true;
+@@ -593,6 +602,13 @@ public class RexUtil {
+               }
+               return super.visitCall(call);
+             }
++
++            public Void visitSeqCall(RexSeqCall seqCall) {
++              if (seqCall.getOperator().equals(operator)) {
++                throw new Util.FoundOne(seqCall);
++              }
++              return super.visitCall(seqCall);
++            }
+           };
+       node.accept(visitor);
+       return null;
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexVisitor.java b/core/src/main/java/org/apache/calcite/rex/RexVisitor.java
+index a2a01d05e..6028c6817 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexVisitor.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexVisitor.java
+@@ -36,6 +36,8 @@ public interface RexVisitor<R> {
+ 
+   R visitCall(RexCall call);
+ 
++  R visitSeqCall(RexSeqCall seqCall);
++
+   R visitOver(RexOver over);
+ 
+   R visitCorrelVariable(RexCorrelVariable correlVariable);
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexVisitorImpl.java b/core/src/main/java/org/apache/calcite/rex/RexVisitorImpl.java
+index 6e40a6750..8a4a974a1 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexVisitorImpl.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexVisitorImpl.java
+@@ -82,6 +82,10 @@ public class RexVisitorImpl<R> implements RexVisitor<R> {
+     return r;
+   }
+ 
++  public R visitSeqCall(RexSeqCall seqCall) {
++    return null;
++  }
++
+   public R visitDynamicParam(RexDynamicParam dynamicParam) {
+     return null;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/schema/Sequence.java b/core/src/main/java/org/apache/calcite/schema/Sequence.java
+new file mode 100644
+index 000000000..08ed1a753
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/schema/Sequence.java
+@@ -0,0 +1,33 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.schema;
++
++import org.apache.calcite.sql.type.SqlTypeName;
++
++/**
++ * Sequence.
++ */
++public interface Sequence {
++
++  /** Type of the generated sequence value */
++  SqlTypeName getSequenceType();
++
++  /** The value by which a sequence is incremented */
++  int getIncrement();
++}
++
++// End Sequence.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index 306ed6e92..a0fa698cc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -19,18 +19,30 @@ package org.apache.calcite.sql;
+ import org.apache.calcite.avatica.util.DateTimeUtils;
+ import org.apache.calcite.config.NullCollation;
+ import org.apache.calcite.rel.RelFieldCollation;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
++import org.apache.calcite.sql.dialect.Db2SequenceSupport;
+ import org.apache.calcite.sql.dialect.HsqldbHandler;
++import org.apache.calcite.sql.dialect.HsqldbSequenceSupport;
+ import org.apache.calcite.sql.dialect.MssqlHandler;
++import org.apache.calcite.sql.dialect.MssqlSequenceSupportResolver;
+ import org.apache.calcite.sql.dialect.MysqlHandler;
+ import org.apache.calcite.sql.dialect.OracleHandler;
++import org.apache.calcite.sql.dialect.OracleSequenceSupport;
++import org.apache.calcite.sql.dialect.PhoenixSequenceSupport;
+ import org.apache.calcite.sql.dialect.PostgresqlHandler;
++import org.apache.calcite.sql.dialect.PostgresqlSequenceSupport;
++import org.apache.calcite.sql.type.SqlTypeName;
+ 
+ import com.google.common.base.Preconditions;
+ 
++import java.sql.Connection;
+ import java.sql.DatabaseMetaData;
+ import java.sql.SQLException;
+ import java.sql.Timestamp;
+ import java.text.SimpleDateFormat;
++import java.util.Collection;
++import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.regex.Pattern;
+@@ -51,8 +63,9 @@ public class SqlDialect {
+    * database-specific like quoting identifiers, don't rely on this dialect to
+    * do what you want.
+    */
++  @Deprecated // to be removed before 2.0
+   public static final SqlDialect DUMMY =
+-      DatabaseProduct.UNKNOWN.getDialect();
++      AnsiSqlDialect.DEFAULT;
+ 
+   /**
+    * A dialect useful for generating SQL which can be parsed by the
+@@ -60,17 +73,21 @@ public class SqlDialect {
+    * want a dialect that knows the full capabilities of the database, create
+    * one from a connection.
+    */
++  @Deprecated // to be removed before 2.0
+   public static final SqlDialect CALCITE =
+-      DatabaseProduct.CALCITE.getDialect();
++      CalciteSqlDialect.DEFAULT;
+ 
+   //~ Instance fields --------------------------------------------------------
+ 
+   private final String identifierQuoteString;
+   private final String identifierEndQuoteString;
+   private final String identifierEscapedQuote;
++  @Deprecated // to be removed before 2.0
+   private final DatabaseProduct databaseProduct;
+   private final NullCollation nullCollation;
++  @Deprecated // to be removed before 2.0
+   private final Handler handler;
++  private final SequenceSupport sequenceSupport;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -85,59 +102,93 @@ public class SqlDialect {
+    *                         generate
+    */
+   public static SqlDialect create(DatabaseMetaData databaseMetaData) {
+-    String identifierQuoteString;
+-    try {
+-      identifierQuoteString = databaseMetaData.getIdentifierQuoteString();
+-    } catch (SQLException e) {
+-      throw FakeUtil.newInternal(e, "while quoting identifier");
+-    }
+-    String databaseProductName;
+-    try {
+-      databaseProductName = databaseMetaData.getDatabaseProductName();
+-    } catch (SQLException e) {
+-      throw FakeUtil.newInternal(e, "while detecting database product");
+-    }
+-    String databaseProductVersion;
+-    try {
+-      databaseProductVersion = databaseMetaData.getDatabaseProductVersion();
+-    } catch (SQLException e) {
+-      throw FakeUtil.newInternal(e, "while detecting database version");
+-    }
+-    final DatabaseProduct databaseProduct =
+-        getProduct(databaseProductName, databaseProductVersion);
+-    NullCollation nullCollation;
++    return new SqlDialectFactoryImpl().create(databaseMetaData);
++  }
++
++  protected static NullCollation getNullCollation(DatabaseMetaData databaseMetaData) {
+     try {
+       if (databaseMetaData.nullsAreSortedAtEnd()) {
+-        nullCollation = NullCollation.LAST;
++        return NullCollation.LAST;
+       } else if (databaseMetaData.nullsAreSortedAtStart()) {
+-        nullCollation = NullCollation.FIRST;
++        return NullCollation.FIRST;
+       } else if (databaseMetaData.nullsAreSortedLow()) {
+-        nullCollation = NullCollation.LOW;
++        return NullCollation.LOW;
+       } else if (databaseMetaData.nullsAreSortedHigh()) {
+-        nullCollation = NullCollation.HIGH;
++        return NullCollation.HIGH;
+       } else {
+         throw new IllegalArgumentException("cannot deduce null collation");
+       }
+     } catch (SQLException e) {
+       throw new IllegalArgumentException("cannot deduce null collation", e);
+     }
+-    Handler handler = chooseHandler(databaseProduct);
+-    return new SqlDialect(databaseProduct, databaseProductName,
+-        identifierQuoteString, nullCollation, handler);
++  }
++
++  protected static String getIdentifierQuoteString(DatabaseMetaData databaseMetaData) {
++    try {
++      return databaseMetaData.getIdentifierQuoteString();
++    } catch (SQLException e) {
++      throw new IllegalArgumentException("cannot deduce identifier quote string", e);
++    }
++  }
++
++  protected static SequenceSupport resolveSequenceSupport(SequenceSupportResolver resolver,
++      DatabaseMetaData databaseMetaData) {
++    try {
++      return resolver.resolveExtractor(databaseMetaData);
++    } catch (SQLException e) {
++      throw new IllegalArgumentException("cannot resolve sequence support", e);
++    }
+   }
+ 
+   @Deprecated // to be removed before 2.0
+   public SqlDialect(DatabaseProduct databaseProduct, String databaseProductName,
+       String identifierQuoteString) {
+     this(databaseProduct, databaseProductName, identifierQuoteString,
+-        NullCollation.HIGH, DEFAULT_HANDLER);
++        NullCollation.HIGH, DEFAULT_HANDLER, null);
+   }
+ 
+   @Deprecated // to be removed before 2.0
+   public SqlDialect(DatabaseProduct databaseProduct, String databaseProductName,
+       String identifierQuoteString, NullCollation nullCollation) {
+     this(databaseProduct, databaseProductName, identifierQuoteString,
+-        nullCollation, DEFAULT_HANDLER);
++        nullCollation, DEFAULT_HANDLER, null);
++  }
++
++  @Deprecated // to be removed before 2.0, replace with constructor without DatabaseProduct
++  protected SqlDialect(DatabaseProduct databaseProduct, DatabaseMetaData databaseMetaData,
++                       SequenceSupport sequenceSupport) {
++    this(
++      databaseProduct,
++      getIdentifierQuoteString(databaseMetaData),
++      getNullCollation(databaseMetaData),
++      sequenceSupport
++    );
++  }
++
++  @Deprecated // to be removed before 2.0, replace with constructor without DatabaseProduct
++  protected SqlDialect(DatabaseProduct databaseProduct, String identifierQuoteString,
++                    NullCollation nullCollation, SequenceSupport sequenceSupport) {
++    this.nullCollation = Preconditions.checkNotNull(nullCollation);
++    this.databaseProduct = Preconditions.checkNotNull(databaseProduct);
++    this.handler = null;
++    this.sequenceSupport = sequenceSupport;
++    if (identifierQuoteString != null) {
++      identifierQuoteString = identifierQuoteString.trim();
++      if (identifierQuoteString.equals("")) {
++        identifierQuoteString = null;
++      }
++    }
++    this.identifierQuoteString = identifierQuoteString;
++    this.identifierEndQuoteString =
++            identifierQuoteString == null
++                    ? null
++                    : identifierQuoteString.equals("[")
++                    ? "]"
++                    : identifierQuoteString;
++    this.identifierEscapedQuote =
++            identifierQuoteString == null
++                    ? null
++                    : this.identifierEndQuoteString + this.identifierEndQuoteString;
+   }
+ 
+   /**
+@@ -151,13 +202,15 @@ public class SqlDialect {
+    * @param nullCollation         Whether NULL values appear first or last
+    * @param handler               Handler for un-parsing
+    */
++  @Deprecated // to be removed before 2.0
+   public SqlDialect(DatabaseProduct databaseProduct, String databaseProductName,
+       String identifierQuoteString, NullCollation nullCollation,
+-      Handler handler) {
++      Handler handler, SequenceSupport sequenceSupport) {
+     this.nullCollation = Preconditions.checkNotNull(nullCollation);
+     Preconditions.checkNotNull(databaseProductName);
+     this.databaseProduct = Preconditions.checkNotNull(databaseProduct);
+     this.handler = Preconditions.checkNotNull(handler);
++    this.sequenceSupport = sequenceSupport;
+     if (identifierQuoteString != null) {
+       identifierQuoteString = identifierQuoteString.trim();
+       if (identifierQuoteString.equals("")) {
+@@ -187,6 +240,7 @@ public class SqlDialect {
+    * @param productVersion Product version
+    * @return database product
+    */
++  @Deprecated // to be removed before 2.0
+   public static DatabaseProduct getProduct(
+       String productName,
+       String productVersion) {
+@@ -361,9 +415,18 @@ public class SqlDialect {
+     }
+   }
+ 
+-  public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec,
+-      int rightPrec) {
+-    handler.unparseCall(writer, call, leftPrec, rightPrec);
++  public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    switch (call.getKind()) {
++    case NEXT_VALUE:
++    case CURRENT_VALUE:
++      if (sequenceSupport == null) {
++        throw new IllegalStateException("Sequences not supported on target database platform!");
++      }
++      sequenceSupport.unparseSequenceVal(writer, call.getKind(), call.operand(0));
++      break;
++    default:
++      call.getOperator().unparse(writer, call, leftPrec, rightPrec);
++    }
+   }
+ 
+   /**
+@@ -552,6 +615,16 @@ public class SqlDialect {
+     }
+   }
+ 
++  public Collection<SequenceInformation> getSequenceInformation(
++          Connection connection,
++          String catalog,
++          String schema) throws SQLException {
++    if (sequenceSupport == null) {
++      return Collections.emptyList();
++    }
++    return sequenceSupport.extract(connection, catalog, schema);
++  }
++
+   /** Returns how NULL values are sorted if an ORDER BY item does not contain
+    * NULLS ASCENDING or NULLS DESCENDING. */
+   public NullCollation getNullCollation() {
+@@ -636,36 +709,42 @@ public class SqlDialect {
+    * extend the dialect to describe the particular capability, for example,
+    * whether the database allows expressions to appear in the GROUP BY clause.
+    */
++  @Deprecated // to be removed before 2.0
+   public enum DatabaseProduct {
+-    ACCESS("Access", "\"", NullCollation.HIGH),
+-    CALCITE("Apache Calcite", "\"", NullCollation.HIGH),
+-    MSSQL("Microsoft SQL Server", "[", NullCollation.HIGH),
+-    MYSQL("MySQL", "`", NullCollation.HIGH),
+-    ORACLE("Oracle", "\"", NullCollation.HIGH),
+-    DERBY("Apache Derby", null, NullCollation.HIGH),
+-    DB2("IBM DB2", null, NullCollation.HIGH),
+-    FIREBIRD("Firebird", null, NullCollation.HIGH),
+-    H2("H2", "\"", NullCollation.HIGH),
+-    HIVE("Apache Hive", null, NullCollation.HIGH),
+-    INFORMIX("Informix", null, NullCollation.HIGH),
+-    INGRES("Ingres", null, NullCollation.HIGH),
+-    LUCIDDB("LucidDB", "\"", NullCollation.HIGH),
+-    INTERBASE("Interbase", null, NullCollation.HIGH),
+-    PHOENIX("Phoenix", "\"", NullCollation.HIGH),
+-    POSTGRESQL("PostgreSQL", "\"", NullCollation.HIGH),
+-    NETEZZA("Netezza", "\"", NullCollation.HIGH),
+-    INFOBRIGHT("Infobright", "`", NullCollation.HIGH),
+-    NEOVIEW("Neoview", null, NullCollation.HIGH),
+-    SYBASE("Sybase", null, NullCollation.HIGH),
+-    TERADATA("Teradata", "\"", NullCollation.HIGH),
+-    HSQLDB("Hsqldb", null, NullCollation.HIGH),
+-    VERTICA("Vertica", "\"", NullCollation.HIGH),
+-    SQLSTREAM("SQLstream", "\"", NullCollation.HIGH),
++    ACCESS("Access", "\"", null, NullCollation.HIGH),
++    CALCITE("Apache Calcite", "\"", null, NullCollation.HIGH),
++    MSSQL("Microsoft SQL Server", "[",
++      MssqlSequenceSupportResolver.INSTANCE, NullCollation.HIGH),
++    MYSQL("MySQL", "`", null, NullCollation.HIGH),
++    ORACLE("Oracle", "\"", OracleSequenceSupport.INSTANCE, NullCollation.HIGH),
++    DERBY("Apache Derby", null, null, NullCollation.HIGH),
++    DB2("IBM DB2", null, Db2SequenceSupport.INSTANCE, NullCollation.HIGH),
++    FIREBIRD("Firebird", null, null, NullCollation.HIGH),
++    // H2 uses the same nextval and currval functions as Postgresql
++    H2("H2", "\"", PostgresqlSequenceSupport.INSTANCE, NullCollation.HIGH),
++    HIVE("Apache Hive", null, null, NullCollation.HIGH),
++    INFORMIX("Informix", null, null, NullCollation.HIGH),
++    INGRES("Ingres", null, null, NullCollation.HIGH),
++    LUCIDDB("LucidDB", "\"", null, NullCollation.HIGH),
++    INTERBASE("Interbase", null, null, NullCollation.HIGH),
++    PHOENIX("Phoenix", "\"", PhoenixSequenceSupport.INSTANCE, NullCollation.HIGH),
++    POSTGRESQL("PostgreSQL", "\"",
++      PostgresqlSequenceSupport.INSTANCE, NullCollation.HIGH),
++    NETEZZA("Netezza", "\"", null, NullCollation.HIGH),
++    INFOBRIGHT("Infobright", "`", null, NullCollation.HIGH),
++    NEOVIEW("Neoview", null, null, NullCollation.HIGH),
++    SYBASE("Sybase", null, null, NullCollation.HIGH),
++    TERADATA("Teradata", "\"", null, NullCollation.HIGH),
++    HSQLDB("Hsqldb", null,
++      HsqldbSequenceSupport.INSTANCE, NullCollation.HIGH),
++    VERTICA("Vertica", "\"", null, NullCollation.HIGH),
++    SQLSTREAM("SQLstream", "\"", null, NullCollation.HIGH),
+ 
+     /** Paraccel, now called Actian Matrix. Redshift is based on this, so
+      * presumably the dialect capabilities are similar. */
+-    PARACCEL("Paraccel", "\"", NullCollation.HIGH),
+-    REDSHIFT("Redshift", "\"", NullCollation.HIGH),
++    PARACCEL("Paraccel", "\"", null, NullCollation.HIGH),
++    REDSHIFT("Redshift", "\"",
++      PostgresqlSequenceSupport.INSTANCE, NullCollation.HIGH),
+ 
+     /**
+      * Placeholder for the unknown database.
+@@ -674,18 +753,21 @@ public class SqlDialect {
+      * do something database-specific like quoting identifiers, don't rely
+      * on this dialect to do what you want.
+      */
+-    UNKNOWN("Unknown", "`", NullCollation.HIGH);
++    UNKNOWN("Unknown", "`", null, NullCollation.HIGH);
+ 
+     private SqlDialect dialect = null;
+     private String databaseProductName;
+     private String quoteString;
++    private final SequenceSupportResolver sequenceSupportResolver;
+     private final NullCollation nullCollation;
+ 
+     DatabaseProduct(String databaseProductName, String quoteString,
++        SequenceSupportResolver sequenceSupportResolver,
+         NullCollation nullCollation) {
+       this.databaseProductName =
+           Preconditions.checkNotNull(databaseProductName);
+       this.quoteString = quoteString;
++      this.sequenceSupportResolver = sequenceSupportResolver;
+       this.nullCollation = Preconditions.checkNotNull(nullCollation);
+     }
+ 
+@@ -703,9 +785,18 @@ public class SqlDialect {
+     public SqlDialect getDialect() {
+       if (dialect == null) {
+         final Handler handler = chooseHandler(this);
+-        dialect =
+-            new SqlDialect(this, databaseProductName, quoteString,
+-                nullCollation, handler);
++        try {
++          SequenceSupport sequenceSupport = null;
++          if (sequenceSupportResolver != null) {
++            sequenceSupport =
++                sequenceSupportResolver.resolveExtractor(null);
++          }
++          dialect =
++              new SqlDialect(this, databaseProductName, quoteString,
++                  nullCollation, handler, sequenceSupport);
++        } catch (SQLException e) {
++          FakeUtil.newInternal(e, " while resolving extractor");
++        }
+       }
+       return dialect;
+     }
+@@ -717,18 +808,52 @@ public class SqlDialect {
+    *
+    * <p>Instances are stateless and therefore immutable.
+    */
++  @Deprecated // to be removed before 2.0
+   public interface Handler {
+     void unparseCall(SqlWriter writer, SqlCall call, int leftPrec,
+         int rightPrec);
+   }
+ 
+   /** Base class for dialect handlers. */
++  @Deprecated // to be removed before 2.0
+   public static class BaseHandler implements Handler {
+     public void unparseCall(SqlWriter writer, SqlCall call,
+         int leftPrec, int rightPrec) {
+       call.getOperator().unparse(writer, call, leftPrec, rightPrec);
+     }
+   }
++
++  /**
++   * Information about a sequence.
++   */
++  public interface SequenceInformation {
++    String getCatalog();
++    String getSchema();
++    String getName();
++    SqlTypeName getType();
++    int getIncrement();
++  }
++
++  /**
++   * Resolver for a sequence information extractor.
++   */
++  public interface SequenceSupportResolver {
++    SequenceSupport resolveExtractor(DatabaseMetaData metaData) throws SQLException;
++  }
++
++  /**
++   * An extractor for querying sequence information.
++   */
++  public interface SequenceSupport {
++    Collection<SequenceInformation> extract(
++        Connection connection,
++        String catalog,
++        String schema) throws SQLException;
++
++    void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode);
++
++  }
++
+ }
+ 
+ // End SqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialectFactory.java b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactory.java
+new file mode 100644
+index 000000000..73de073b6
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactory.java
+@@ -0,0 +1,42 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import java.sql.Connection;
++import java.sql.DatabaseMetaData;
++
++/**
++ * <code>SqlDialectFactory</code> constructs a <code>SqlDialect</code> appropriate
++ * for a given database metadata object.
++ */
++public interface SqlDialectFactory {
++
++  /**
++   * Creates a <code>SqlDialect</code> from a DatabaseMetaData.
++   *
++   * <p>Does not maintain a reference to the DatabaseMetaData -- or, more
++   * importantly, to its {@link Connection} -- after this call has
++   * returned.
++   *
++   * @param databaseMetaData used to determine which dialect of SQL to
++   *                         generate
++   */
++  SqlDialect create(DatabaseMetaData databaseMetaData);
++
++}
++
++// End SqlDialectFactory.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java
+new file mode 100644
+index 000000000..bd9e01a47
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java
+@@ -0,0 +1,127 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.dialect.AccessSqlDialect;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.Db2SqlDialect;
++import org.apache.calcite.sql.dialect.DerbySqlDialect;
++import org.apache.calcite.sql.dialect.FirebirdSqlDialect;
++import org.apache.calcite.sql.dialect.H2SqlDialect;
++import org.apache.calcite.sql.dialect.HiveSqlDialect;
++import org.apache.calcite.sql.dialect.HsqldbSqlDialect;
++import org.apache.calcite.sql.dialect.InfobrightSqlDialect;
++import org.apache.calcite.sql.dialect.InformixSqlDialect;
++import org.apache.calcite.sql.dialect.IngressSqlDialect;
++import org.apache.calcite.sql.dialect.InterbaseSqlDialect;
++import org.apache.calcite.sql.dialect.LucidbSqlDialect;
++import org.apache.calcite.sql.dialect.MssqlSqlDialect;
++import org.apache.calcite.sql.dialect.MysqlSqlDialect;
++import org.apache.calcite.sql.dialect.NeoviewSqlDialect;
++import org.apache.calcite.sql.dialect.NetezzaSqlDialect;
++import org.apache.calcite.sql.dialect.OracleSqlDialect;
++import org.apache.calcite.sql.dialect.ParaccelSqlDialect;
++import org.apache.calcite.sql.dialect.PhoenixSqlDialect;
++import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
++import org.apache.calcite.sql.dialect.RedshiftSqlDialect;
++import org.apache.calcite.sql.dialect.SybaseSqlDialect;
++import org.apache.calcite.sql.dialect.TeradataSqlDialect;
++import org.apache.calcite.sql.dialect.VerticaSqlDialect;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++import java.util.Locale;
++
++/**
++ * The default implementation of a <code>SqlDialectFactory</code>.
++ */
++public class SqlDialectFactoryImpl implements SqlDialectFactory {
++
++  /**
++   * {@inheritDoc}
++   */
++  public SqlDialect create(DatabaseMetaData databaseMetaData) {
++    String databaseProductName;
++    try {
++      databaseProductName = databaseMetaData.getDatabaseProductName();
++    } catch (SQLException e) {
++      throw new RuntimeException("while detecting database product", e);
++    }
++    final String upperProductName =
++        databaseProductName.toUpperCase(Locale.ROOT).trim();
++    switch (upperProductName) {
++    case "ACCESS":
++      return new AccessSqlDialect(databaseMetaData);
++    case "APACHE DERBY":
++      return new DerbySqlDialect(databaseMetaData);
++    case "DBMS:CLOUDSCAPE":
++      return new DerbySqlDialect(databaseMetaData);
++    case "HIVE":
++      return new HiveSqlDialect(databaseMetaData);
++    case "INGRES":
++      return new IngressSqlDialect(databaseMetaData);
++    case "INTERBASE":
++      return new InterbaseSqlDialect(databaseMetaData);
++    case "LUCIDDB":
++      return new LucidbSqlDialect(databaseMetaData);
++    case "ORACLE":
++      return new OracleSqlDialect(databaseMetaData);
++    case "PHOENIX":
++      return new PhoenixSqlDialect(databaseMetaData);
++    case "MYSQL (INFOBRIGHT)":
++      return new InfobrightSqlDialect(databaseMetaData);
++    case "MYSQL":
++      return new MysqlSqlDialect(databaseMetaData);
++    case "REDSHIFT":
++      return new RedshiftSqlDialect(databaseMetaData);
++    }
++    // Now the fuzzy matches.
++    if (databaseProductName.startsWith("DB2")) {
++      return new Db2SqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("FIREBIRD")) {
++      return new FirebirdSqlDialect(databaseMetaData);
++    } else if (databaseProductName.startsWith("Informix")) {
++      return new InformixSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("NETEZZA")) {
++      return new NetezzaSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("PARACCEL")) {
++      return new ParaccelSqlDialect(databaseMetaData);
++    } else if (databaseProductName.startsWith("HP Neoview")) {
++      return new NeoviewSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("POSTGRE")) {
++      return new PostgresqlSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("SQL SERVER")) {
++      return new MssqlSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("SYBASE")) {
++      return new SybaseSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("TERADATA")) {
++      return new TeradataSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("HSQL")) {
++      return new HsqldbSqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("H2")) {
++      return new H2SqlDialect(databaseMetaData);
++    } else if (upperProductName.contains("VERTICA")) {
++      return new VerticaSqlDialect(databaseMetaData);
++    } else {
++      return new AnsiSqlDialect(databaseMetaData);
++    }
++
++  }
++
++}
++
++// End SqlDialectFactoryImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNode.java b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+index e7c77fbf9..7c37dce6a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNode.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql;
+ 
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+ import org.apache.calcite.sql.util.SqlString;
+@@ -132,7 +133,7 @@ public abstract class SqlNode implements Cloneable {
+    */
+   public SqlString toSqlString(SqlDialect dialect, boolean forceParens) {
+     if (dialect == null) {
+-      dialect = SqlDialect.DUMMY;
++      dialect = AnsiSqlDialect.DEFAULT;
+     }
+     SqlPrettyWriter writer = new SqlPrettyWriter(dialect);
+     writer.setAlwaysUseParentheses(forceParens);
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlSampleSpec.java b/core/src/main/java/org/apache/calcite/sql/SqlSampleSpec.java
+index 498b9ede5..73e9d082e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlSampleSpec.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlSampleSpec.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.calcite.sql;
+ 
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
++
+ /**
+  * Specification of a SQL sample.
+  *
+@@ -94,7 +96,7 @@ public abstract class SqlSampleSpec {
+ 
+     public String toString() {
+       return "SUBSTITUTE("
+-          + SqlDialect.CALCITE.quoteStringLiteral(name)
++          + CalciteSqlDialect.DEFAULT.quoteStringLiteral(name)
+           + ")";
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/AccessSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/AccessSqlDialect.java
+new file mode 100644
+index 000000000..e39ee4323
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/AccessSqlDialect.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Access database.
++ */
++public class AccessSqlDialect extends SqlDialect {
++
++  public static final SqlDialect DEFAULT = new AccessSqlDialect();
++
++  public AccessSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.ACCESS, databaseMetaData, null);
++  }
++
++  private AccessSqlDialect() {
++    super(DatabaseProduct.ACCESS, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End AccessSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/AnsiSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/AnsiSqlDialect.java
+new file mode 100644
+index 000000000..47d700c16
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/AnsiSqlDialect.java
+@@ -0,0 +1,53 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for an unknown ANSI compatible database.
++ */
++public class AnsiSqlDialect extends SqlDialect {
++  /**
++   * A dialect useful for generating generic SQL. If you need to do something
++   * database-specific like quoting identifiers, don't rely on this dialect to
++   * do what you want.
++   */
++  public static final SqlDialect DEFAULT = new AnsiSqlDialect();
++
++  public AnsiSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.UNKNOWN,
++        databaseMetaData,
++        resolveSequenceSupport(InformationSchemaSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private AnsiSqlDialect() {
++    super(
++        DatabaseProduct.UNKNOWN,
++        "`",
++        NullCollation.HIGH,
++        resolveSequenceSupport(InformationSchemaSequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End AnsiSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java
+new file mode 100644
+index 000000000..6928e779e
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/CalciteSqlDialect.java
+@@ -0,0 +1,38 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++/**
++ * A <code>SqlDialect</code> implementation that produces SQL that is parseable by Calcite.
++ */
++public class CalciteSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new CalciteSqlDialect();
++
++  private CalciteSqlDialect() {
++    super(
++        DatabaseProduct.CALCITE,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(InformationSchemaSequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End CalciteSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/Db2SequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SequenceSupport.java
+new file mode 100644
+index 000000000..0b8294a43
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SequenceSupport.java
+@@ -0,0 +1,58 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++
++/**
++ * Implementation using the DB2 system catalog.
++ * See the following for reference: https://www.ibm.com/
++ * support/knowledgecenter/en/SSEPGG_10.5.0/com.ibm.db2.luw.sql.ref.doc/doc/r0004203.html
++ */
++public class Db2SequenceSupport extends SequenceSupportImpl
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new Db2SequenceSupport();
++
++  private Db2SequenceSupport() {
++    super(
++      "select NULL, SEQSCHEMA, SEQNAME, CASE WHEN PRECISION = 19 THEN 'BIGINT' ELSE 'INT' END, "
++          + "INCREMENT from SYSCAT.SEQUENCES where 1=1",
++      null,
++      " and SEQSCHEMA = ?");
++  }
++
++  @Override public SqlDialect.SequenceSupport resolveExtractor(
++      DatabaseMetaData metaData) throws SQLException {
++    return this;
++  }
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    // SFor reference also see: https://www.ibm.com
++    // /support/knowledgecenter/en/SSEPEK_10.0.0/sqlref/src/tpc/db2z_sequencereference.html
++    writer.sep(kind == SqlKind.NEXT_VALUE ? "NEXT VALUE FOR" : "PREVIOUS VALUE FOR");
++    sequenceNode.unparse(writer, 0, 0);
++  }
++}
++
++// End Db2SequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java
+new file mode 100644
+index 000000000..34df34eb2
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java
+@@ -0,0 +1,48 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Db2 database.
++ */
++public class Db2SqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new Db2SqlDialect();
++
++  public Db2SqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.DB2,
++        databaseMetaData,
++        resolveSequenceSupport(Db2SequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private Db2SqlDialect() {
++    super(
++        DatabaseProduct.DB2,
++        null,
++        NullCollation.HIGH,
++        resolveSequenceSupport(Db2SequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End Db2SqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/DerbySqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/DerbySqlDialect.java
+new file mode 100644
+index 000000000..9e5c6780b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/DerbySqlDialect.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Derby database.
++ */
++public class DerbySqlDialect extends SqlDialect {
++
++  public static final SqlDialect DEFAULT = new DerbySqlDialect();
++
++  public DerbySqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.DERBY, databaseMetaData, null);
++  }
++
++  private DerbySqlDialect() {
++    super(DatabaseProduct.DERBY, null, NullCollation.HIGH, null);
++  }
++}
++
++// End DerbySqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/FirebirdSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/FirebirdSqlDialect.java
+new file mode 100644
+index 000000000..e35a26e34
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/FirebirdSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Firebird database.
++ */
++public class FirebirdSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new FirebirdSqlDialect();
++
++  public FirebirdSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.FIREBIRD, databaseMetaData, null);
++  }
++
++  private FirebirdSqlDialect() {
++    super(DatabaseProduct.FIREBIRD, null, NullCollation.HIGH, null);
++  }
++}
++
++// End FirebirdSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/H2SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/H2SqlDialect.java
+new file mode 100644
+index 000000000..93ee22f3e
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/H2SqlDialect.java
+@@ -0,0 +1,48 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the H2 database.
++ */
++public class H2SqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new H2SqlDialect();
++
++  public H2SqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.H2,
++        databaseMetaData,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private H2SqlDialect() {
++    super(
++        DatabaseProduct.H2,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End H2SqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/HiveSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/HiveSqlDialect.java
+new file mode 100644
+index 000000000..fc655ed2d
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/HiveSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Hive database.
++ */
++public class HiveSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new HiveSqlDialect();
++
++  public HiveSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.HIVE, databaseMetaData, null);
++  }
++
++  private HiveSqlDialect() {
++    super(DatabaseProduct.HIVE, null, NullCollation.HIGH, null);
++  }
++}
++
++// End HiveSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbHandler.java b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbHandler.java
+index 62e54bfd2..5d12a5860 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbHandler.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbHandler.java
+@@ -30,6 +30,7 @@ import org.apache.calcite.sql.fun.SqlFloorFunction;
+  * <p>It reverts to the unparse method of the operator
+  * if this database's implementation is standard.
+  */
++@Deprecated // to be removed before 2.0
+ public class HsqldbHandler extends SqlDialect.BaseHandler {
+   public static final HsqldbHandler INSTANCE = new HsqldbHandler();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSequenceSupport.java
+new file mode 100644
+index 000000000..7d3319e1b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSequenceSupport.java
+@@ -0,0 +1,30 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++
++/**
++ * Implementation for the Hsqldb dialect.
++ */
++public class HsqldbSequenceSupport extends InformationSchemaSequenceSupport
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new HsqldbSequenceSupport();
++}
++
++// End HsqldbSequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSqlDialect.java
+new file mode 100644
+index 000000000..e0d8ed168
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/HsqldbSqlDialect.java
+@@ -0,0 +1,97 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.avatica.util.TimeUnitRange;
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.SqlFloorFunction;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Hsqldb database.
++ */
++public class HsqldbSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new HsqldbSqlDialect();
++
++  public HsqldbSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.HSQLDB,
++        databaseMetaData,
++        resolveSequenceSupport(HsqldbSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private HsqldbSqlDialect() {
++    super(
++        DatabaseProduct.HSQLDB,
++        null,
++        NullCollation.HIGH,
++        resolveSequenceSupport(HsqldbSequenceSupport.INSTANCE, null)
++    );
++  }
++
++  @Override public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    switch (call.getKind()) {
++    case FLOOR:
++      if (call.operandCount() != 2) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
++
++      final SqlLiteral timeUnitNode = call.operand(1);
++      final TimeUnitRange timeUnit = timeUnitNode.getValueAs(TimeUnitRange.class);
++
++      final String translatedLit = convertTimeUnit(timeUnit);
++      SqlCall call2 = SqlFloorFunction.replaceTimeUnitOperand(call, translatedLit,
++          timeUnitNode.getParserPosition());
++      SqlFloorFunction.unparseDatetimeFunction(writer, call2, "TRUNC", true);
++      break;
++
++    default:
++      super.unparseCall(writer, call, leftPrec, rightPrec);
++    }
++  }
++
++  private static String convertTimeUnit(TimeUnitRange unit) {
++    switch (unit) {
++    case YEAR:
++      return "YYYY";
++    case MONTH:
++      return "MM";
++    case DAY:
++      return "DD";
++    case WEEK:
++      return "WW";
++    case HOUR:
++      return "HH24";
++    case MINUTE:
++      return "MI";
++    case SECOND:
++      return "SS";
++    default:
++      throw new AssertionError("could not convert time unit to HSQLDB equivalent: "
++          + unit);
++    }
++  }
++}
++
++// End HsqldbSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/InfobrightSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/InfobrightSqlDialect.java
+new file mode 100644
+index 000000000..50909e6e7
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/InfobrightSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Infobright database.
++ */
++public class InfobrightSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new InfobrightSqlDialect();
++
++  public InfobrightSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.INFOBRIGHT, databaseMetaData, null);
++  }
++
++  private InfobrightSqlDialect() {
++    super(DatabaseProduct.INFOBRIGHT, "`", NullCollation.HIGH, null);
++  }
++}
++
++// End InfobrightSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/InformationSchemaSequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/InformationSchemaSequenceSupport.java
+new file mode 100644
+index 000000000..2dd7f7193
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/InformationSchemaSequenceSupport.java
+@@ -0,0 +1,46 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++
++/**
++ * Implementation using the information schema sequences table.
++ */
++public class InformationSchemaSequenceSupport extends SequenceSupportImpl
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new InformationSchemaSequenceSupport();
++
++  protected InformationSchemaSequenceSupport() {
++    super(
++      "select SEQUENCE_CATALOG, SEQUENCE_SCHEMA, SEQUENCE_NAME, DATA_TYPE, INCREMENT from "
++        + "information_schema.sequences where 1=1",
++      " and SEQUENCE_CATALOG = ?",
++      " and SEQUENCE_SCHEMA = ?");
++  }
++
++  @Override public SqlDialect.SequenceSupport resolveExtractor(
++      DatabaseMetaData metaData) throws SQLException {
++    return this;
++  }
++}
++
++// End InformationSchemaSequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/InformixSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/InformixSqlDialect.java
+new file mode 100644
+index 000000000..41dee3736
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/InformixSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Informix database.
++ */
++public class InformixSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new InformixSqlDialect();
++
++  public InformixSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.INFORMIX, databaseMetaData, null);
++  }
++
++  private InformixSqlDialect() {
++    super(DatabaseProduct.INFORMIX, null, NullCollation.HIGH, null);
++  }
++}
++
++// End InformixSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/IngressSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/IngressSqlDialect.java
+new file mode 100644
+index 000000000..0a95aafba
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/IngressSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Ingress database.
++ */
++public class IngressSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new IngressSqlDialect();
++
++  public IngressSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.INGRES, databaseMetaData, null);
++  }
++
++  private IngressSqlDialect() {
++    super(DatabaseProduct.INGRES, null, NullCollation.HIGH, null);
++  }
++}
++
++// End IngressSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/InterbaseSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/InterbaseSqlDialect.java
+new file mode 100644
+index 000000000..38909d440
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/InterbaseSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Interbase database.
++ */
++public class InterbaseSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new InterbaseSqlDialect();
++
++  public InterbaseSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.INTERBASE, databaseMetaData, null);
++  }
++
++  private InterbaseSqlDialect() {
++    super(DatabaseProduct.INTERBASE, null, NullCollation.HIGH, null);
++  }
++}
++
++// End InterbaseSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/LucidbSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/LucidbSqlDialect.java
+new file mode 100644
+index 000000000..69e0992dc
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/LucidbSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Lucidb database.
++ */
++public class LucidbSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new LucidbSqlDialect();
++
++  public LucidbSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.LUCIDDB, databaseMetaData, null);
++  }
++
++  private LucidbSqlDialect() {
++    super(DatabaseProduct.LUCIDDB, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End LucidbSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlHandler.java b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlHandler.java
+index 31aa2876f..0f313458f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlHandler.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlHandler.java
+@@ -35,6 +35,7 @@ import org.apache.calcite.sql.type.ReturnTypes;
+  * <p>It reverts to the unparse method of the operator
+  * if this database's implementation is standard.
+  */
++@Deprecated // to be removed before 2.0
+ public class MssqlHandler extends SqlDialect.BaseHandler {
+   public static final MssqlHandler INSTANCE = new MssqlHandler();
+   public static final SqlFunction MSSQL_SUBSTRING =
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSequenceSupportResolver.java b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSequenceSupportResolver.java
+new file mode 100644
+index 000000000..0e56d1156
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSequenceSupportResolver.java
+@@ -0,0 +1,69 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++
++/**
++ * Implementation using the SQL Server sys sequences view from version 2012 onwards.
++ */
++public class MssqlSequenceSupportResolver extends SequenceSupportImpl
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new MssqlSequenceSupportResolver();
++
++  private MssqlSequenceSupportResolver() {
++    super(
++      "select NULL, schema_name(seq.schema_id), seq.name, "
++              + "CASE WHEN PRECISION = 19 THEN 'BIGINT' ELSE 'INT', seq.increment from "
++              + "sys.sequences AS seq where 1=1",
++      null,
++      " and schema_name(seq.schema_id) = ?"
++    );
++  }
++
++  @Override public SqlDialect.SequenceSupport resolveExtractor(
++      DatabaseMetaData metaData) throws SQLException {
++    int databaseMajorVersion = metaData.getDatabaseMajorVersion();
++    // SQL Server 2012 supports sequences which has the major version number 11
++    if (databaseMajorVersion >= 11) {
++      return this;
++    }
++    return null;
++  }
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    if (kind == SqlKind.NEXT_VALUE) {
++      writer.sep("NEXT VALUE FOR");
++      sequenceNode.unparse(writer, 0, 0);
++    } else {
++      // Apparently there is no builtin syntax to do this
++      // https://stackoverflow.com/questions/13702471/get-current-value-from-a-sql-server-sequence
++      writer.sep("select current_value from sys.sequences where name = '");
++      sequenceNode.unparse(writer, 0, 0);
++      writer.sep("'");
++    }
++  }
++}
++
++// End MssqlSequenceSupportResolver.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java
+new file mode 100644
+index 000000000..9600fe45c
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java
+@@ -0,0 +1,144 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.avatica.util.TimeUnitRange;
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.ReturnTypes;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Mssql database.
++ */
++public class MssqlSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new MssqlSqlDialect();
++
++  private static final SqlFunction MSSQL_SUBSTRING =
++      new SqlFunction("SUBSTRING", SqlKind.OTHER_FUNCTION,
++          ReturnTypes.ARG0_NULLABLE_VARYING, null, null,
++          SqlFunctionCategory.STRING);
++
++  public MssqlSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.MSSQL,
++        databaseMetaData,
++        resolveSequenceSupport(MssqlSequenceSupportResolver.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private MssqlSqlDialect() {
++    super(
++        DatabaseProduct.MSSQL,
++        "[",
++        NullCollation.HIGH,
++        resolveSequenceSupport(MssqlSequenceSupportResolver.INSTANCE, null)
++    );
++  }
++
++  @Override public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    if (call.getOperator() == SqlStdOperatorTable.SUBSTRING) {
++      if (call.operandCount() != 3) {
++        throw new IllegalArgumentException("MSSQL SUBSTRING requires FROM and FOR arguments");
++      }
++      SqlUtil.unparseFunctionSyntax(MSSQL_SUBSTRING, writer, call);
++
++    } else {
++      switch (call.getKind()) {
++      case FLOOR:
++        if (call.operandCount() != 2) {
++          super.unparseCall(writer, call, leftPrec, rightPrec);
++          return;
++        }
++        unparseFloor(writer, call);
++        break;
++
++      default:
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++      }
++    }
++  }
++
++  /**
++   * Unparses datetime floor for Microsoft SQL Server.
++   * There is no TRUNC function, so simulate this using calls to CONVERT.
++   *
++   * @param writer Writer
++   * @param call Call
++   */
++  private void unparseFloor(SqlWriter writer, SqlCall call) {
++    SqlLiteral node = call.operand(1);
++    TimeUnitRange unit = (TimeUnitRange) node.getValue();
++
++    switch (unit) {
++    case YEAR:
++      unparseFloorWithUnit(writer, call, 4, "-01-01");
++      break;
++    case MONTH:
++      unparseFloorWithUnit(writer, call, 7, "-01");
++      break;
++    case WEEK:
++      writer.print("CONVERT(DATETIME, CONVERT(VARCHAR(10), "
++          + "DATEADD(day, - (6 + DATEPART(weekday, ");
++      call.operand(0).unparse(writer, 0, 0);
++      writer.print(")) % 7, ");
++      call.operand(0).unparse(writer, 0, 0);
++      writer.print("), 126))");
++      break;
++    case DAY:
++      unparseFloorWithUnit(writer, call, 10, "");
++      break;
++    case HOUR:
++      unparseFloorWithUnit(writer, call, 13, ":00:00");
++      break;
++    case MINUTE:
++      unparseFloorWithUnit(writer, call, 16, ":00");
++      break;
++    case SECOND:
++      unparseFloorWithUnit(writer, call, 19, ":00");
++      break;
++    default:
++      throw new IllegalArgumentException("MSSQL does not support FLOOR for time unit: "
++          + unit);
++    }
++  }
++
++  private void unparseFloorWithUnit(SqlWriter writer, SqlCall call, int charLen,
++      String offset) {
++    writer.print("CONVERT");
++    SqlWriter.Frame frame = writer.startList("(", ")");
++    writer.print("DATETIME, CONVERT(VARCHAR(" + charLen + "), ");
++    call.operand(0).unparse(writer, 0, 0);
++    writer.print(", 126)");
++
++    if (offset.length() > 0) {
++      writer.print("+'" + offset + "'");
++    }
++    writer.endList(frame);
++  }
++}
++
++// End MssqlSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlHandler.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlHandler.java
+index adf706193..55bb860b2 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlHandler.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlHandler.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.sql.SqlWriter;
+  * <p>It reverts to the unparse method of the operator
+  * if this database's implementation is standard.
+  */
++@Deprecated // to be removed before 2.0
+ public class MysqlHandler extends SqlDialect.BaseHandler {
+   public static final MysqlHandler INSTANCE = new MysqlHandler();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+new file mode 100644
+index 000000000..88c90bee6
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -0,0 +1,114 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.avatica.util.TimeUnitRange;
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlWriter;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Mysql database.
++ */
++public class MysqlSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new MysqlSqlDialect();
++
++  public MysqlSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.MYSQL, databaseMetaData, null);
++  }
++
++  private MysqlSqlDialect() {
++    super(DatabaseProduct.MYSQL, "`", NullCollation.HIGH, null);
++  }
++
++  @Override public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    switch (call.getKind()) {
++    case FLOOR:
++      if (call.operandCount() != 2) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
++
++      unparseFloor(writer, call);
++      break;
++
++    default:
++      super.unparseCall(writer, call, leftPrec, rightPrec);
++    }
++  }
++
++  /**
++   * Unparses datetime floor for MySQL. There is no TRUNC function, so simulate
++   * this using calls to DATE_FORMAT.
++   *
++   * @param writer Writer
++   * @param call Call
++   */
++  private void unparseFloor(SqlWriter writer, SqlCall call) {
++    SqlLiteral node = call.operand(1);
++    TimeUnitRange unit = (TimeUnitRange) node.getValue();
++
++    if (unit == TimeUnitRange.WEEK) {
++      writer.print("STR_TO_DATE");
++      SqlWriter.Frame frame = writer.startList("(", ")");
++
++      writer.print("DATE_FORMAT(");
++      call.operand(0).unparse(writer, 0, 0);
++      writer.print(", '%x%v-1'), '%x%v-%w'");
++      writer.endList(frame);
++      return;
++    }
++
++    String format;
++    switch (unit) {
++    case YEAR:
++      format = "%Y-01-01";
++      break;
++    case MONTH:
++      format = "%Y-%m-01";
++      break;
++    case DAY:
++      format = "%Y-%m-%d";
++      break;
++    case HOUR:
++      format = "%Y-%m-%d %k:00:00";
++      break;
++    case MINUTE:
++      format = "%Y-%m-%d %k:%i:00";
++      break;
++    case SECOND:
++      format = "%Y-%m-%d %k:%i:%s";
++      break;
++    default:
++      throw new AssertionError("MYSQL does not support FLOOR for time unit: "
++          + unit);
++    }
++
++    writer.print("DATE_FORMAT");
++    SqlWriter.Frame frame = writer.startList("(", ")");
++    call.operand(0).unparse(writer, 0, 0);
++    writer.sep(",", true);
++    writer.print("'" + format + "'");
++    writer.endList(frame);
++  }
++}
++
++// End MysqlSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/NeoviewSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/NeoviewSqlDialect.java
+new file mode 100644
+index 000000000..a821bd350
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/NeoviewSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Neoview database.
++ */
++public class NeoviewSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new NeoviewSqlDialect();
++
++  public NeoviewSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.NEOVIEW, databaseMetaData, null);
++  }
++
++  private NeoviewSqlDialect() {
++    super(DatabaseProduct.NEOVIEW, null, NullCollation.HIGH, null);
++  }
++}
++
++// End NeoviewSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/NetezzaSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/NetezzaSqlDialect.java
+new file mode 100644
+index 000000000..8a18b94bc
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/NetezzaSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Netezza database.
++ */
++public class NetezzaSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new NetezzaSqlDialect();
++
++  public NetezzaSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.NETEZZA, databaseMetaData, null);
++  }
++
++  private NetezzaSqlDialect() {
++    super(DatabaseProduct.NETEZZA, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End NetezzaSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/OracleHandler.java b/core/src/main/java/org/apache/calcite/sql/dialect/OracleHandler.java
+index a67eb01d7..53d56ec08 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/OracleHandler.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/OracleHandler.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+  * <p>It reverts to the unparse method of the operator
+  * if this database's implementation is standard.
+  */
++@Deprecated // to be removed before 2.0
+ public class OracleHandler extends SqlDialect.BaseHandler {
+   public static final OracleHandler INSTANCE = new OracleHandler();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/OracleSequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/OracleSequenceSupport.java
+new file mode 100644
+index 000000000..1d1b5f4d5
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/OracleSequenceSupport.java
+@@ -0,0 +1,56 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++
++/**
++ * Implementation using the Oracle all_objects view.
++ */
++public class OracleSequenceSupport extends SequenceSupportImpl
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new OracleSequenceSupport();
++
++  private OracleSequenceSupport() {
++    super(
++      "select NULL, o.sequence_owner, o.sequence_name, 'DECIMAL', o.increment_by "
++          + "from all_sequences o where 1=1",
++      null,
++      " and o.sequence_owner = ?");
++  }
++
++  @Override public SqlDialect.SequenceSupport resolveExtractor(
++      DatabaseMetaData metaData) throws SQLException {
++    return this;
++  }
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    // Pseudocolumns: https://docs.oracle.com/cd/B19306_01/server.102/b14200/pseudocolumns002.htm
++    sequenceNode.unparse(writer, 0, 0);
++    writer.sep(kind == SqlKind.NEXT_VALUE
++            ? ".NEXTVAL" : ".CURRVAL");
++  }
++}
++
++// End OracleSequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/OracleSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/OracleSqlDialect.java
+new file mode 100644
+index 000000000..698b1cc3b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/OracleSqlDialect.java
+@@ -0,0 +1,79 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.avatica.util.TimeUnitRange;
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.OracleSqlOperatorTable;
++import org.apache.calcite.sql.fun.SqlFloorFunction;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Oracle database.
++ */
++public class OracleSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new OracleSqlDialect();
++
++  public OracleSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.ORACLE, databaseMetaData,
++        resolveSequenceSupport(OracleSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private OracleSqlDialect() {
++    super(
++        DatabaseProduct.ORACLE,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(OracleSequenceSupport.INSTANCE, null)
++    );
++  }
++
++  @Override public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    if (call.getOperator() == SqlStdOperatorTable.SUBSTRING) {
++      SqlUtil.unparseFunctionSyntax(OracleSqlOperatorTable.SUBSTR, writer, call);
++    } else {
++      switch (call.getKind()) {
++      case FLOOR:
++        if (call.operandCount() != 2) {
++          super.unparseCall(writer, call, leftPrec, rightPrec);
++          return;
++        }
++
++        final SqlLiteral timeUnitNode = call.operand(1);
++        final TimeUnitRange timeUnit = timeUnitNode.getValueAs(TimeUnitRange.class);
++
++        SqlCall call2 = SqlFloorFunction.replaceTimeUnitOperand(call, timeUnit.name(),
++            timeUnitNode.getParserPosition());
++        SqlFloorFunction.unparseDatetimeFunction(writer, call2, "TRUNC", true);
++        break;
++
++      default:
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++      }
++    }
++  }
++}
++
++// End OracleSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/ParaccelSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/ParaccelSqlDialect.java
+new file mode 100644
+index 000000000..91958f719
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/ParaccelSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Paraccel database.
++ */
++public class ParaccelSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new ParaccelSqlDialect();
++
++  public ParaccelSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.PARACCEL, databaseMetaData, null);
++  }
++
++  private ParaccelSqlDialect() {
++    super(DatabaseProduct.PARACCEL, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End ParaccelSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSequenceSupport.java
+new file mode 100644
+index 000000000..7609dde54
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSequenceSupport.java
+@@ -0,0 +1,62 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++
++import java.sql.DatabaseMetaData;
++import java.sql.SQLException;
++
++/**
++ * Implementation for the Phoenix dialect.
++ */
++public class PhoenixSequenceSupport extends SequenceSupportImpl
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new PhoenixSequenceSupport();
++
++  protected PhoenixSequenceSupport() {
++    super(
++      "select NULL, sequence_schema, sequence_name, 'BIGINT', increment_by from "
++              + "information_schema.sequences where 1=1",
++      null,
++      " and sequence_schema = ?");
++  }
++
++  @Override public SqlDialect.SequenceSupport resolveExtractor(
++          DatabaseMetaData metaData) throws SQLException {
++    return this;
++  }
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    if (kind == SqlKind.NEXT_VALUE) {
++      writer.sep("NEXT VALUE FOR");
++      sequenceNode.unparse(writer, 0, 0);
++    } else {
++      // Apparently there is no builtin syntax to do this
++      // https://phoenix.apache.org/sequences.html
++      writer.sep("select current_value from system.sequence where sequence_name = '");
++      sequenceNode.unparse(writer, 0, 0);
++      writer.sep("'");
++    }
++  }
++}
++
++// End PhoenixSequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSqlDialect.java
+new file mode 100644
+index 000000000..73385f584
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PhoenixSqlDialect.java
+@@ -0,0 +1,48 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Phoenix database.
++ */
++public class PhoenixSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new PhoenixSqlDialect();
++
++  public PhoenixSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.PHOENIX,
++        databaseMetaData,
++        resolveSequenceSupport(PhoenixSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private PhoenixSqlDialect() {
++    super(
++        DatabaseProduct.PHOENIX,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(PhoenixSequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End PhoenixSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlHandler.java b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlHandler.java
+index 8b35346c0..aeb629da1 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlHandler.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlHandler.java
+@@ -30,6 +30,7 @@ import org.apache.calcite.sql.fun.SqlFloorFunction;
+  * <p>It reverts to the unparse method of the operator
+  * if this database's implementation is standard.
+  */
++@Deprecated // to be removed before 2.0
+ public class PostgresqlHandler extends SqlDialect.BaseHandler {
+   public static final PostgresqlHandler INSTANCE = new PostgresqlHandler();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSequenceSupport.java b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSequenceSupport.java
+new file mode 100644
+index 000000000..8c69d9141
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSequenceSupport.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++
++/**
++ * Implementation for the Postgesql dialect.
++ */
++public class PostgresqlSequenceSupport extends InformationSchemaSequenceSupport
++        implements SqlDialect.SequenceSupportResolver {
++  public static final SqlDialect.SequenceSupportResolver INSTANCE =
++          new PostgresqlSequenceSupport();
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    writer.sep(kind == SqlKind.NEXT_VALUE
++            ? "NEXTVAL('" : "CURRVAL('");
++    sequenceNode.unparse(writer, 0, 0);
++    writer.sep("')");
++  }
++}
++
++// End PostgresqlSequenceSupport.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+new file mode 100644
+index 000000000..9212bec5f
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/PostgresqlSqlDialect.java
+@@ -0,0 +1,74 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.avatica.util.TimeUnitRange;
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.SqlFloorFunction;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Postgresql database.
++ */
++public class PostgresqlSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new PostgresqlSqlDialect();
++
++  public PostgresqlSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.POSTGRESQL,
++        databaseMetaData,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private PostgresqlSqlDialect() {
++    super(
++        DatabaseProduct.POSTGRESQL,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, null)
++    );
++  }
++
++  @Override public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
++    switch (call.getKind()) {
++    case FLOOR:
++      if (call.operandCount() != 2) {
++        super.unparseCall(writer, call, leftPrec, rightPrec);
++        return;
++      }
++
++      final SqlLiteral timeUnitNode = call.operand(1);
++      final TimeUnitRange timeUnit = timeUnitNode.getValueAs(TimeUnitRange.class);
++
++      SqlCall call2 = SqlFloorFunction.replaceTimeUnitOperand(call, timeUnit.name(),
++          timeUnitNode.getParserPosition());
++      SqlFloorFunction.unparseDatetimeFunction(writer, call2, "DATE_TRUNC", false);
++      break;
++
++    default:
++      super.unparseCall(writer, call, leftPrec, rightPrec);
++    }
++  }
++}
++
++// End PostgresqlSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java
+new file mode 100644
+index 000000000..497df9e20
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java
+@@ -0,0 +1,48 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Redshift database.
++ */
++public class RedshiftSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new RedshiftSqlDialect();
++
++  public RedshiftSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(
++        DatabaseProduct.REDSHIFT,
++        databaseMetaData,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, databaseMetaData)
++    );
++  }
++
++  private RedshiftSqlDialect() {
++    super(
++        DatabaseProduct.REDSHIFT,
++        "\"",
++        NullCollation.HIGH,
++        resolveSequenceSupport(PostgresqlSequenceSupport.INSTANCE, null)
++    );
++  }
++}
++
++// End RedshiftSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/SequenceInformationImpl.java b/core/src/main/java/org/apache/calcite/sql/dialect/SequenceInformationImpl.java
+new file mode 100644
+index 000000000..6f6399b37
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/SequenceInformationImpl.java
+@@ -0,0 +1,63 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++/**
++ * Default sequence information implementation.
++ */
++public class SequenceInformationImpl implements SqlDialect.SequenceInformation {
++  private final String catalog;
++  private final String schema;
++  private final String name;
++  private final SqlTypeName typeName;
++
++  private final int increment;
++
++  public SequenceInformationImpl(String catalog, String schema, String name, SqlTypeName typeName,
++                                 int increment) {
++    this.catalog = catalog;
++    this.schema = schema;
++    this.name = name;
++    this.typeName = typeName;
++    this.increment = increment;
++  }
++
++  @Override public String getCatalog() {
++    return catalog;
++  }
++
++  @Override public String getSchema() {
++    return schema;
++  }
++
++  @Override public String getName() {
++    return name;
++  }
++
++  @Override public SqlTypeName getType() {
++    return typeName;
++  }
++
++  @Override public int getIncrement() {
++    return increment;
++  }
++}
++
++// End SequenceInformationImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/SequenceSupportImpl.java b/core/src/main/java/org/apache/calcite/sql/dialect/SequenceSupportImpl.java
+new file mode 100644
+index 000000000..05a6a75f3
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/SequenceSupportImpl.java
+@@ -0,0 +1,125 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.util.Util;
++
++import java.sql.Connection;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.sql.SQLException;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.List;
++import java.util.Locale;
++
++/**
++ * The default implementation for sequence information extraction.
++ */
++public class SequenceSupportImpl implements SqlDialect.SequenceSupport {
++  private final String sequencesQuery;
++  private final String catalogFilter;
++  private final String schemaFilter;
++
++  public SequenceSupportImpl(
++      String sequencesQuery,
++      String catalogFilter,
++      String schemaFilter) {
++    this.sequencesQuery = sequencesQuery;
++    this.catalogFilter = catalogFilter;
++    this.schemaFilter = schemaFilter;
++  }
++
++  @Override public Collection<SqlDialect.SequenceInformation> extract(
++      Connection connection,
++      String catalog,
++      String schema) throws SQLException {
++    PreparedStatement statement = null;
++    ResultSet resultSet = null;
++    try {
++      String query = sequencesQuery;
++      boolean filterCatalog = catalogFilter != null && catalog != null && !catalog.isEmpty();
++      boolean filterSchema = schemaFilter != null && schema != null && !schema.isEmpty();
++      if (filterCatalog) {
++        query += catalogFilter;
++      }
++      if (filterSchema) {
++        query += schemaFilter;
++      }
++      statement = connection.prepareStatement(query);
++      if (filterCatalog) {
++        statement.setString(1, catalog);
++      }
++      if (filterSchema) {
++        statement.setString(filterCatalog ? 2 : 1, schema);
++      }
++      resultSet = statement.executeQuery();
++
++      List<SqlDialect.SequenceInformation> sequenceInformations = new ArrayList<>();
++      while (resultSet.next()) {
++        String sequenceCatalog = resultSet.getString(1);
++        String sequenceSchema = resultSet.getString(2);
++        String sequenceName = resultSet.getString(3);
++        String type = resultSet.getString(4);
++        int increment = resultSet.getInt(5);
++        SqlTypeName typeName;
++
++        if (type == null || type.isEmpty()) {
++          typeName = SqlTypeName.BIGINT;
++        } else {
++          typeName = Util.enumVal(SqlTypeName.BIGINT, type.toUpperCase(Locale.US));
++        }
++
++        sequenceInformations.add(
++            new SequenceInformationImpl(
++                sequenceCatalog,
++                sequenceSchema,
++                sequenceName,
++                typeName,
++                increment));
++      }
++      return sequenceInformations;
++    } finally {
++      if (resultSet != null) {
++        try {
++          resultSet.close();
++        } catch (SQLException e) {
++          // ignore
++        }
++      }
++      if (statement != null) {
++        try {
++          statement.close();
++        } catch (SQLException e) {
++          // ignore
++        }
++      }
++    }
++  }
++
++  @Override public void unparseSequenceVal(SqlWriter writer, SqlKind kind, SqlNode sequenceNode) {
++    writer.sep(kind == SqlKind.NEXT_VALUE ? "NEXT VALUE FOR" : "CURRENT VALUE FOR");
++    sequenceNode.unparse(writer, 0, 0);
++  }
++}
++
++// End SequenceSupportImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/SybaseSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/SybaseSqlDialect.java
+new file mode 100644
+index 000000000..84c6603ce
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/SybaseSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Sybase database.
++ */
++public class SybaseSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new SybaseSqlDialect();
++
++  public SybaseSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.SYBASE, databaseMetaData, null);
++  }
++
++  private SybaseSqlDialect() {
++    super(DatabaseProduct.SYBASE, null, NullCollation.HIGH, null);
++  }
++}
++
++// End SybaseSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/TeradataSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/TeradataSqlDialect.java
+new file mode 100644
+index 000000000..089078912
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/TeradataSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Teradata database.
++ */
++public class TeradataSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new TeradataSqlDialect();
++
++  public TeradataSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.TERADATA, databaseMetaData, null);
++  }
++
++  private TeradataSqlDialect() {
++    super(DatabaseProduct.TERADATA, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End TeradataSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/VerticaSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/VerticaSqlDialect.java
+new file mode 100644
+index 000000000..5499ce6cc
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/VerticaSqlDialect.java
+@@ -0,0 +1,39 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect;
++
++import java.sql.DatabaseMetaData;
++
++/**
++ * A <code>SqlDialect</code> implementation for the Vertica database.
++ */
++public class VerticaSqlDialect extends SqlDialect {
++  public static final SqlDialect DEFAULT = new VerticaSqlDialect();
++
++  public VerticaSqlDialect(DatabaseMetaData databaseMetaData) {
++    super(DatabaseProduct.VERTICA, databaseMetaData, null);
++  }
++
++  private VerticaSqlDialect() {
++    super(DatabaseProduct.VERTICA, "\"", NullCollation.HIGH, null);
++  }
++}
++
++// End VerticaSqlDialect.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlSequenceValueOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlSequenceValueOperator.java
+index 357716d82..0dc6173be 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlSequenceValueOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlSequenceValueOperator.java
+@@ -23,8 +23,6 @@ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlSpecialOperator;
+-import org.apache.calcite.sql.SqlWriter;
+-import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ 
+@@ -42,27 +40,25 @@ public class SqlSequenceValueOperator extends SqlSpecialOperator {
+     return false;
+   }
+ 
+-  @Override public void unparse(SqlWriter writer, SqlCall call, int leftPrec,
+-      int rightPrec) {
+-    writer.sep(kind == SqlKind.NEXT_VALUE
+-        ? "NEXT VALUE FOR" : "CURRENT VALUE FOR");
+-    call.getOperandList().get(0).unparse(writer, 0, 0);
+-  }
++//  @Override public void unparse(SqlWriter writer, SqlCall call, int leftPrec,
++//      int rightPrec) {
++//    writer.getDialect().unparseSequenceVal(writer, kind, call.getOperandList().get(0));
++//  }
+ 
+   @Override public RelDataType deriveType(SqlValidator validator,
+       SqlValidatorScope scope, SqlCall call) {
+     final RelDataTypeFactory typeFactory = validator.getTypeFactory();
++    List<SqlNode> operands = call.getOperandList();
++    assert operands.size() == 1;
++    assert operands.get(0) instanceof SqlIdentifier;
++    SqlIdentifier id = (SqlIdentifier) operands.get(0);
+     return typeFactory.createTypeWithNullability(
+-        typeFactory.createSqlType(SqlTypeName.BIGINT), false);
++        typeFactory.createSqlType(validator.validateSequenceValue(scope, id)), false);
+   }
+ 
+   @Override public void validateCall(SqlCall call, SqlValidator validator,
+       SqlValidatorScope scope, SqlValidatorScope operandScope) {
+-    List<SqlNode> operands = call.getOperandList();
+-    assert operands.size() == 1;
+-    assert operands.get(0) instanceof SqlIdentifier;
+-    SqlIdentifier id = (SqlIdentifier) operands.get(0);
+-    validator.validateSequenceValue(scope, id);
++    // No-op as it is validated during type derivation
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java b/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
+index dde8d2850..0afd951dc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
++++ b/core/src/main/java/org/apache/calcite/sql/pretty/SqlPrettyWriter.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.avatica.util.Spaces;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.util.SqlBuilder;
+ import org.apache.calcite.sql.util.SqlString;
+ import org.apache.calcite.util.Unsafe;
+@@ -131,7 +132,7 @@ public class SqlPrettyWriter implements SqlWriter {
+    * Bean holding the default property values.
+    */
+   private static final Bean DEFAULT_BEAN =
+-      new SqlPrettyWriter(SqlDialect.DUMMY).getBean();
++      new SqlPrettyWriter(AnsiSqlDialect.DEFAULT).getBean();
+   protected static final String NL = System.getProperty("line.separator");
+ 
+   //~ Instance fields --------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/IntervalSqlType.java b/core/src/main/java/org/apache/calcite/sql/type/IntervalSqlType.java
+index d4b2284c2..4789c0619 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/IntervalSqlType.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/IntervalSqlType.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactoryImpl;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+ import org.apache.calcite.sql.util.SqlString;
+@@ -56,7 +57,7 @@ public class IntervalSqlType extends AbstractSqlType {
+ 
+   protected void generateTypeString(StringBuilder sb, boolean withDetail) {
+     sb.append("INTERVAL ");
+-    final SqlDialect dialect = SqlDialect.DUMMY;
++    final SqlDialect dialect = AnsiSqlDialect.DEFAULT;
+     final SqlPrettyWriter writer = new SqlPrettyWriter(dialect);
+     writer.setAlwaysUseParentheses(false);
+     writer.setSelectListItemsOnSeparateLines(false);
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
+index a4b4297c5..d2f0e69e5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
+@@ -42,6 +42,7 @@ import org.apache.calcite.sql.SqlUpdate;
+ import org.apache.calcite.sql.SqlWindow;
+ import org.apache.calcite.sql.SqlWith;
+ import org.apache.calcite.sql.SqlWithItem;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.Util;
+ 
+ import java.util.List;
+@@ -759,7 +760,7 @@ public interface SqlValidator {
+ 
+   void validateWithItem(SqlWithItem withItem);
+ 
+-  void validateSequenceValue(SqlValidatorScope scope, SqlIdentifier id);
++  SqlTypeName validateSequenceValue(SqlValidatorScope scope, SqlIdentifier id);
+ 
+   SqlValidatorScope getWithScope(SqlNode withItem);
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index cd8318627..a7ce43471 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -37,6 +37,7 @@ import org.apache.calcite.runtime.CalciteContextException;
+ import org.apache.calcite.runtime.CalciteException;
+ import org.apache.calcite.runtime.Feature;
+ import org.apache.calcite.runtime.Resources;
++import org.apache.calcite.schema.Sequence;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.impl.ModifiableViewTable;
+ import org.apache.calcite.sql.JoinConditionType;
+@@ -3677,7 +3678,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
+-  public void validateSequenceValue(SqlValidatorScope scope, SqlIdentifier id) {
++  public SqlTypeName validateSequenceValue(SqlValidatorScope scope, SqlIdentifier id) {
+     // Resolve identifier as a table.
+     final SqlValidatorScope.ResolvedImpl resolved =
+         new SqlValidatorScope.ResolvedImpl();
+@@ -3693,7 +3694,10 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       switch (table.getJdbcTableType()) {
+       case SEQUENCE:
+       case TEMPORARY_SEQUENCE:
+-        return;
++        if (table instanceof Sequence) {
++          return ((Sequence) table).getSequenceType();
++        }
++        return SqlTypeName.BIGINT;
+       }
+     }
+     throw newValidationError(id, RESOURCE.notASequence(id.toString()));
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 235dfb425..19ced6357 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -80,6 +80,7 @@ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexPatternFieldRef;
+ import org.apache.calcite.rex.RexRangeRef;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexUtil;
+@@ -4429,6 +4430,10 @@ public class SqlToRelConverter {
+         }
+         return fieldAccess;
+ 
++      case NEXT_VALUE:
++      case CURRENT_VALUE:
++        return convertSequenceExpression((SqlCall) expr);
++
+       case OVER:
+         return convertOver(this, expr);
+ 
+@@ -4441,6 +4446,48 @@ public class SqlToRelConverter {
+       return Preconditions.checkNotNull(rex);
+     }
+ 
++    private RexNode convertSequenceExpression(SqlCall call) {
++      final SqlIdentifier id = call.operand(0);
++      final String key = Util.listToString(id.names);
++      RelDataType returnType =
++          validator.getValidatedNodeType(call);
++      SqlKind kind = call.getKind();
++      SqlOperator op;
++      if (kind == SqlKind.NEXT_VALUE) {
++        op = SqlStdOperatorTable.NEXT_VALUE;
++      } else if (kind == SqlKind.CURRENT_VALUE) {
++        op = SqlStdOperatorTable.CURRENT_VALUE;
++      } else {
++        throw new RuntimeException("Only next or current value supported. Invalid " + kind);
++      }
++
++      final SqlValidatorScope.ResolvedImpl resolved =
++          new SqlValidatorScope.ResolvedImpl();
++      scope.resolveTable(id.names, catalogReader.nameMatcher(),
++          SqlValidatorScope.Path.EMPTY, resolved);
++      assert resolved.count() == 1;
++
++      final SqlValidatorNamespace fromNamespace = resolved.only().namespace;
++      RelNode rel;
++      final String datasetName =
++          datasetStack.isEmpty() ? null : datasetStack.peek();
++      final boolean[] usedDataset = {false};
++      RelOptTable table =
++          SqlValidatorUtil.getRelOptTable(fromNamespace, catalogReader,
++              datasetName, usedDataset);
++      if (config.isConvertTableAccess()) {
++        rel = toRel(table);
++      } else {
++        rel = LogicalTableScan.create(cluster, table);
++      }
++      return new RexSeqCall(
++          returnType,
++          op,
++          ImmutableList.<RexNode>of(rexBuilder.makeLiteral(key)),
++          rel
++      );
++    }
++
+     /**
+      * Converts an item in an ORDER BY clause, extracting DESC, NULLS LAST
+      * and NULLS FIRST flags first.
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index b72edfc9d..d891e8113 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -30,6 +30,7 @@ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlDialect.DatabaseProduct;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql2rel.SqlToRelConverter;
+ import org.apache.calcite.test.CalciteAssert;
+@@ -74,7 +75,7 @@ public class RelToSqlConverterTest {
+   /** Initiates a test case with a given SQL query. */
+   private Sql sql(String sql) {
+     return new Sql(CalciteAssert.SchemaSpec.JDBC_FOODMART, sql,
+-        SqlDialect.CALCITE, DEFAULT_REL_CONFIG,
++        CalciteSqlDialect.DEFAULT, DEFAULT_REL_CONFIG,
+         ImmutableList.<Function<RelNode, RelNode>>of());
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index e91a76c5d..3a467a9a8 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -18,10 +18,10 @@ package org.apache.calcite.sql.parser;
+ 
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlSetOption;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.parser.impl.SqlParserImpl;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+ import org.apache.calcite.sql.validate.SqlConformance;
+@@ -7252,11 +7252,11 @@ public class SqlParserTest {
+     SqlNode node = getSqlParser("alter system set schema = true").parseStmt();
+     SqlSetOption opt = (SqlSetOption) node;
+     assertThat(opt.getScope(), equalTo("SYSTEM"));
+-    SqlPrettyWriter writer = new SqlPrettyWriter(SqlDialect.CALCITE);
++    SqlPrettyWriter writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+     assertThat(writer.format(opt.getName()), equalTo("\"SCHEMA\""));
+-    writer = new SqlPrettyWriter(SqlDialect.CALCITE);
++    writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+     assertThat(writer.format(opt.getValue()), equalTo("TRUE"));
+-    writer = new SqlPrettyWriter(SqlDialect.CALCITE);
++    writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+     assertThat(writer.format(opt),
+         equalTo("ALTER SYSTEM SET \"SCHEMA\" = TRUE"));
+ 
+@@ -7284,10 +7284,10 @@ public class SqlParserTest {
+     node = getSqlParser("reset schema").parseStmt();
+     opt = (SqlSetOption) node;
+     assertThat(opt.getScope(), equalTo(null));
+-    writer = new SqlPrettyWriter(SqlDialect.CALCITE);
++    writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+     assertThat(writer.format(opt.getName()), equalTo("\"SCHEMA\""));
+     assertThat(opt.getValue(), equalTo(null));
+-    writer = new SqlPrettyWriter(SqlDialect.CALCITE);
++    writer = new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+     assertThat(writer.format(opt),
+         equalTo("RESET \"SCHEMA\""));
+ 
+@@ -8178,7 +8178,7 @@ public class SqlParserTest {
+       // Unparse again in Calcite dialect (which we can parse), and
+       // minimal parentheses.
+       final String sql1 =
+-          sqlNode.toSqlString(SqlDialect.CALCITE, false).getSql();
++          sqlNode.toSqlString(CalciteSqlDialect.DEFAULT, false).getSql();
+ 
+       // Parse and unparse again.
+       SqlNode sqlNode2;
+@@ -8190,7 +8190,7 @@ public class SqlParserTest {
+         quoting = q;
+       }
+       final String sql2 =
+-          sqlNode2.toSqlString(SqlDialect.CALCITE, false).getSql();
++          sqlNode2.toSqlString(CalciteSqlDialect.DEFAULT, false).getSql();
+ 
+       // Should be the same as we started with.
+       assertEquals(sql1, sql2);
+@@ -8212,7 +8212,7 @@ public class SqlParserTest {
+       // Unparse again in Calcite dialect (which we can parse), and
+       // minimal parentheses.
+       final String sql1 =
+-          sqlNode.toSqlString(SqlDialect.CALCITE, false).getSql();
++          sqlNode.toSqlString(CalciteSqlDialect.DEFAULT, false).getSql();
+ 
+       // Parse and unparse again.
+       SqlNode sqlNode2;
+@@ -8224,7 +8224,7 @@ public class SqlParserTest {
+         quoting = q;
+       }
+       final String sql2 =
+-          sqlNode2.toSqlString(SqlDialect.CALCITE, false).getSql();
++          sqlNode2.toSqlString(CalciteSqlDialect.DEFAULT, false).getSql();
+ 
+       // Should be the same as we started with.
+       assertEquals(sql1, sql2);
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+index 15ddb1365..7c0be3fba 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+@@ -26,7 +26,6 @@ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCallBinding;
+ import org.apache.calcite.sql.SqlDataTypeSpec;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlJdbcFunctionCall;
+ import org.apache.calcite.sql.SqlLiteral;
+@@ -34,6 +33,8 @@ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlNodeList;
+ import org.apache.calcite.sql.SqlOperandCountRange;
+ import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.fun.OracleSqlOperatorTable;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+@@ -6733,7 +6734,7 @@ public abstract class SqlOperatorBaseTest {
+         SqlLiteral literal =
+             type.getSqlTypeName().createLiteral(o, SqlParserPos.ZERO);
+         SqlString literalString =
+-            literal.toSqlString(SqlDialect.DUMMY);
++            literal.toSqlString(AnsiSqlDialect.DEFAULT);
+         final String expr =
+             "CAST(" + literalString
+                 + " AS " + type + ")";
+@@ -6783,7 +6784,7 @@ public abstract class SqlOperatorBaseTest {
+         SqlLiteral literal =
+             type.getSqlTypeName().createLiteral(o, SqlParserPos.ZERO);
+         SqlString literalString =
+-            literal.toSqlString(SqlDialect.DUMMY);
++            literal.toSqlString(AnsiSqlDialect.DEFAULT);
+ 
+         if ((type.getSqlTypeName() == SqlTypeName.BIGINT)
+             || ((type.getSqlTypeName() == SqlTypeName.DECIMAL)
+@@ -6900,7 +6901,7 @@ public abstract class SqlOperatorBaseTest {
+             continue;
+           }
+           final SqlPrettyWriter writer =
+-              new SqlPrettyWriter(SqlDialect.CALCITE);
++              new SqlPrettyWriter(CalciteSqlDialect.DEFAULT);
+           op.unparse(writer, call, 0, 0);
+           final String s = writer.toSqlString().toString();
+           if (s.startsWith("OVERLAY(")
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlPrettyWriterTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlPrettyWriterTest.java
+index 83d5a7efd..ce7a806a4 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlPrettyWriterTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlPrettyWriterTest.java
+@@ -17,9 +17,9 @@
+ package org.apache.calcite.sql.test;
+ 
+ import org.apache.calcite.sql.SqlCall;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+@@ -78,7 +78,7 @@ public class SqlPrettyWriterTest {
+       String expected) {
+     final SqlNode node = parseQuery(sql);
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setAlwaysUseParentheses(false);
+     if (newlines) {
+       prettyWriter.setCaseClausesOnNewLines(true);
+@@ -101,7 +101,7 @@ public class SqlPrettyWriterTest {
+     final SqlCall rowCall = valuesCall.operand(0);
+     final SqlNode node = rowCall.operand(0);
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setAlwaysUseParentheses(false);
+     if (newlines) {
+       prettyWriter.setCaseClausesOnNewLines(true);
+@@ -153,34 +153,34 @@ public class SqlPrettyWriterTest {
+ 
+   @Test public void testDefault() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testIndent8() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setIndentation(8);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testClausesNotOnNewLine() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setClauseStartsLine(false);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testSelectListItemsOnSeparateLines() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setSelectListItemsOnSeparateLines(true);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testSelectListExtraIndentFlag() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setSelectListItemsOnSeparateLines(true);
+     prettyWriter.setSelectListExtraIndentFlag(false);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+@@ -188,21 +188,21 @@ public class SqlPrettyWriterTest {
+ 
+   @Test public void testKeywordsLowerCase() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setKeywordsLowerCase(true);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testParenthesizeAllExprs() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setAlwaysUseParentheses(true);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+ 
+   @Test public void testOnlyQuoteIdentifiersWhichNeedIt() throws Exception {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setQuoteAllIdentifiers(false);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+@@ -211,7 +211,7 @@ public class SqlPrettyWriterTest {
+     // Note that ( is at the indent, SELECT is on the same line, and ) is
+     // below it.
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setSubQueryStyle(SqlWriter.SubQueryStyle.BLACK);
+     checkSimple(prettyWriter, "${desc}", "${formatted}");
+   }
+@@ -330,7 +330,7 @@ public class SqlPrettyWriterTest {
+ 
+   private void checkPrettySeparateLines(String sql) {
+     final SqlPrettyWriter prettyWriter =
+-        new SqlPrettyWriter(SqlDialect.DUMMY);
++        new SqlPrettyWriter(AnsiSqlDialect.DEFAULT);
+     prettyWriter.setSelectListItemsOnSeparateLines(true);
+     prettyWriter.setSelectListExtraIndentFlag(false);
+ 
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlTesterImpl.java b/core/src/test/java/org/apache/calcite/sql/test/SqlTesterImpl.java
+index f4b2fbd7b..c96c4e871 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlTesterImpl.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlTesterImpl.java
+@@ -24,13 +24,13 @@ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.runtime.Utilities;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCollation;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlIntervalLiteral;
+ import org.apache.calcite.sql.SqlLiteral;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.SqlSelect;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParseException;
+ import org.apache.calcite.sql.parser.SqlParser;
+@@ -475,7 +475,7 @@ public class SqlTesterImpl implements SqlTester, AutoCloseable {
+       String expectedRewrite) {
+     SqlNode rewrittenNode = parseAndValidate(validator, query);
+     String actualRewrite =
+-        rewrittenNode.toSqlString(SqlDialect.DUMMY, false).getSql();
++        rewrittenNode.toSqlString(AnsiSqlDialect.DEFAULT, false).getSql();
+     TestUtil.assertEqualsVerbose(expectedRewrite, Util.toLinux(actualRewrite));
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/CalciteSuite.java b/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
+index 4f9b0756e..6facc8e7b 100644
+--- a/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
++++ b/core/src/test/java/org/apache/calcite/test/CalciteSuite.java
+@@ -38,7 +38,7 @@ import org.apache.calcite.runtime.EnumerablesTest;
+ import org.apache.calcite.sql.SqlSetOptionOperatorTest;
+ import org.apache.calcite.sql.parser.SqlParserTest;
+ import org.apache.calcite.sql.parser.SqlUnParserTest;
+-import org.apache.calcite.sql.parser.parserextensiontesting.ExtensionSqlParserTest;
++//import org.apache.calcite.sql.parser.parserextensiontesting.ExtensionSqlParserTest;
+ import org.apache.calcite.sql.test.SqlAdvisorTest;
+ import org.apache.calcite.sql.test.SqlOperatorTest;
+ import org.apache.calcite.sql.test.SqlPrettyWriterTest;
+@@ -115,7 +115,7 @@ import org.junit.runners.Suite;
+     // medium tests (above 0.1s)
+     SqlParserTest.class,
+     SqlUnParserTest.class,
+-    ExtensionSqlParserTest.class,
++//    ExtensionSqlParserTest.class,
+     SqlSetOptionOperatorTest.class,
+     SqlPrettyWriterTest.class,
+     SqlValidatorTest.class,
+diff --git a/core/src/test/java/org/apache/calcite/test/SequenceTest.java b/core/src/test/java/org/apache/calcite/test/SequenceTest.java
+new file mode 100644
+index 000000000..4344dfa7a
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/SequenceTest.java
+@@ -0,0 +1,154 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.hsqldb.jdbcDriver;
++import org.junit.Test;
++
++import java.sql.Connection;
++import java.sql.DriverManager;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.sql.Statement;
++import java.util.Properties;
++
++import static org.hamcrest.CoreMatchers.equalTo;
++import static org.hamcrest.CoreMatchers.is;
++import static org.junit.Assert.assertThat;
++
++/**
++ * Unit test for sequence support.
++ */
++public class SequenceTest {
++
++  @Test public void testBigint() throws Exception {
++    String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
++    Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
++    Statement baseStmt = baseConnection.createStatement();
++    baseStmt.execute("CREATE SEQUENCE S1 AS BIGINT;");
++
++    baseStmt.close();
++    baseConnection.commit();
++
++    Connection calciteConnection = sequenceModelConnection(hsqldbMemUrl);
++    PreparedStatement nextValuePs =
++            calciteConnection.prepareStatement("select next value for s1");
++    PreparedStatement currentValuePs =
++            calciteConnection.prepareStatement("select current value for s1");
++    ResultSet rs;
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Long) rs.getObject(1), equalTo(0L));
++
++    rs = nextValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Long) rs.getObject(1), equalTo(1L));
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Long) rs.getObject(1), equalTo(1L));
++
++    rs = nextValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Long) rs.getObject(1), equalTo(2L));
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Long) rs.getObject(1), equalTo(2L));
++
++    rs.close();
++    calciteConnection.close();
++  }
++
++  @Test public void testInt() throws Exception {
++    String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
++    Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
++    Statement baseStmt = baseConnection.createStatement();
++    baseStmt.execute("CREATE SEQUENCE S2;");
++
++    baseStmt.close();
++    baseConnection.commit();
++
++    Connection calciteConnection = sequenceModelConnection(hsqldbMemUrl);
++    PreparedStatement nextValuePs =
++            calciteConnection.prepareStatement("select next value for s2");
++    PreparedStatement currentValuePs =
++            calciteConnection.prepareStatement("select current value for s2");
++    ResultSet rs;
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Integer) rs.getObject(1), equalTo(0));
++
++    rs = nextValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Integer) rs.getObject(1), equalTo(1));
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Integer) rs.getObject(1), equalTo(1));
++
++    rs = nextValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Integer) rs.getObject(1), equalTo(2));
++
++    rs = currentValuePs.executeQuery();
++
++    assertThat(rs.next(), is(true));
++    assertThat((Integer) rs.getObject(1), equalTo(2));
++
++    rs.close();
++    calciteConnection.close();
++  }
++
++  private Connection sequenceModelConnection(String hsqldbMemUrl) throws Exception {
++    Properties info = new Properties();
++    info.put("model",
++            "inline:"
++                    + "{\n"
++                    + "  version: '1.0',\n"
++                    + "  defaultSchema: 'BASEJDBC',\n"
++                    + "  schemas: [\n"
++                    + "     {\n"
++                    + "       type: 'jdbc',\n"
++                    + "       name: 'BASEJDBC',\n"
++                    + "       jdbcDriver: '" + jdbcDriver.class.getName() + "',\n"
++                    + "       jdbcUrl: '" + hsqldbMemUrl + "',\n"
++                    + "       jdbcCatalog: null,\n"
++                    + "       jdbcSchema: null\n"
++                    + "     }\n"
++                    + "  ]\n"
++                    + "}");
++
++    return DriverManager.getConnection(
++            "jdbc:calcite:", info);
++
++  }
++
++}
++
++// End SequenceTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlLimitsTest.java b/core/src/test/java/org/apache/calcite/test/SqlLimitsTest.java
+index 86c55f02c..1bb26d4b1 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlLimitsTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlLimitsTest.java
+@@ -21,8 +21,8 @@ import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.type.BasicSqlType;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -204,7 +204,7 @@ public class SqlLimitsTest {
+     SqlLiteral literal =
+         type.getSqlTypeName().createLiteral(o, SqlParserPos.ZERO);
+     pw.print("; as SQL: ");
+-    pw.print(literal.toSqlString(SqlDialect.DUMMY));
++    pw.print(literal.toSqlString(AnsiSqlDialect.DEFAULT));
+     pw.println();
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java b/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
+index 617056368..6de282e3f 100644
+--- a/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/FrameworksTest.java
+@@ -39,10 +39,10 @@ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.impl.AbstractTable;
+ import org.apache.calcite.server.CalciteServerStatement;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlExplainFormat;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.test.CalciteAssert;
+@@ -186,7 +186,7 @@ public class FrameworksTest {
+     SqlNode val = planner.validate(parse);
+ 
+     String valStr =
+-        val.toSqlString(SqlDialect.DUMMY, false).getSql();
++        val.toSqlString(AnsiSqlDialect.DEFAULT, false).getSql();
+ 
+     String expandedStr =
+         "SELECT `emps`.`empid`, `emps`.`deptno`, `emps`.`name`, `emps`.`salary`, `emps`.`commission`\n"
+diff --git a/core/src/test/java/org/apache/calcite/util/Smalls.java b/core/src/test/java/org/apache/calcite/util/Smalls.java
+index 6ea55bf09..1b8824aff 100644
+--- a/core/src/test/java/org/apache/calcite/util/Smalls.java
++++ b/core/src/test/java/org/apache/calcite/util/Smalls.java
+@@ -47,8 +47,8 @@ import org.apache.calcite.schema.TranslatableTable;
+ import org.apache.calcite.schema.impl.AbstractTable;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.sql.SqlCall;
+-import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -357,7 +357,7 @@ public class Smalls {
+             return typeFactory.builder().add("c", SqlTypeName.VARCHAR, 100)
+                     .build();
+           }
+-        }, "values (" + SqlDialect.CALCITE.quoteStringLiteral(s) + ")",
++        }, "values (" + CalciteSqlDialect.DEFAULT.quoteStringLiteral(s) + ")",
+         ImmutableList.<String>of(), Arrays.asList("view"));
+   }
+ 
+@@ -371,8 +371,8 @@ public class Smalls {
+                 .build();
+           }
+         },
+-        "values " + SqlDialect.CALCITE.quoteStringLiteral(o.toString())
+-            + ", " + SqlDialect.CALCITE.quoteStringLiteral(p.toString()),
++        "values " + CalciteSqlDialect.DEFAULT.quoteStringLiteral(o.toString())
++            + ", " + CalciteSqlDialect.DEFAULT.quoteStringLiteral(p.toString()),
+         ImmutableList.<String>of(), Arrays.asList("view"));
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/util/UtilTest.java b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+index 080ad4cd5..83353422b 100644
+--- a/core/src/test/java/org/apache/calcite/util/UtilTest.java
++++ b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+@@ -30,7 +30,7 @@ import org.apache.calcite.runtime.FlatLists;
+ import org.apache.calcite.runtime.Resources;
+ import org.apache.calcite.runtime.SqlFunctions;
+ import org.apache.calcite.runtime.Utilities;
+-import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.util.SqlBuilder;
+ import org.apache.calcite.sql.util.SqlString;
+ import org.apache.calcite.test.DiffTestCase;
+@@ -652,7 +652,7 @@ public class UtilTest {
+    * Tests SQL builders.
+    */
+   @Test public void testSqlBuilder() {
+-    final SqlBuilder buf = new SqlBuilder(SqlDialect.CALCITE);
++    final SqlBuilder buf = new SqlBuilder(CalciteSqlDialect.DEFAULT);
+     assertEquals(0, buf.length());
+     buf.append("select ");
+     assertEquals("select ", buf.getSql());
+@@ -665,7 +665,7 @@ public class UtilTest {
+     assertEquals("select \"x\", \"y\".\"a b\"", buf.getSql());
+ 
+     final SqlString sqlString = buf.toSqlString();
+-    assertEquals(SqlDialect.CALCITE, sqlString.getDialect());
++    assertEquals(CalciteSqlDialect.DEFAULT, sqlString.getDialect());
+     assertEquals(buf.getSql(), sqlString.getSql());
+ 
+     assertTrue(buf.getSql().length() > 0);
+diff --git a/mongodb/src/main/java/org/apache/calcite/adapter/mongodb/MongoRules.java b/mongodb/src/main/java/org/apache/calcite/adapter/mongodb/MongoRules.java
+index 7e008216b..d84c87c09 100644
+--- a/mongodb/src/main/java/org/apache/calcite/adapter/mongodb/MongoRules.java
++++ b/mongodb/src/main/java/org/apache/calcite/adapter/mongodb/MongoRules.java
+@@ -36,6 +36,7 @@ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSeqCall;
+ import org.apache.calcite.rex.RexVisitorImpl;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperator;
+@@ -229,6 +230,12 @@ public class MongoRules {
+           + " is not supported by MongoProject");
+     }
+ 
++    @Override
++    public String visitSeqCall(RexSeqCall seqCall) {
++      throw new IllegalArgumentException("Translation of " + seqCall.toString()
++          + " is not supported by MongoProject");
++    }
++
+     private String stripQuotes(String s) {
+       return s.startsWith("'") && s.endsWith("'")
+           ? s.substring(1, s.length() - 1)

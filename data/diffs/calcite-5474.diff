@@ -1,0 +1,134 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableInterpretable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableInterpretable.java
+index df9bd78b2..47f450c3d 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableInterpretable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableInterpretable.java
+@@ -51,10 +51,12 @@ import org.codehaus.commons.compiler.CompileException;
+ import org.codehaus.commons.compiler.CompilerFactoryFactory;
+ import org.codehaus.commons.compiler.ICompilerFactory;
+ import org.codehaus.commons.compiler.ISimpleCompiler;
++import org.codehaus.janino.SimpleCompiler;
+ import org.jspecify.annotations.Nullable;
+ 
+ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Modifier;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.concurrent.ExecutionException;
+@@ -164,22 +166,49 @@ public class EnumerableInterpretable extends ConverterImpl
+       StaticFieldDetector detector = new StaticFieldDetector();
+       expr.accept(detector);
+       if (!detector.containsStaticField) {
+-        return BINDABLE_CACHE.get(classBody, () ->  compileToBindable(expr.name, s, compiler));
++        return BINDABLE_CACHE.get(classBody,
++            () -> compileToBindable(expr.name, s, compiler, classLoader));
+       }
+     }
+-    return compileToBindable(expr.name, s, compiler);
++    return compileToBindable(expr.name, s, compiler, classLoader);
+   }
+ 
+-  private static Bindable<?> compileToBindable(String className, String s, ISimpleCompiler compiler)
++  private static Bindable<?> compileToBindable(String className, String s,
++      ISimpleCompiler compiler, ClassLoader parentClassLoader)
+       throws CompileException, ClassNotFoundException, InvocationTargetException,
+       InstantiationException, IllegalAccessException {
+     compiler.cook(s);
+-    return (Bindable<?>) compiler.getClassLoader()
++    // Let the compiler manage privileged class loading under a security manager.
++    final ClassLoader loader =
++        compiler instanceof SimpleCompiler && System.getSecurityManager() == null
++            ? new BindableClassLoader(parentClassLoader, compiler.getBytecodes())
++            : compiler.getClassLoader();
++    return (Bindable<?>) loader
+         .loadClass(className)
+         .getDeclaredConstructors()[0]
+         .newInstance();
+   }
+ 
++  /** Loads generated classes and retains bytecode only until each class is defined. */
++  private static final class BindableClassLoader extends ClassLoader {
++    private final Map<String, byte[]> pendingClasses;
++
++    BindableClassLoader(ClassLoader parent, Map<String, byte[]> bytecodes) {
++      super(parent);
++      this.pendingClasses = new HashMap<>(bytecodes);
++    }
++
++    @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
++      final byte[] bytecode = pendingClasses.get(name);
++      if (bytecode == null) {
++        throw new ClassNotFoundException(name);
++      }
++      final Class<?> definedClass = defineClass(name, bytecode, 0, bytecode.length);
++      pendingClasses.remove(name);
++      return definedClass;
++    }
++  }
++
+   /**
+    * A visitor detecting if the Java AST contains static fields.
+    */
+diff --git a/core/src/test/java/org/apache/calcite/adapter/enumerable/CodeGeneratorTest.java b/core/src/test/java/org/apache/calcite/adapter/enumerable/CodeGeneratorTest.java
+index d8e605e39..5e67ff6bc 100644
+--- a/core/src/test/java/org/apache/calcite/adapter/enumerable/CodeGeneratorTest.java
++++ b/core/src/test/java/org/apache/calcite/adapter/enumerable/CodeGeneratorTest.java
+@@ -43,9 +43,12 @@ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql2rel.SqlToRelConverter;
+ 
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableSet;
+ 
+ import org.junit.jupiter.api.Test;
+ 
++import java.lang.reflect.Field;
++import java.lang.reflect.Modifier;
+ import java.math.BigDecimal;
+ import java.math.RoundingMode;
+ import java.util.HashMap;
+@@ -54,13 +57,45 @@ import java.util.Map;
+ 
+ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.Matchers.hasSize;
++import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import static java.util.Objects.requireNonNull;
+ 
+ /**
+  * Unit Tests for code generator.
+  */
+ public class CodeGeneratorTest {
+ 
++  /** Tests that a Bindable releases bytecode as its classes load
++   * (<a href="https://issues.apache.org/jira/browse/CALCITE-7985">[CALCITE-7985]</a>). */
++  @Test void testBindableReleasesBytecodeAsClassesLoad() throws Exception {
++    final ClassDeclaration bindableClass =
++        Expressions.classDecl(Modifier.PUBLIC, "BytecodeReleaseTestBindable", null,
++            ImmutableList.of(), ImmutableList.of());
++    final String classBody =
++        "static class Companion {\n"
++            + "  static int value() { return 42; }\n"
++            + "}\n"
++            + "public org.apache.calcite.linq4j.Enumerable bind(org.apache.calcite.DataContext root) {\n"
++            + "  return org.apache.calcite.linq4j.Linq4j.singletonEnumerable(Companion.value());\n"
++            + "}\n"
++            + "public java.lang.reflect.Type getElementType() { return Integer.class; }";
++    final Bindable<?> bindable = EnumerableInterpretable.getBindable(bindableClass, classBody, 1);
++    final ClassLoader loader = requireNonNull(bindable.getClass().getClassLoader());
++    final Field bytecodes = loader.getClass().getDeclaredField("pendingClasses");
++    bytecodes.setAccessible(true);
++    final Map<?, ?> pending = (Map<?, ?>) requireNonNull(bytecodes.get(loader));
++    assertEquals(ImmutableSet.of("BytecodeReleaseTestBindable$Companion"), pending.keySet(),
++        "pending bytecode before bind");
++    assertThrows(ClassNotFoundException.class,
++        () -> loader.loadClass("BytecodeReleaseTestBindable$MissingCompanion"));
++
++    assertEquals(ImmutableList.of(42), bindable.bind(DataContexts.EMPTY).toList());
++    assertEquals(ImmutableSet.of(), pending.keySet(), "pending bytecode after bind");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-6740">[CALCITE-6740]
+    * Case statements may generate too many same code</a>. */

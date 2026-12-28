@@ -1,0 +1,414 @@
+diff --git a/babel/src/main/codegen/config.fmpp b/babel/src/main/codegen/config.fmpp
+index a61dee55e..d3bc3b7f9 100644
+--- a/babel/src/main/codegen/config.fmpp
++++ b/babel/src/main/codegen/config.fmpp
+@@ -62,7 +62,9 @@ data: {
+       "SEED"
+       "SEMI"
+       "SEQUENCES"
++      "SIGNED"
+       "TEMP"
++      "UNSIGNED"
+ 
+       # The following keywords are reserved in core Calcite,
+       # are reserved in some version of SQL,
+diff --git a/core/src/main/codegen/default_config.fmpp b/core/src/main/codegen/default_config.fmpp
+index 3e8e792e1..6d8bb860f 100644
+--- a/core/src/main/codegen/default_config.fmpp
++++ b/core/src/main/codegen/default_config.fmpp
+@@ -257,6 +257,7 @@ parser: {
+     "SERVER_NAME"
+     "SESSION"
+     "SETS"
++    "SIGNED"
+     "SIMPLE"
+     "SIZE"
+     "SOURCE"
+@@ -343,8 +344,9 @@ parser: {
+     "UNCOMMITTED"
+     "UNCONDITIONAL"
+     "UNDER"
+-    "UNPIVOT"
+     "UNNAMED"
++    "UNPIVOT"
++    "UNSIGNED"
+     "USAGE"
+     "USER_DEFINED_TYPE_CATALOG"
+     "USER_DEFINED_TYPE_CODE"
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 5ad62bbbc..51dc13705 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -39,6 +39,7 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.runtime.CalciteContextException;
+ import org.apache.calcite.sql.JoinConditionType;
+ import org.apache.calcite.sql.JoinType;
++import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
+ import org.apache.calcite.sql.SqlAlter;
+ import org.apache.calcite.sql.SqlBasicTypeNameSpec;
+ import org.apache.calcite.sql.SqlBinaryOperator;
+@@ -6083,10 +6084,30 @@ SqlNode BuiltinFunctionCall() :
+                     return SqlStdOperatorTable.TRANSLATE.createCall(s.end(this), args);
+                 }
+             |
+-                <COMMA> e = SimpleIdentifier() { args.add(e); }
+-                <COMMA> e = SimpleIdentifier() { args.add(e); }
++                <COMMA>
++                (
++                    // In MySQL CONVERT(expr, type), type can be UNSIGNED or UNSIGNED
++                    // We treat UNSIGNED as SqlAlienSystemTypeNameSpec
++                    <SIGNED> {
++                    SqlTypeNameSpec signed = new SqlBasicTypeNameSpec(SqlTypeName.BIGINT, getPos());
++                    args.add(new SqlDataTypeSpec(signed, signed.getParserPos()));
++                    }
++                |
++                    <UNSIGNED> {
++                    SqlTypeNameSpec unsigned = new SqlAlienSystemTypeNameSpec("UNSIGNED", SqlTypeName.BIGINT, getPos());
++                    args.add(new SqlDataTypeSpec(unsigned, unsigned.getParserPos()));
++                    }
++                |
++                    e = SimpleIdentifier() { args.add(e); }
++                    <COMMA> e = SimpleIdentifier() { args.add(e); }
++                    <RPAREN> {
++                        return SqlStdOperatorTable.CONVERT.createCall(s.end(this), args);
++                    }
++                |
++                    dt = DataType() { args.add(dt); }
++                )
+                 <RPAREN> {
+-                    return SqlStdOperatorTable.CONVERT.createCall(s.end(this), args);
++                    return SqlLibraryOperators.MYSQL_CONVERT.createCall(s.end(this), args);
+                 }
+             )
+         |
+@@ -8265,6 +8286,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < SETS: "SETS" >
+ |   < SET_MINUS: "MINUS">
+ |   < SHOW: "SHOW" >
++|   < SIGNED: "SIGNED" >
+ |   < SIMILAR: "SIMILAR" >
+ |   < SIMPLE: "SIMPLE" >
+ |   < SIZE: "SIZE" >
+@@ -8404,9 +8426,10 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < UNION: "UNION" >
+ |   < UNIQUE: "UNIQUE" >
+ |   < UNKNOWN: "UNKNOWN" >
+-|   < UNPIVOT: "UNPIVOT" >
+ |   < UNNAMED: "UNNAMED" >
+ |   < UNNEST: "UNNEST" >
++|   < UNPIVOT: "UNPIVOT" >
++|   < UNSIGNED: "UNSIGNED" >
+ |   < UPDATE: "UPDATE" > { beforeTableName(); }
+ |   < UPPER: "UPPER" >
+ |   < UPSERT: "UPSERT" >
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAlienSystemTypeNameSpec.java b/core/src/main/java/org/apache/calcite/sql/SqlAlienSystemTypeNameSpec.java
+index f3cd2d620..348c52572 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAlienSystemTypeNameSpec.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAlienSystemTypeNameSpec.java
+@@ -16,10 +16,16 @@
+  */
+ package org.apache.calcite.sql;
+ 
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.ObjectSqlType;
++import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.util.Litmus;
+ 
++import java.util.Collections;
+ import java.util.Objects;
+ 
+ /**
+@@ -78,6 +84,21 @@ public class SqlAlienSystemTypeNameSpec extends SqlBasicTypeNameSpec {
+     writer.keyword(typeAlias);
+   }
+ 
++  @Override public RelDataType deriveType(SqlValidator validator) {
++    if ("UNSIGNED".equals(this.typeAlias)) {
++      // Use ObjectSqlType to represent UNSIGNED in MySQL by changing SqlIdentifier
++      ObjectSqlType type =
++          new ObjectSqlType(SqlTypeName.BIGINT,
++          new SqlIdentifier("UNSIGNED", SqlParserPos.ZERO),
++          false,
++          Collections.emptyList(),
++          RelDataTypeComparability.ALL);
++      type.setFamily(SqlTypeFamily.NUMERIC);
++      return type;
++    }
++    return super.deriveType(validator);
++  }
++
+   @Override public boolean equalsDeep(SqlTypeNameSpec node, Litmus litmus) {
+     if (!(node instanceof SqlAlienSystemTypeNameSpec)) {
+       return litmus.fail("{} != {}", this, node);
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+index 041bfd865..df5806398 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -165,12 +165,22 @@ public class MysqlSqlDialect extends SqlDialect {
+           SqlParserPos.ZERO);
+     case INTEGER:
+     case BIGINT:
+-      return new SqlDataTypeSpec(
+-          new SqlAlienSystemTypeNameSpec(
+-              "SIGNED",
+-              type.getSqlTypeName(),
+-              SqlParserPos.ZERO),
+-          SqlParserPos.ZERO);
++      if (type.getSqlIdentifier() != null
++          && "UNSIGNED".equals(type.getSqlIdentifier().toString())) {
++        return new SqlDataTypeSpec(
++            new SqlAlienSystemTypeNameSpec(
++                "UNSIGNED",
++                type.getSqlTypeName(),
++                SqlParserPos.ZERO),
++            SqlParserPos.ZERO);
++      } else {
++        return new SqlDataTypeSpec(
++            new SqlAlienSystemTypeNameSpec(
++                "SIGNED",
++                type.getSqlTypeName(),
++                SqlParserPos.ZERO),
++            SqlParserPos.ZERO);
++      }
+     case TIMESTAMP:
+       return new SqlDataTypeSpec(
+           new SqlAlienSystemTypeNameSpec(
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index a1952900e..55fc50b1a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -174,6 +174,49 @@ public abstract class SqlLibraryOperators {
+         call.operand(1), call.operand(0));
+   }
+ 
++  /** The "CONVERT(expr, type)" function (MySQL).
++   *
++   * <p>Syntax:
++   * <blockquote>{@code
++   * CONVERT( expression, data_type )
++   * }</blockquote>
++   *
++   * <p>{@code CONVERT(expr, type)} is equivalent to CAST(expr AS type),
++   * and the implementation delegates most of its logic to actual CAST operator.
++   * The type arg could be SIGNED or UNSIGNED(MySQL specific).
++   *
++   * <p>It is different from {@link #MSSQL_CONVERT} on syntax and argument's order.
++   *
++   * <p>Not to be confused with standard {@link SqlStdOperatorTable#CONVERT},
++   * which converts a string from one character set to another. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlFunction MYSQL_CONVERT =
++      SqlBasicFunction.create(SqlKind.CAST,
++              ReturnTypes.andThen(SqlLibraryOperators::transformMySqlConvert,
++                  SqlCastFunction.returnTypeInference(false)),
++              OperandTypes.repeat(SqlOperandCountRanges.of(2),
++                  OperandTypes.ANY))
++          .withName("CONVERT")
++          .withFunctionType(SqlFunctionCategory.SYSTEM)
++          .withOperandTypeInference(InferTypes.FIRST_KNOWN)
++          .withOperandHandler(
++              OperandHandlers.of(SqlLibraryOperators::transformMySqlConvert));
++
++  /** Transforms a call binding of {@code MySQL CONVERT} to an equivalent binding for
++   *  {@code CAST}. */
++  private static SqlCallBinding transformMySqlConvert(SqlOperatorBinding opBinding) {
++    final SqlCallBinding binding = (SqlCallBinding) opBinding;
++    return new SqlCallBinding(binding.getValidator(), binding.getScope(),
++        transformMySqlConvert(binding.getValidator(), binding.getCall()));
++  }
++
++  /** The syntax of MySQL CONVERT function is convert(expr, type),
++   * so the order of args should be consistent with CAST. */
++  private static SqlCall transformMySqlConvert(SqlValidator validator, SqlCall call) {
++    return SqlStdOperatorTable.CAST.createCall(call.getParserPosition(),
++        call.operand(0), call.operand(1));
++  }
++
+   /** The "DATE_PART(timeUnit, datetime)" function
+    * (Databricks, Postgres, Redshift, Snowflake). */
+   @LibraryOperator(libraries = {POSTGRESQL})
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/ObjectSqlType.java b/core/src/main/java/org/apache/calcite/sql/type/ObjectSqlType.java
+index b35468844..e32f06bac 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/ObjectSqlType.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/ObjectSqlType.java
+@@ -89,4 +89,9 @@ public class ObjectSqlType extends AbstractSqlType {
+     sb.append(sqlIdentifier);
+     sb.append(")");
+   }
++
++  @Override public boolean isStruct() {
++    // UNSIGNED is not struct type
++    return this.sqlIdentifier == null || !"UNSIGNED".equals(this.sqlIdentifier.toString());
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+index aef3fd072..43742f07b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+@@ -877,6 +877,11 @@ public abstract class SqlTypeUtil {
+     if (toTypeName == SqlTypeName.UNKNOWN) {
+       return true;
+     }
++    // defer validation of casting to UNSIGNED in MYSQL_CONVERT to MySQL
++    if (toType instanceof ObjectSqlType
++        && "UNSIGNED".equals(requireNonNull(toType.getSqlIdentifier()).toString())) {
++      return true;
++    }
+     if (toType.isStruct() || fromType.isStruct()) {
+       if (toTypeName == SqlTypeName.DISTINCT) {
+         if (fromTypeName == SqlTypeName.DISTINCT) {
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index f9eaf8fe9..e88f50817 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -2627,6 +2627,15 @@ class RelToSqlConverterTest {
+     sql(query).withMysql().ok(expected);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5685">[CALCITE-5685]
++   * Support MySQL CONVERT function that works on data types</a>. */
++  @Test void testMysqlCastToUnsignedBigint() {
++    final String query = "select convert(\"product_id\", unsigned) from \"product\"";
++    final String expected = "SELECT CAST(`product_id` AS UNSIGNED)\n"
++        + "FROM `foodmart`.`product`";
++    sql(query).withMysql().ok(expected);
++  }
+ 
+   @Test void testMysqlCastToInteger() {
+     // MySQL does not allow cast to INTEGER; instead cast to SIGNED.
+diff --git a/core/src/test/resources/sql/functions.iq b/core/src/test/resources/sql/functions.iq
+index 9d828d2b5..f04c17229 100644
+--- a/core/src/test/resources/sql/functions.iq
++++ b/core/src/test/resources/sql/functions.iq
+@@ -549,4 +549,47 @@ limit 3;
+ 
+ !ok
+ 
++# -----------------------------------------------------------------------------
++# [CALCITE-5685] - Support MySQL CONVERT function that works on data types
++!use mysqlfunc
++select CONVERT(45.4, INT);
+++--------+
++| EXPR$0 |
+++--------+
++|     45 |
+++--------+
++(1 row)
++
++!ok
++
++select CONVERT(45.4, char(10));
+++------------+
++| EXPR$0     |
+++------------+
++| 45.4       |
+++------------+
++(1 row)
++
++!ok
++
++select CONVERT(45.4, SIGNED);
+++--------+
++| EXPR$0 |
+++--------+
++|     45 |
+++--------+
++(1 row)
++
++!ok
++
++select CONVERT('1970-01-01', DATE);
+++------------+
++| EXPR$0     |
+++------------+
++| 1970-01-01 |
+++------------+
++(1 row)
++
++!ok
++
+ # End functions.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index ea611d449..e71303691 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -936,6 +936,7 @@ SESSION,
+ **SET**,
+ SETS,
+ **SHOW**,
++SIGNED,
+ **SIMILAR**,
+ SIMPLE,
+ SIZE,
+@@ -1078,6 +1079,7 @@ UNDER,
+ UNNAMED,
+ **UNNEST**,
+ UNPIVOT,
++UNSIGNED,
+ **UPDATE**,
+ **UPPER**,
+ **UPSERT**,
+@@ -2663,6 +2665,7 @@ BigQuery's type system uses confusingly different names for types and functions:
+ | b m p | CONCAT(string [, string ]*)                | Concatenates two or more strings
+ | m | COMPRESS(string)                               | Compresses a string using zlib compression and returns the result as a binary string
+ | q | CONVERT(type, expression [ , style ])          | Equivalent to `CAST(expression AS type)`; ignores the *style* operand
++| m | CONVERT(expression, type)                      | Equivalent to `CAST(expression AS type)`; the type could be *SIGNED* or *UNSIGNED*
+ | p | CONVERT_TIMEZONE(tz1, tz2, datetime)           | Converts the timezone of *datetime* from *tz1* to *tz2*
+ | * | COSH(numeric)                                  | Returns the hyperbolic cosine of *numeric*
+ | * | COTH(numeric)                                  | Returns the hyperbolic cotangent of *numeric*
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index 6f1e1b2ee..b6763911b 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -1733,6 +1733,25 @@ public class SqlParserTest {
+         .same();
+   }
+ 
++  /** Test for MySQL CONVERT parsing, type could be SIGNED or UNSIGNED,
++   * we keep UNSIGNED unchanged
++   * Other tests are defined in functions.iq
++   */
++  @Test void testMySQLConvert() {
++    expr("CONVERT('value', CHAR(10))")
++        .same();
++    expr("CONVERT('value', DATE)")
++        .same();
++    expr("CONVERT(NULL, CHAR(10))")
++        .same();
++    expr("CONVERT('5.5', DECIMAL(10, 2))")
++        .same();
++    expr("CONVERT(10, SIGNED)")
++        .ok("CONVERT(10, BIGINT)");
++    expr("CONVERT(10, UNSIGNED)")
++        .same();
++  }
++
+   @Test void testLikeAndSimilar() {
+     sql("select * from t where x like '%abc%'")
+         .ok("SELECT *\n"
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 0f2b16af0..30e416d5c 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -1285,6 +1285,16 @@ public class SqlOperatorTest {
+ 
+   }
+ 
++  @Test void testMySQLConvert() {
++    final SqlOperatorFixture f = fixture();
++    f.setFor(SqlLibraryOperators.MYSQL_CONVERT, VmName.EXPAND);
++    f.checkScalar("convert(45.4, CHAR(4))", "45.4", "CHAR(4) NOT NULL");
++    f.checkScalar("convert(45.4, DECIMAL(10, 1))", "45.4", "DECIMAL(10, 1) NOT NULL");
++    f.checkScalar("convert('1970-01-01', DATE)", "1970-01-01", "DATE NOT NULL");
++    f.checkScalar("convert(2, SIGNED)", 2, "BIGINT NOT NULL");
++    f.checkScalar("convert(2, UNSIGNED)", 2, "ObjectSqlType(UNSIGNED) NOT NULL");
++  }
++
+   private static Calendar getFixedCalendar() {
+     Calendar calendar = Util.calendar();
+     calendar.set(Calendar.YEAR, 2014);

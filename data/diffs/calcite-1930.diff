@@ -1,0 +1,595 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+index 57d844270..4d03a8347 100644
+--- a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
++++ b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+@@ -26,6 +26,7 @@ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.mutable.Holder;
+ import org.apache.calcite.rel.mutable.MutableAggregate;
+ import org.apache.calcite.rel.mutable.MutableCalc;
++import org.apache.calcite.rel.mutable.MutableCorrelate;
+ import org.apache.calcite.rel.mutable.MutableFilter;
+ import org.apache.calcite.rel.mutable.MutableIntersect;
+ import org.apache.calcite.rel.mutable.MutableJoin;
+@@ -134,6 +135,9 @@ public class SubstitutionVisitor {
+           JoinOnLeftCalcToJoinUnifyRule.INSTANCE,
+           JoinOnRightCalcToJoinUnifyRule.INSTANCE,
+           JoinOnCalcsToJoinUnifyRule.INSTANCE,
++          CorrelateOnLeftCalcToCorrelateUnifyRule.INSTANCE,
++          CorrelateOnRightCalcToCorrelateUnifyRule.INSTANCE,
++          CorrelateOnCalcsToCorrelateUnifyRule.INSTANCE,
+           AggregateToAggregateUnifyRule.INSTANCE,
+           AggregateOnCalcToAggregateUnifyRule.INSTANCE,
+           UnionToUnionUnifyRule.INSTANCE,
+@@ -1181,6 +1185,192 @@ public class SubstitutionVisitor {
+     }
+   }
+ 
++  /**
++   * A {@link SubstitutionVisitor.UnifyRule} that matches a {@link MutableCorrelate} which has
++   * {@link MutableCalc} as left child to a {@link MutableCorrelate}. We try to pull up the {@link
++   * MutableCalc} to top of {@link MutableCorrelate}, then match the {@link MutableCorrelate} in
++   * query to {@link MutableCorrelate} in target.
++   */
++  private static class CorrelateOnLeftCalcToCorrelateUnifyRule extends AbstractUnifyRule {
++
++    public static final CorrelateOnLeftCalcToCorrelateUnifyRule INSTANCE =
++        new CorrelateOnLeftCalcToCorrelateUnifyRule();
++
++    private CorrelateOnLeftCalcToCorrelateUnifyRule() {
++      super(
++          operand(MutableCorrelate.class, operand(MutableCalc.class, query(0)), query(1)),
++          operand(MutableCorrelate.class, target(0), target(1)), 2);
++    }
++
++    @Override protected UnifyResult apply(UnifyRuleCall call) {
++      final MutableCorrelate query = (MutableCorrelate) call.query;
++      final MutableCalc qInput0 = (MutableCalc) query.getLeft();
++      final Pair<RexNode, List<RexNode>> qInput0Explained = explainCalc(qInput0);
++      final RexNode qInput0Cond = qInput0Explained.left;
++      final List<RexNode> qInput0Projs = qInput0Explained.right;
++      final MutableCorrelate target = (MutableCorrelate) call.target;
++
++      final RexBuilder rexBuilder = call.getCluster().getRexBuilder();
++      final JoinRelType joinRelType = sameJoinType(query.joinType, target.joinType);
++      if (joinRelType == null) {
++        return null;
++      }
++      if (joinRelType != JoinRelType.INNER && !joinRelType.isOuterJoin()) {
++        return null;
++      }
++      if (!checkRequiredColumns(query, target)) {
++        return null;
++      }
++
++      // compensate condition
++      final RexNode compenCond = qInput0Cond;
++      // compensate project
++      final List<RexNode> compenProjs = new ArrayList<>();
++      for (int i = 0; i < fieldCnt(query); i++) {
++        if (i < fieldCnt(qInput0)) {
++          compenProjs.add(qInput0Projs.get(i));
++        } else {
++          final int newIdx = i - fieldCnt(qInput0) + fieldCnt(qInput0.getInput());
++          compenProjs.add(
++              new RexInputRef(newIdx, query.rowType.getFieldList().get(i).getType()));
++        }
++      }
++      final RexProgram compenRexProgram = RexProgram.create(
++          target.rowType, compenProjs, compenCond,
++          query.rowType, rexBuilder);
++      final MutableCalc compenCalc = MutableCalc.of(target, compenRexProgram);
++
++      return tryMergeParentCalcAndGenResult(call, compenCalc);
++
++    }
++  }
++
++  /**
++   * A {@link SubstitutionVisitor.UnifyRule} that matches a {@link MutableCorrelate} which has
++   * {@link MutableCalc} as left child to a {@link MutableCorrelate}. We try to pull up the {@link
++   * MutableCalc} to top of {@link MutableCorrelate}, then match the {@link MutableCorrelate} in
++   * query to {@link MutableCorrelate} in target.
++   */
++  private static class CorrelateOnRightCalcToCorrelateUnifyRule extends AbstractUnifyRule {
++
++    public static final CorrelateOnRightCalcToCorrelateUnifyRule INSTANCE =
++        new CorrelateOnRightCalcToCorrelateUnifyRule();
++
++    private CorrelateOnRightCalcToCorrelateUnifyRule() {
++      super(
++          operand(MutableCorrelate.class, query(0), operand(MutableCalc.class, query(1))),
++          operand(MutableCorrelate.class, target(0), target(1)), 2);
++    }
++
++    @Override protected UnifyResult apply(UnifyRuleCall call) {
++      final MutableCorrelate query = (MutableCorrelate) call.query;
++      final MutableRel qInput0 = query.getLeft();
++      final MutableCalc qInput1 = (MutableCalc) query.getRight();
++      final Pair<RexNode, List<RexNode>> qInput1Explained = explainCalc(qInput1);
++      final RexNode qInput1Cond = qInput1Explained.left;
++      final List<RexNode> qInput1Projs = qInput1Explained.right;
++      final MutableCorrelate target = (MutableCorrelate) call.target;
++
++      final RexBuilder rexBuilder = call.getCluster().getRexBuilder();
++      final JoinRelType joinRelType = sameJoinType(query.joinType, target.joinType);
++      if (joinRelType == null) {
++        return null;
++      }
++      if (joinRelType != JoinRelType.INNER && !joinRelType.isOuterJoin()) {
++        return null;
++      }
++      if (!checkRequiredColumns(query, target)) {
++        return null;
++      }
++
++      final RexNode compenCond = RexUtil.shift(qInput1Cond, qInput0.rowType.getFieldCount());
++      final List<RexNode> compenProjs = new ArrayList<>();
++      for (int i = 0; i < query.rowType.getFieldCount(); i++) {
++        if (i < fieldCnt(qInput0)) {
++          compenProjs.add(
++              new RexInputRef(i, query.rowType.getFieldList().get(i).getType()));
++        } else {
++          final RexNode shifted = RexUtil.shift(qInput1Projs.get(i - fieldCnt(qInput0)),
++              qInput0.rowType.getFieldCount());
++          compenProjs.add(shifted);
++        }
++      }
++      final RexProgram compenRexProgram = RexProgram.create(
++          target.rowType, compenProjs, compenCond,
++          query.rowType, rexBuilder);
++      final MutableCalc compenCalc = MutableCalc.of(target, compenRexProgram);
++
++      return tryMergeParentCalcAndGenResult(call, compenCalc);
++    }
++  }
++
++  /**
++   * A {@link SubstitutionVisitor.UnifyRule} that matches a {@link MutableCorrelate} which has
++   * {@link MutableCalc} as children to a {@link MutableCorrelate}. We try to pull up the {@link
++   * MutableCalc} to top of {@link MutableCorrelate}, then match the {@link MutableCorrelate} in
++   * query to {@link MutableCorrelate} in target.
++   */
++  private static class CorrelateOnCalcsToCorrelateUnifyRule extends AbstractUnifyRule {
++
++    public static final CorrelateOnCalcsToCorrelateUnifyRule INSTANCE =
++        new CorrelateOnCalcsToCorrelateUnifyRule();
++
++    private CorrelateOnCalcsToCorrelateUnifyRule() {
++      super(
++          operand(MutableCorrelate.class,
++              operand(MutableCalc.class, query(0)), operand(MutableCalc.class, query(1))),
++          operand(MutableCorrelate.class, target(0), target(1)), 2);
++    }
++
++    @Override protected UnifyResult apply(UnifyRuleCall call) {
++      final MutableCorrelate query = (MutableCorrelate) call.query;
++      final MutableCalc qInput0 = (MutableCalc) query.getLeft();
++      final MutableCalc qInput1 = (MutableCalc) query.getRight();
++      final Pair<RexNode, List<RexNode>> qInput0Explained = explainCalc(qInput0);
++      final RexNode qInput0Cond = qInput0Explained.left;
++      final List<RexNode> qInput0Projs = qInput0Explained.right;
++      final Pair<RexNode, List<RexNode>> qInput1Explained = explainCalc(qInput1);
++      final RexNode qInput1Cond = qInput1Explained.left;
++      final List<RexNode> qInput1Projs = qInput1Explained.right;
++
++      final MutableCorrelate target = (MutableCorrelate) call.target;
++
++      final RexBuilder rexBuilder = call.getCluster().getRexBuilder();
++      final JoinRelType joinRelType = sameJoinType(query.joinType, target.joinType);
++      if (joinRelType == null) {
++        return null;
++      }
++      if (joinRelType != JoinRelType.INNER && !(joinRelType.isOuterJoin()
++          && qInput0Cond.isAlwaysTrue() && qInput1Cond.isAlwaysTrue())) {
++        return null;
++      }
++      if (!checkRequiredColumns(query, target)) {
++        return null;
++      }
++
++      final RexNode qInput1CondShifted =
++          RexUtil.shift(qInput1Cond, fieldCnt(qInput0.getInput()));
++      final RexNode compenCond = RexUtil.composeConjunction(rexBuilder,
++          ImmutableList.of(qInput0Cond, qInput1CondShifted));
++      final List<RexNode> compenProjs = new ArrayList<>();
++      for (int i = 0; i < query.rowType.getFieldCount(); i++) {
++        if (i < fieldCnt(qInput0)) {
++          compenProjs.add(qInput0Projs.get(i));
++        } else {
++          RexNode shifted = RexUtil.shift(qInput1Projs.get(i - fieldCnt(qInput0)),
++              fieldCnt(qInput0.getInput()));
++          compenProjs.add(shifted);
++        }
++      }
++      final RexProgram compensatingRexProgram = RexProgram.create(
++          target.rowType, compenProjs, compenCond,
++          query.rowType, rexBuilder);
++      final MutableCalc compensatingCalc =
++          MutableCalc.of(target, compensatingRexProgram);
++      return tryMergeParentCalcAndGenResult(call, compensatingCalc);
++    }
++  }
++
+   /**
+    * A {@link SubstitutionVisitor.UnifyRule} that matches a {@link MutableJoin}
+    * which has {@link MutableCalc} as left child to a {@link MutableJoin}.
+@@ -1738,6 +1928,28 @@ public class SubstitutionVisitor {
+     return null;
+   }
+ 
++  /**
++   * Check if query equivalent to target required columns
++   */
++  private static boolean checkRequiredColumns(MutableCorrelate query,
++      MutableCorrelate target) {
++    final ImmutableBitSet queryRequiredColumns = query.requiredColumns;
++    final ImmutableBitSet targetRequiredColumns = target.requiredColumns;
++    if (queryRequiredColumns.cardinality() != targetRequiredColumns.cardinality()) {
++      return false;
++    }
++    for (int i = 0; i < queryRequiredColumns.cardinality(); i++) {
++      final String queryRequiredColumn = query.rowType.getFieldList().get(
++          queryRequiredColumns.nextSetBit(i)).getName();
++      final String targetRequiredColumn = target.rowType.getFieldList().get(
++          targetRequiredColumns.nextSetBit(i)).getName();
++      if (!queryRequiredColumn.equalsIgnoreCase(targetRequiredColumn)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   /** Check if list0 and list1 contains the same nodes -- order is not considered. */
+   private static boolean sameRelCollectionNoOrderConsidered(
+       List<MutableRel> list0, List<MutableRel> list1) {
+diff --git a/core/src/test/java/org/apache/calcite/materialize/LogicalCorrelateMaterializationTest.java b/core/src/test/java/org/apache/calcite/materialize/LogicalCorrelateMaterializationTest.java
+new file mode 100644
+index 000000000..987246ddc
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/materialize/LogicalCorrelateMaterializationTest.java
+@@ -0,0 +1,345 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.materialize;
++
++import org.apache.calcite.plan.RelOptMaterialization;
++import org.apache.calcite.plan.RelOptMaterializations;
++import org.apache.calcite.plan.RelOptUtil;
++import org.apache.calcite.plan.RelTraitDef;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.schema.SchemaPlus;
++import org.apache.calcite.schema.impl.AbstractTable;
++import org.apache.calcite.sql.parser.SqlParser;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.test.SqlToRelTestBase;
++import org.apache.calcite.tools.Frameworks;
++import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.Pair;
++
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.Lists;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.apache.calcite.test.Matchers.isLinux;
++
++import static org.hamcrest.CoreMatchers.is;
++import static org.hamcrest.MatcherAssert.assertThat;
++
++public class LogicalCorrelateMaterializationTest extends SqlToRelTestBase {
++
++  private static final RelBuilder BUILDER = RelBuilder.create(config().build());
++
++  public static Frameworks.ConfigBuilder config() {
++    final SchemaPlus rootSchema = Frameworks.createRootSchema(true);
++    rootSchema.add("mv0", new AbstractTable() {
++      @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++        return typeFactory.builder()
++            .add("empno", SqlTypeName.INTEGER)
++            .add("num", SqlTypeName.INTEGER)
++            .build();
++      }
++    });
++    rootSchema.add("mv1", new AbstractTable() {
++      @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++        return typeFactory.builder()
++            .add("empno", SqlTypeName.INTEGER)
++            .add("ename", SqlTypeName.VARCHAR)
++            .add("num", SqlTypeName.INTEGER)
++            .build();
++      }
++    });
++    rootSchema.add("mv2", new AbstractTable() {
++      @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++        return typeFactory.builder()
++            .add("deptno", SqlTypeName.INTEGER)
++            .add("name", SqlTypeName.VARCHAR)
++            .add("name0", SqlTypeName.VARCHAR)
++            .build();
++      }
++    });
++    rootSchema.add("mv3", new AbstractTable() {
++      @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++        return typeFactory.builder()
++            .add("empno", SqlTypeName.INTEGER)
++            .add("ename", SqlTypeName.VARCHAR)
++            .add("deptno", SqlTypeName.INTEGER)
++            .build();
++      }
++    });
++    return Frameworks.newConfigBuilder()
++        .parserConfig(SqlParser.Config.DEFAULT)
++        .defaultSchema(rootSchema)
++        .traitDefs((List<RelTraitDef>) null);
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate0() {
++    final String target = ""
++        + "select empno, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv0").build();
++    final String dql = ""
++        + "select empno, r.num from emp, lateral table(ramp(emp.deptno)) as r(num) where empno > 0";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv0"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..1=[{inputs}], expr#2=[0], expr#3=[>($t0, $t2)], proj#0."
++        + ".1=[{exprs}], $condition=[$t3])\n"
++        + "  LogicalTableScan(table=[[mv0]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate1() {
++    final String target = ""
++        + "select empno, ename, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = "select empno, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], EMPNO=[$t0], NUM=[$t2])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate2() {
++    final String target = ""
++        + "select empno, ename, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, r.num from emp, lateral table(ramp(emp.deptno)) as r(num) where empno > 0";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[0], expr#4=[>($t0, $t3)], EMPNO=[$t0], "
++        + "NUM=[$t2], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate3() {
++    final String target = ""
++        + "select empno, ename, r.num from emp join lateral table(ramp(emp.deptno)) as r(num) "
++        + "on emp.deptno = num";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, r.deptno1 from emp join lateral table(ramp(emp.deptno)) as r(deptno1) "
++        + "on emp.deptno = r.deptno1 where empno > 0 ";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[0], expr#4=[>($t0, $t3)], EMPNO=[$t0], "
++        + "DEPTNO1=[$t2], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate4() {
++    final String target = ""
++        + "select empno, ename, r.num from emp join lateral table(ramp(emp.deptno)) "
++        + "as r(num) on emp.deptno = num";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, r.num from emp join lateral table(ramp(emp.deptno)) as r(num) "
++        + "on emp.deptno = num where empno > 0 ";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[0], expr#4=[>($t0, $t3)], EMPNO=[$t0], "
++        + "NUM=[$t2], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate5() {
++    final String target = ""
++        + "select empno, ename, r.num from emp join lateral table(ramp(emp.deptno)) as r(num) "
++        + "on emp.deptno = num and empno > 0";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, r.num from emp join lateral table(ramp(emp.deptno)) as r(num) "
++        + "on emp.deptno = num and empno > 0 where empno > 1 ";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[>($t0, $t3)], EMPNO=[$t0], "
++        + "NUM=[$t2], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate6() {
++    final String target = ""
++        + "select empno, ename, deptno from emp where deptno "
++        + "in (select deptno from dept where dept.deptno = emp.deptno)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv3").build();
++    final String dql = ""
++        + "select empno, ename from emp where deptno "
++        + "in (select deptno from dept where dept.deptno = emp.deptno) and deptno > 100";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv3"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[100], expr#4=[>($t2, $t3)], proj#0."
++        + ".1=[{exprs}], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], deptno=[$2])\n"
++        + "    LogicalTableScan(table=[[mv3]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnLeftCalcToCorrelate7() {
++    final String target = ""
++        + "select empno, ename, deptno from emp "
++        + "where exists (select deptno from dept where dept.deptno = emp.deptno)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv3").build();
++    final String dql = ""
++        + "select empno, ename from emp "
++        + "where exists (select deptno from dept where dept.deptno = emp.deptno) and deptno > 500";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv3"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[500], expr#4=[>($t2, $t3)], proj#0."
++        + ".1=[{exprs}], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], deptno=[$2])\n"
++        + "    LogicalTableScan(table=[[mv3]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnRightCalcToCorrelate() {
++    final String target = ""
++        + "select empno, ename, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, ename, r.num from emp, lateral table(ramp(emp.deptno)) as r(num) "
++        + "where r.num > 0";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[0], expr#4=[>($t2, $t3)], proj#0."
++        + ".2=[{exprs}], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testCorrelateOnCalcsToCorrelate() {
++    final String target = ""
++        + "select empno, ename, r.num from emp, lateral table(ramp(emp.deptno)) as r(num)";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv1").build();
++    final String dql = ""
++        + "select empno, r.num from emp, lateral table(ramp(emp.deptno)) as r(num) where r.num > 0";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv1"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[0], expr#4=[>($t2, $t3)], EMPNO=[$t0], "
++        + "NUM=[$t2], $condition=[$t4])\n"
++        + "  LogicalProject(empno=[$0], ename=[CAST($1):VARCHAR(20) NOT NULL], num=[$2])\n"
++        + "    LogicalTableScan(table=[[mv1]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++  @Test void testLateraltableWithMutilArgs() {
++    final String target = ""
++        + "select * from dept, lateral table(DEDUP(dept.deptno, dept.name))";
++    final RelNode mv = tester.convertSqlToRel(target).rel;
++    final RelNode replacement = BUILDER.scan("mv2").build();
++    final String dql = ""
++        + "select deptno from dept, lateral table(DEDUP(dept.deptno, dept.name)) where deptno > 10";
++    final RelNode query = tester.convertSqlToRel(dql).rel;
++    final RelOptMaterialization relOptMaterialization = new RelOptMaterialization(replacement, mv,
++        null, Lists.newArrayList("mv2"));
++    final List<Pair<RelNode, List<RelOptMaterialization>>> relOptimized = RelOptMaterializations
++        .useMaterializedViews(query, ImmutableList.of(relOptMaterialization));
++
++    final String optimized = ""
++        + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[10], expr#4=[>($t0, $t3)], DEPTNO=[$t0], "
++        + "$condition=[$t4])\n"
++        + "  LogicalProject(deptno=[$0], name=[CAST($1):VARCHAR(10) NOT NULL], name0=[CAST($2)"
++        + ":VARCHAR(1024) NOT NULL])\n"
++        + "    LogicalTableScan(table=[[mv2]])\n";
++    final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
++    assertThat(isLinux(optimized).matches(relOptimizedStr), is(true));
++  }
++
++}

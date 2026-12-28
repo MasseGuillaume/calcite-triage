@@ -1,0 +1,95 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index d095c7910..669c316c4 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -3129,8 +3129,10 @@ public class RexImpTable {
+     @Override public Expression implement(RexToLixTranslator translator,
+         Expression inputEnumerable,
+         RexCall call, PhysType inputPhysType, PhysType outputPhysType) {
+-      Expression intervalExpression = translator.translate(call.getOperands().get(2));
+-      RexCall descriptor = (RexCall) call.getOperands().get(1);
++      // The table operand is removed from the RexCall because it
++      // represents the input, see StandardConvertletTable#convertWindowFunction.
++      Expression intervalExpression = translator.translate(call.getOperands().get(1));
++      RexCall descriptor = (RexCall) call.getOperands().get(0);
+       List<Expression> translatedOperands = new ArrayList<>();
+       final ParameterExpression parameter =
+           Expressions.parameter(Primitive.box(inputPhysType.getJavaRowType()), "_input");
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index 245320b34..747ac8e66 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -46,6 +46,7 @@ import org.apache.calcite.sql.SqlNodeList;
+ import org.apache.calcite.sql.SqlNumericLiteral;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.SqlWindowTableFunction;
+ import org.apache.calcite.sql.fun.SqlArrayValueConstructor;
+ import org.apache.calcite.sql.fun.SqlBetweenOperator;
+ import org.apache.calcite.sql.fun.SqlCase;
+@@ -663,6 +664,22 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+     return cx.getRexBuilder().makeCall(returnType, fun, exprs);
+   }
+ 
++  public RexNode convertWindowFunction(
++      SqlRexContext cx,
++      SqlWindowTableFunction fun,
++      SqlCall call) {
++    // The first operand of window function is actually a query, skip that.
++    final List<SqlNode> operands = Util.skip(call.getOperandList(), 1);
++    final List<RexNode> exprs = convertExpressionList(cx, operands,
++        SqlOperandTypeChecker.Consistency.NONE);
++    RelDataType returnType =
++        cx.getValidator().getValidatedNodeTypeIfKnown(call);
++    if (returnType == null) {
++      returnType = cx.getRexBuilder().deriveReturnType(fun, exprs);
++    }
++    return cx.getRexBuilder().makeCall(returnType, fun, exprs);
++  }
++
+   public RexNode convertSequenceValue(
+       SqlRexContext cx,
+       SqlSequenceValueOperator fun,
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 36c291448..338b99ed3 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -1776,16 +1776,12 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
+-  // In generated plan, the first parameter of TUMBLE function will always be the last field
+-  // of it's input. There isn't a way to give the first operand a proper type.
+   @Test void testTableValuedFunctionTumble() {
+     final String sql = "select *\n"
+         + "from table(tumble(table Shipments, descriptor(rowtime), INTERVAL '1' MINUTE))";
+     sql(sql).ok();
+   }
+ 
+-  // In generated plan, the first parameter of TUMBLE function will always be the last field
+-  // of it's input. There isn't a way to give the first operand a proper type.
+   @Test void testTableValuedFunctionTumbleWithSubQueryParam() {
+     final String sql = "select *\n"
+         + "from table(tumble((select * from Shipments), descriptor(rowtime), INTERVAL '1' MINUTE))";
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 9c17fb328..20da426f8 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -4925,7 +4925,7 @@ from table(tumble(table Shipments, descriptor(rowtime), INTERVAL '1' MINUTE))]]>
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
+-  LogicalTableFunctionScan(invocation=[TUMBLE($1, DESCRIPTOR($1), 60000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(0) window_start, TIMESTAMP(0) window_end)])
++  LogicalTableFunctionScan(invocation=[TUMBLE(DESCRIPTOR($1), 60000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(0) window_start, TIMESTAMP(0) window_end)])
+     LogicalProject(ORDERID=[$0], ROWTIME=[$1])
+       LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
+ ]]>
+@@ -4939,7 +4939,7 @@ from table(tumble((select * from Shipments), descriptor(rowtime), INTERVAL '1' M
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
+-  LogicalTableFunctionScan(invocation=[TUMBLE($1, DESCRIPTOR($1), 60000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(0) window_start, TIMESTAMP(0) window_end)])
++  LogicalTableFunctionScan(invocation=[TUMBLE(DESCRIPTOR($1), 60000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(0) window_start, TIMESTAMP(0) window_end)])
+     LogicalProject(ORDERID=[$0], ROWTIME=[$1])
+       LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
+ ]]>

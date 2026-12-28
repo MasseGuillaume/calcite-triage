@@ -1,0 +1,244 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+index 3dff20b5a..e9c39f7d9 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
++++ b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+@@ -476,7 +476,7 @@ public class RexImplicationChecker {
+ 
+     private void updateUnaryOpUsage(RexCall call) {
+       final List<RexNode> operands = call.getOperands();
+-      RexNode first = RexUtil.removeCast(operands.get(0));
++      RexNode first = RexUtil.removeCastIfConvertible(operands.get(0));
+ 
+       if (first.isA(SqlKind.INPUT_REF)) {
+         updateUsage(call.getOperator(), (RexInputRef) first, null);
+@@ -485,8 +485,8 @@ public class RexImplicationChecker {
+ 
+     private void updateBinaryOpUsage(RexCall call) {
+       final List<RexNode> operands = call.getOperands();
+-      RexNode first = RexUtil.removeCast(operands.get(0));
+-      RexNode second = RexUtil.removeCast(operands.get(1));
++      RexNode first = RexUtil.removeCastIfConvertible(operands.get(0));
++      RexNode second = RexUtil.removeCastIfConvertible(operands.get(1));
+ 
+       if (first.isA(SqlKind.INPUT_REF)
+           && second.isA(SqlKind.LITERAL)) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+index e74eee4d0..ac0151748 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+@@ -1140,6 +1140,9 @@ public class RexLiteral extends RexNode {
+     default:
+       break;
+     }
++    if (clazz == String.class) {
++      return clazz.cast(value.toString());
++    }
+     throw new AssertionError("cannot convert " + typeName
+         + " literal to " + clazz);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index d5b4bc3cc..f885a4aa6 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -64,6 +64,7 @@ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.Iterator;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
+@@ -320,6 +321,21 @@ public class RexUtil {
+     }
+   }
+ 
++  /**
++   * Removes cast if raw type can be cast to target type.
++   */
++  public static RexNode removeCastIfConvertible(RexNode rexNode) {
++    RelDataType toType = rexNode.getType();
++    RexNode origin = RexUtil.removeCast(rexNode);
++    if (SqlTypeUtil.canCastFrom(toType, origin.getType(), true)) {
++      return origin;
++    }
++    throw new UnsupportedOperationException(
++        String.format(
++            Locale.ROOT, "Cannot cast %s to %s",
++            origin.getType().getSqlTypeName(), toType.getSqlTypeName()));
++  }
++
+   /** Creates a map containing each (e, constant) pair that occurs within
+    * a predicate list.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+index e51f3a7dc..58c8bc7f2 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rex;
+ 
+ import org.apache.calcite.avatica.util.ByteString;
++import org.apache.calcite.avatica.util.TimeUnit;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+@@ -26,8 +27,10 @@ import org.apache.calcite.rel.type.RelDataTypeImpl;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.rel.type.RelDataTypeSystemImpl;
+ import org.apache.calcite.sql.SqlCollation;
++import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.type.BasicSqlType;
+ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -44,6 +47,7 @@ import com.google.common.collect.ImmutableSet;
+ 
+ import org.junit.jupiter.api.Test;
+ 
++import java.io.UnsupportedEncodingException;
+ import java.math.BigDecimal;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Arrays;
+@@ -221,6 +225,53 @@ class RexBuilderTest {
+     assertThat(literal.getValueAs(TimestampString.class), notNullValue());
+   }
+ 
++  @Test public void testGetValueAsString() throws UnsupportedEncodingException {
++    final RelDataTypeFactory typeFactory =
++        new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RexBuilder builder = new RexBuilder(typeFactory);
++    final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
++    final RelDataType binaryType = typeFactory.createSqlType(SqlTypeName.BINARY);
++
++    final RexLiteral decimalLiteral = builder.makeBigintLiteral(new BigDecimal("10"));
++    assertThat(decimalLiteral.getValueAs(String.class), is("10"));
++
++    final RexLiteral intLiteral = (RexLiteral) builder.makeLiteral(10, intType, true);
++    assertThat(intLiteral.getValueAs(String.class), is("10"));
++
++    final RexLiteral binaryLiteral = (RexLiteral) builder.makeLiteral(
++        new ByteString("10".getBytes("UTF-8")), binaryType, false);
++    byte[] bytes = binaryLiteral.getValueAs(byte[].class);
++    assertThat(new ByteString(bytes).toString(), is("3130"));
++    assertThat(binaryLiteral.getValueAs(String.class), is("3130"));
++
++    final RexLiteral dateLiteral = builder.makeDateLiteral(new DateString("2019-09-29"));
++    assertThat(dateLiteral.getValueAs(String.class), is("2019-09-29"));
++
++    final RexLiteral timeLiteral = builder.makeTimeLiteral(new TimeString("14:58:03"), 0);
++    assertThat(timeLiteral.getValueAs(String.class), is("14:58:03"));
++
++    final RexLiteral timeWithLocalZoneLiteral =
++        builder.makeTimeWithLocalTimeZoneLiteral(new TimeString("14:58:03"), 0);
++    assertThat(timeWithLocalZoneLiteral.getValueAs(String.class), is("14:58:03"));
++
++    final RexLiteral timestampLiteral =
++        builder.makeTimestampLiteral(new TimestampString("2019-09-29 14:58:03"), 0);
++    assertThat(timestampLiteral.getValueAs(String.class), is("2019-09-29 14:58:03"));
++
++    final RexLiteral timestampWithLocalZoneLiteral = builder
++        .makeTimestampWithLocalTimeZoneLiteral(new TimestampString("2019-09-29 14:58:03"), 0);
++    assertThat(timestampWithLocalZoneLiteral.getValueAs(String.class), is("2019-09-29 14:58:03"));
++
++    final RexLiteral intervalLiteral = builder.makeIntervalLiteral(
++        new BigDecimal("86400"),
++        new SqlIntervalQualifier(
++            TimeUnit.SECOND,
++            TimeUnit.SECOND,
++            SqlParserPos.ZERO));
++    assertThat(intervalLiteral.getValueAs(Integer.class).toString(), is("86400"));
++    assertThat(intervalLiteral.getValueAs(String.class), is("86.4"));
++  }
++
+   /** Tests
+    * {@link RexBuilder#makeTimestampWithLocalTimeZoneLiteral(TimestampString, int)}. */
+   @Test void testTimestampWithLocalTimeZoneLiteral() {
+diff --git a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+index c17d2aede..6748e85af 100644
+--- a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+@@ -55,6 +55,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.core.Is.is;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
+ 
+ /**
+  * Unit tests for {@link RexImplicationChecker}.
+@@ -375,6 +376,74 @@ public class RexImplicationCheckerTest {
+         is("2014"));
+   }
+ 
++  @Test public void testRexImplifyWithCast1() {
++    final Fixture f = new Fixture();
++    final RexNode left = f.rexBuilder.makeCall(
++        SqlStdOperatorTable.AND,
++        f.rexBuilder.makeCall(
++            SqlStdOperatorTable.EQUALS,
++            f.str,
++            f.cast(
++                f.stringDataType,
++                f.literal(1))),
++        f.rexBuilder.makeCall(
++            SqlStdOperatorTable.EQUALS,
++            f.i,
++            f.literal(1)));
++    final RexNode right = f.rexBuilder.makeCall(
++        SqlStdOperatorTable.EQUALS,
++        f.i,
++        f.literal(1));
++    f.checkImplies(left, right);
++  }
++
++  @Test public void testRexImplifyWithCast2() {
++    final Fixture f = new Fixture();
++    final RexNode left = f.rexBuilder.makeCall(
++        SqlStdOperatorTable.AND,
++        f.rexBuilder.makeCall(
++            SqlStdOperatorTable.EQUALS,
++            f.str,
++            f.cast(
++                f.stringDataType,
++                f.literal(1))),
++        f.rexBuilder.makeCall(
++            SqlStdOperatorTable.EQUALS,
++            f.i,
++            f.literal(1)));
++    final RexNode right = f.rexBuilder.makeCall(
++        SqlStdOperatorTable.EQUALS,
++        f.str,
++        f.charLiteral("1"));
++    f.checkImplies(left, right);
++  }
++
++  @Test public void testRexImplifyWithUncastable() {
++    try {
++      final Fixture f = new Fixture();
++      final RexNode left = f.rexBuilder.makeCall(
++          SqlStdOperatorTable.AND,
++          f.rexBuilder.makeCall(
++              SqlStdOperatorTable.EQUALS,
++              f.bl,
++              f.cast(
++                  f.boolRelDataType,
++                  f.timeLiteral(new TimeString("16:20:18")))),
++          f.rexBuilder.makeCall(
++              SqlStdOperatorTable.EQUALS,
++              f.i,
++              f.literal(1)));
++      final RexNode right = f.rexBuilder.makeCall(
++          SqlStdOperatorTable.EQUALS,
++          f.bl,
++          f.rexBuilder.makeLiteral(true));
++      f.checkImplies(left, right);
++      fail();
++    } catch (UnsupportedOperationException e) {
++      assertThat(e.getMessage(), is("Cannot cast TIME to BOOLEAN"));
++    }
++  }
++
+   /** Test case for simplifier of ceil/floor. */
+   @Test void testSimplifyCeilFloor() {
+     // We can add more time units here once they are supported in

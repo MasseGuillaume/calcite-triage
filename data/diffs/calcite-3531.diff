@@ -1,0 +1,524 @@
+diff --git a/babel/src/main/codegen/config.fmpp b/babel/src/main/codegen/config.fmpp
+index 4e1f9c36d..3c19d320b 100644
+--- a/babel/src/main/codegen/config.fmpp
++++ b/babel/src/main/codegen/config.fmpp
+@@ -577,6 +577,15 @@ data: {
+     # Binary operators tokens.
+     # Example: "< INFIX_CAST: \"::\" >".
+     binaryOperatorsTokens: [
++      "< BITWISE_AND: \"&\" >"
++      "< BITWISE_LEFT_SHIFT: \"<<\" >"
++      "< BITWISE_RIGHT_SHIFT: \">>\" >
++      {
++        matchedToken.specialToken = matchedToken;
++        input_stream.backup(1);
++        matchedToken.image = \">\";
++        matchedToken.kind = GT;
++      }"
+       "< INFIX_CAST: \"::\" >"
+       "< NULL_SAFE_EQUAL: \"<=>\" >"
+     ]
+@@ -596,10 +605,17 @@ data: {
+     # Binary operators initialization.
+     # Example: "InfixCast".
+     extraBinaryExpressions: [
++      "BitwiseBinaryOperator"
+       "InfixCast"
+       "NullSafeEqual"
+     ]
+ 
++    # Prefix operators initialization.
++    # Example: "BitwisePrefixOperator".
++    extraPrefixOperator: [
++      "BitwisePrefixOperator"
++    ]
++
+     # List of files in @includes directory that have parser method
+     # implementations for parsing custom SQL statements, literals or types
+     # given as part of "statementParserMethods", "literalParserMethods" or
+diff --git a/babel/src/main/codegen/includes/parserImpls.ftl b/babel/src/main/codegen/includes/parserImpls.ftl
+index b481a29f0..c748cc34e 100644
+--- a/babel/src/main/codegen/includes/parserImpls.ftl
++++ b/babel/src/main/codegen/includes/parserImpls.ftl
+@@ -195,3 +195,39 @@ void NullSafeEqual(List<Object> list, ExprContext exprContext, Span s) :
+     }
+     AddExpression2b(list, ExprContext.ACCEPT_SUB_QUERY)
+ }
++
++void BitwiseBinaryOperator(List<Object> list, ExprContext exprContext, Span s) :
++{
++    final SqlOperator op;
++}
++{
++    (
++        <BITWISE_AND> {op = SqlLibraryOperators.BITWISE_AND;}
++    |   <BITWISE_LEFT_SHIFT> {op = SqlLibraryOperators.BITWISE_LEFT_SHIFT;}
++    |   BitwiseRightShift() {op = SqlLibraryOperators.BITWISE_RIGHT_SHIFT;}
++    |   <CARET> {op = SqlLibraryOperators.BITWISE_XOR;}
++    |   <VERTICAL_BAR> {op = SqlLibraryOperators.BITWISE_OR;}
++    )
++    {
++        checkNonQueryExpression(exprContext);
++        list.add(new SqlParserUtil.ToTreeListItem(op, getPos()));
++    }
++    AddExpression2b(list, ExprContext.ACCEPT_SUB_QUERY)
++}
++
++void BitwiseRightShift():
++{}
++{
++  ( LOOKAHEAD({ getToken(1).kind == GT &&
++                getToken(1).specialToken != null} )
++  <GT> <GT>
++  )
++}
++
++SqlPrefixOperator BitwisePrefixOperator() :
++{
++}
++{
++    <TILDE> { return SqlLibraryOperators.BITWISE_INVERSION; }
++|   <NEGATE> { return SqlLibraryOperators.BITWISE_NEGATE; }
++}
+diff --git a/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java b/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
+index 14df0a38a..add9c22a9 100644
+--- a/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
++++ b/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
+@@ -298,6 +298,26 @@ class BabelParserTest extends SqlParserTest {
+         + "FROM (VALUES (ROW(1, 2))) AS `TBL` (`X`, `Y`)");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5087">[CALCITE-5087]
++   * Support bitwise operators</a>. */
++  @Test void testBitwiseOperator() {
++    sql("select 1 | 1").ok("SELECT (1 | 1)");
++    sql("select 1 & 1").ok("SELECT (1 & 1)");
++    sql("select 1 ^^ 1").ok("SELECT (1 ^ 1)"); // use '^' as escape character
++    sql("select 1 | 1 & 1").ok("SELECT (1 | (1 & 1))");
++    sql("select 1 >> 1").ok("SELECT (1 >> 1)");
++    sql("select 1 << 1").ok("SELECT (1 << 1)");
++    sql("select ~1").ok("SELECT (~ 1)");
++    sql("select !1").ok("SELECT (! 1)");
++
++    // parse "map<string, string>>" successfully
++    sql("select cast(1 as map<string, map<string, string>>)")
++        .ok("SELECT CAST(1 AS MAP< `STRING`, MAP< `STRING`, `STRING` > >)");
++    // "> >" is not a valid operator
++    sql("select 1 ^>^ > 1").fails("(?s)Encountered \"> >\" at .*");
++  }
++
+   @Test void testCreateTableWithNoCollectionTypeSpecified() {
+     final String sql = "create table foo (bar integer not null, baz varchar(30))";
+     final String expected = "CREATE TABLE `FOO` (`BAR` INTEGER NOT NULL, `BAZ` VARCHAR(30))";
+diff --git a/babel/src/test/java/org/apache/calcite/test/BabelTest.java b/babel/src/test/java/org/apache/calcite/test/BabelTest.java
+index 1feb2e602..cc19bb99e 100644
+--- a/babel/src/test/java/org/apache/calcite/test/BabelTest.java
++++ b/babel/src/test/java/org/apache/calcite/test/BabelTest.java
+@@ -239,6 +239,47 @@ class BabelTest {
+         "EXPR$0=10\n");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5087">[CALCITE-5087]
++   * Support bitwise operators</a>. */
++  @Test void testBitwiseOperator() {
++    final SqlValidatorFixture f = Fixtures.forValidator()
++        .withParserConfig(c -> c.withParserFactory(SqlBabelParserImpl.FACTORY))
++        .withOperatorTable(operatorTableFor(SqlLibrary.MYSQL));
++
++    f.withSql("select 1 | 1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select x'65' & x'77'")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select x'65' ^^ 1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select x'65' << 1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select 1 >> 1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select ~1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select !1")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++
++    f.withSql("select !1 + 2")
++        .ok()
++        .type("RecordType(BIGINT NOT NULL EXPR$0) NOT NULL");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-5816">[CALCITE-5816]
+    * Query with LEFT SEMI JOIN should not refer to RHS columns</a>. */
+diff --git a/core/src/main/codegen/default_config.fmpp b/core/src/main/codegen/default_config.fmpp
+index 5f48306c6..40ae837c2 100644
+--- a/core/src/main/codegen/default_config.fmpp
++++ b/core/src/main/codegen/default_config.fmpp
+@@ -439,6 +439,11 @@ parser: {
+   extraBinaryExpressions: [
+   ]
+ 
++  # Prefix operators initialization.
++  # Example: "BitwisePrefixOperator".
++  extraPrefixOperator: [
++  ]
++
+   # List of files in @includes directory that have parser method
+   # implementations for parsing custom SQL statements, literals or types
+   # given as part of "statementParserMethods", "literalParserMethods" or
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 8dddb1a99..c8063068c 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -7825,13 +7825,18 @@ SqlBinaryOperator BinaryRowOperator() :
+  * Parses a prefix row operator like NOT.
+  */
+ SqlPrefixOperator PrefixRowOperator() :
+-{}
++{
++    final SqlPrefixOperator op;
++}
+ {
+     <PLUS> { return SqlStdOperatorTable.UNARY_PLUS; }
+ |   <MINUS> { return SqlStdOperatorTable.UNARY_MINUS; }
+ |   <NOT> { return SqlStdOperatorTable.NOT; }
+ |   <EXISTS> { return SqlStdOperatorTable.EXISTS; }
+ |   <UNIQUE> { return SqlStdOperatorTable.UNIQUE; }
++<#list (parser.extraPrefixOperator!default.parser.extraPrefixOperator) as extra >
++|   op = ${extra}() {return op;}
++</#list>
+ }
+ 
+ /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlBitwiseBinaryOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlBitwiseBinaryOperator.java
+new file mode 100644
+index 000000000..0a413859b
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlBitwiseBinaryOperator.java
+@@ -0,0 +1,77 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.fun.SqlLibraryOperators;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorScope;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * <code>SqlBitwiseBinaryOperator</code> is a binary bitwise operator.
++ */
++public class SqlBitwiseBinaryOperator extends SqlBinaryOperator {
++
++  public SqlBitwiseBinaryOperator(
++      String name,
++      SqlKind kind,
++      int prec,
++      @Nullable SqlOperandTypeChecker operandTypeChecker) {
++    super(
++        name,
++        kind,
++        prec,
++        true,
++        ReturnTypes.BIGINT_NULLABLE,
++        null,
++        operandTypeChecker);
++  }
++
++  /**
++   * Validates the bitwise binary operator.
++   * If we look up the bitwise OR "|" in the operator table by name, we may find two operators:
++   * {@link SqlLibraryOperators#BITWISE_OR} and {@link SqlStdOperatorTable#PATTERN_ALTER},
++   * both of which are instances of {@link SqlBinaryOperator}. It will throw an exception if we
++   * don't override this method, because the {@link SqlStdOperatorTable#PATTERN_ALTER} don't have
++   * an operand type checker.
++   */
++  @Override public RelDataType deriveType(
++      SqlValidator validator,
++      SqlValidatorScope scope,
++      SqlCall call) {
++    for (SqlNode operand : call.getOperandList()) {
++      RelDataType nodeType = validator.deriveType(scope, operand);
++      assert nodeType != null;
++    }
++
++    final SqlOperatorTable opTab = validator.getOperatorTable();
++    final List<SqlOperator> sqlOperators = new ArrayList<>();
++    opTab.lookupOperatorOverloads(getNameAsId(), null, getSyntax(),
++        sqlOperators, validator.getCatalogReader().nameMatcher());
++
++    assert sqlOperators.contains(this);
++    return call.getOperator().validateOperands(validator, scope, call);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index bc898d3e5..f688b2bf0 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -352,6 +352,21 @@ public enum SqlKind {
+   /** Logical "AND" operator. */
+   AND,
+ 
++  /** {@code BITWISE_OR} operator (MySQL). */
++  BITWISE_OR,
++
++  /** {@code BITWISE_XOR} operator (MySQL). */
++  BITWISE_XOR,
++
++  /** {@code BITWISE_AND} operator (MySQL). */
++  BITWISE_AND,
++
++  /** {@code BITWISE_LEFT_SHIFT} operator (MySQL). */
++  BITWISE_LEFT_SHIFT,
++
++  /** {@code BITWISE_RIGHT_SHIFT} operator (MySQL). */
++  BITWISE_RIGHT_SHIFT,
++
+   // other infix
+ 
+   /** Dot. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index a5440a211..384c30919 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -21,6 +21,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlBasicFunction;
+ import org.apache.calcite.sql.SqlBinaryOperator;
++import org.apache.calcite.sql.SqlBitwiseBinaryOperator;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCallBinding;
+ import org.apache.calcite.sql.SqlFunction;
+@@ -29,6 +30,7 @@ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOperatorBinding;
+ import org.apache.calcite.sql.SqlOperatorTable;
++import org.apache.calcite.sql.SqlPrefixOperator;
+ import org.apache.calcite.sql.SqlSpecialOperator;
+ import org.apache.calcite.sql.SqlSyntax;
+ import org.apache.calcite.sql.SqlWriter;
+@@ -2173,6 +2175,80 @@ public abstract class SqlLibraryOperators {
+           InferTypes.FIRST_KNOWN,
+           OperandTypes.COMPARABLE_UNORDERED_COMPARABLE_UNORDERED);
+ 
++  /** The Bitwise AND "&" OPERATOR used by MySQL, for example
++   * {@code 1&1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlOperator BITWISE_AND =
++      new SqlBitwiseBinaryOperator(
++          "&",
++          SqlKind.BITWISE_AND,
++          36,
++          OperandTypes.ANY_ANY);
++
++  /** The Bitwise OR "|" OPERATOR used by MySQL, for example
++   * {@code 1|1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlOperator BITWISE_OR =
++      new SqlBitwiseBinaryOperator(
++          "|",
++          SqlKind.BITWISE_OR,
++          34,
++          OperandTypes.ANY_ANY);
++
++  /** The Bitwise XOR "^" OPERATOR used by MySQL, for example
++   * {@code 1^1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlOperator BITWISE_XOR =
++      new SqlBitwiseBinaryOperator(
++          "^",
++          SqlKind.BITWISE_XOR,
++          62,
++          OperandTypes.ANY_ANY);
++
++  /** The Bitwise Left Shift "<<" OPERATOR used by MySQL, for example
++   * {@code 1 << 1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlOperator BITWISE_LEFT_SHIFT =
++      new SqlBitwiseBinaryOperator(
++          "<<",
++          SqlKind.BITWISE_LEFT_SHIFT,
++          38,
++          OperandTypes.ANY_ANY);
++
++  /** The Bitwise Right Shift ">>" OPERATOR used by MySQL, for example
++   * {@code 1 >> 1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlOperator BITWISE_RIGHT_SHIFT =
++      new SqlBitwiseBinaryOperator(
++          ">>",
++          SqlKind.BITWISE_RIGHT_SHIFT,
++          38,
++          OperandTypes.ANY_ANY);
++
++  /** The Bitwise inversion "~" OPERATOR used by MySQL, for example
++   * {@code ~1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlPrefixOperator BITWISE_INVERSION =
++      new SqlPrefixOperator(
++          "~",
++          SqlKind.BITWISE_RIGHT_SHIFT,
++          80,
++          ReturnTypes.BIGINT_NULLABLE,
++          InferTypes.FIRST_KNOWN,
++          OperandTypes.ANY);
++
++  /** The Bitwise negate "!" OPERATOR used by MySQL, for example
++   * {@code !1}. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlPrefixOperator BITWISE_NEGATE =
++      new SqlPrefixOperator(
++          "!",
++          SqlKind.NOT,
++          82,
++          ReturnTypes.BIGINT_NULLABLE,
++          InferTypes.RETURN_TYPE,
++          OperandTypes.ANY);
++
+   /** The "BIT_LENGTH(string or binary)" function. */
+   @LibraryOperator(libraries = {SPARK})
+   public static final SqlFunction BIT_LENGTH =
+diff --git a/core/src/main/java/org/apache/calcite/util/Sources.java b/core/src/main/java/org/apache/calcite/util/Sources.java
+index d18465055..59c8cb19b 100644
+--- a/core/src/main/java/org/apache/calcite/util/Sources.java
++++ b/core/src/main/java/org/apache/calcite/util/Sources.java
+@@ -16,6 +16,8 @@
+  */
+ package org.apache.calcite.util;
+ 
++import org.apache.commons.io.input.ReaderInputStream;
++
+ import com.google.common.io.CharSource;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -135,7 +137,8 @@ public abstract class Sources {
+     }
+ 
+     @Override public InputStream openStream() throws IOException {
+-      return charSource.asByteSource(StandardCharsets.UTF_8).openStream();
++      // use charSource.asByteSource() once calcite can use guava v21+
++      return new ReaderInputStream(reader(), StandardCharsets.UTF_8);
+     }
+ 
+     @Override public String protocol() {
+diff --git a/file/src/main/java/org/apache/calcite/adapter/file/CsvStreamReader.java b/file/src/main/java/org/apache/calcite/adapter/file/CsvStreamReader.java
+index 2bbcb45fa..1c7aed8ff 100644
+--- a/file/src/main/java/org/apache/calcite/adapter/file/CsvStreamReader.java
++++ b/file/src/main/java/org/apache/calcite/adapter/file/CsvStreamReader.java
+@@ -28,7 +28,6 @@ import au.com.bytecode.opencsv.CSVReader;
+ import java.io.Closeable;
+ import java.io.IOException;
+ import java.io.StringReader;
+-import java.time.Duration;
+ import java.util.ArrayDeque;
+ import java.util.Queue;
+ 
+@@ -80,15 +79,8 @@ class CsvStreamReader extends CSVReader implements Closeable {
+     contentQueue = new ArrayDeque<>();
+     TailerListener listener = new CsvContentListener(contentQueue);
+     tailer =
+-        Tailer.builder()
+-            .setFile(source.file())
+-            .setTailerListener(listener)
+-            .setDelayDuration(Duration.ofMillis(DEFAULT_MONITOR_DELAY))
+-            .setTailFromEnd(false)
+-            .setReOpen(true)
+-            .setBufferSize(4096)
+-            .get();
+-
++        Tailer.create(source.file(), listener, DEFAULT_MONITOR_DELAY,
++            false, true, 4096);
+     this.parser =
+         new CSVParser(separator, quoteChar, escape, strictQuotes,
+             ignoreLeadingWhiteSpace);
+diff --git a/gradle.properties b/gradle.properties
+index 9ba850468..2bb04a6de 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -89,14 +89,14 @@ cassandra-all.version=4.0.1
+ cassandra-java-driver-core.version=4.13.0
+ cassandra-unit.version=4.3.1.0
+ chinook-data-hsqldb.version=0.2
+-commons-codec.version=1.16.0
+-commons-dbcp2.version=2.11.0
+-commons-io.version=2.15.0
+-commons-lang3.version=3.13.0
++commons-codec.version=1.13
++commons-dbcp2.version=2.9.0
++commons-io.version=2.11.0
++commons-lang3.version=3.8
+ commons-math3.version=3.6.1
+-commons-pool2.version=2.12.0
++commons-pool2.version=2.6.2
+ commons-collections4.version=4.4
+-commons-text.version=1.11.0
++commons-text.version=1.10.0
+ dropwizard-metrics.version=4.0.5
+ 
+ # do not upgrade this, new versions are Category X license.
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 03d3781a5..b026319e8 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -1248,9 +1248,14 @@ The operator precedence and associativity, highest to lowest.
+ | .                                                 | left
+ | ::                                                | left
+ | [ ] (collection element)                          | left
+-| + - (unary plus, minus)                           | right
++| \!                                                | right
++| + - ~(unary plus, minus)                          | right
++| ^                                                 | left
+ | * / % &#124;&#124;                                | left
+ | + -                                               | left
++| <<, >>                                            | left
++| &                                                 | left
++| \|                                                | left
+ | BETWEEN, IN, LIKE, SIMILAR, OVERLAPS, CONTAINS etc. | -
+ | < > = <= >= <> != <=>                             | left
+ | IS NULL, IS FALSE, IS NOT TRUE etc.               | -
+@@ -1258,8 +1263,8 @@ The operator precedence and associativity, highest to lowest.
+ | AND                                               | left
+ | OR                                                | left
+ 
+-Note that `::`,`<=>` is dialect-specific, but is shown in this table for
+-completeness.
++Note that `::`,`!`,`~`,`^`,`<<`,`>>`,`&`,`|`,`<=>` is dialect-specific,
++but is shown in this table for completeness.
+ 
+ ### Comparison operators
+ 

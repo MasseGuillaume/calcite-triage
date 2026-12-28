@@ -1,0 +1,689 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index c02de6cb9..f5d65e466 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -1821,16 +1821,7 @@ SqlNode SqlUpdate() :
+     ( tableRef = TableHints(tableName) | { tableRef = tableName; } )
+     [ tableRef = ExtendTable(tableRef) ]
+     ( [ <AS> ] alias = SimpleIdentifier() | { alias = null; } )
+-    <SET> id = CompoundIdentifier() {
+-        targetColumnList.add(id);
+-    }
+-    // TODO:  support DEFAULT also
+-    <EQ> AddExpression(sourceExpressionList, ExprContext.ACCEPT_SUB_QUERY)
+-    (
+-        <COMMA>
+-        id = CompoundIdentifier() { targetColumnList.add(id); }
+-        <EQ> AddExpression(sourceExpressionList, ExprContext.ACCEPT_SUB_QUERY)
+-    )*
++    <SET> AddSetClauseList(targetColumnList, sourceExpressionList)
+     ( where = Where() | { where = null; } )
+     {
+         final SqlParserPos pos = s.addAll(targetColumnList)
+@@ -1840,6 +1831,55 @@ SqlNode SqlUpdate() :
+     }
+ }
+ 
++void AddSetClauseList(SqlNodeList targetColumnList, SqlNodeList sourceExpressionList) :
++{}
++{
++    AddSetClause(targetColumnList, sourceExpressionList)
++    (
++        <COMMA>
++        AddSetClause(targetColumnList, sourceExpressionList)
++    )*
++}
++
++void AddSetClause(SqlNodeList targetColumnList, SqlNodeList sourceExpressionList) :
++{
++    final SqlIdentifier id;
++}
++{
++    (
++        LOOKAHEAD(1)
++        AddMultiColumnAssignment(targetColumnList, sourceExpressionList)
++    |
++        id = CompoundIdentifier() {
++            targetColumnList.add(id);
++        }
++        // TODO:  support DEFAULT also
++        <EQ> AddExpression(sourceExpressionList, ExprContext.ACCEPT_SUB_QUERY)
++    )
++}
++
++void AddMultiColumnAssignment(SqlNodeList targetColumnList, SqlNodeList sourceExpressionList) :
++{
++    Span s;
++    SqlIdentifier id;
++    SqlNodeList currentColumnList;
++}
++{
++    <LPAREN>
++        {
++            s = span();
++            currentColumnList = new SqlNodeList(s.pos());
++        }
++        id = CompoundIdentifier() { currentColumnList.add(id); }
++        (
++            <COMMA>
++            id = CompoundIdentifier() { currentColumnList.add(id); }
++        )*
++    <RPAREN>
++    { targetColumnList.add(currentColumnList); }
++    <EQ> AddExpression(sourceExpressionList, ExprContext.ACCEPT_SUB_QUERY)
++}
++
+ /**
+  * Parses a MERGE statement.
+  */
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index a870757ef..e70675e3b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -587,6 +587,12 @@ public enum SqlKind {
+    */
+   SCALAR_QUERY,
+ 
++  /**
++   * Row query; that is, a sub-query used in an expression context, and
++   * returning multiple row and multiple columns.
++   */
++  ROW_QUERY,
++
+   /** Procedure call. */
+   PROCEDURE_CALL,
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUpdate.java b/core/src/main/java/org/apache/calcite/sql/SqlUpdate.java
+index a827e4ccb..842d6adc5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlUpdate.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUpdate.java
+@@ -175,8 +175,7 @@ public class SqlUpdate extends SqlCall {
+     for (Pair<SqlNode, SqlNode> pair
+         : Pair.zip(getTargetColumnList(), getSourceExpressionList())) {
+       writer.sep(",");
+-      SqlIdentifier id = (SqlIdentifier) pair.left;
+-      id.unparse(writer, opLeft, opRight);
++      unparseSetTarget(writer, pair.left);
+       writer.keyword("=");
+       SqlNode sourceExp = pair.right;
+       sourceExp.unparse(writer, opLeft, opRight);
+@@ -190,6 +189,29 @@ public class SqlUpdate extends SqlCall {
+     writer.endList(frame);
+   }
+ 
++  private void unparseSetTarget(SqlWriter writer, SqlNode setTarget) {
++    final int opLeft = getOperator().getLeftPrec();
++    final int opRight = getOperator().getRightPrec();
++    if (setTarget instanceof SqlNodeList) {
++      unparseMultiColSetTargetList(writer, (SqlNodeList) setTarget);
++    } else {
++      SqlIdentifier id = (SqlIdentifier) setTarget;
++      id.unparse(writer, opLeft, opRight);
++    }
++  }
++
++  private void unparseMultiColSetTargetList(SqlWriter writer, SqlNodeList setTargetList) {
++    final int opLeft = getOperator().getLeftPrec();
++    final int opRight = getOperator().getRightPrec();
++    final SqlWriter.Frame frame = writer.startList("(", ")");
++    for (SqlNode sqlNode : setTargetList) {
++      writer.sep(",");
++      SqlIdentifier id = (SqlIdentifier) sqlNode;
++      id.unparse(writer, opLeft, opRight);
++    }
++    writer.endList(frame);
++  }
++
+   @Override public void validate(SqlValidator validator, SqlValidatorScope scope) {
+     validator.validateUpdate(this);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 204900e7f..86bc8352d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -2339,6 +2339,33 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+           writer.endList(frame);
+         }
+ 
++        @Override public boolean argumentMustBeScalar(int ordinal) {
++          // Obvious, really.
++          return false;
++        }
++      };
++  public static final SqlInternalOperator ROW_QUERY =
++      new SqlInternalOperator(
++          "$ROW_QUERY",
++          SqlKind.ROW_QUERY,
++          0,
++          false,
++          ReturnTypes.RECORD_TO_ROW,
++          null,
++          OperandTypes.RECORD_TO_ROW) {
++        @Override public void unparse(
++            SqlWriter writer,
++            SqlCall call,
++            int leftPrec,
++            int rightPrec) {
++          final SqlWriter.Frame frame = writer.startList("(", ")");
++          for (int i = 0; i < call.operandCount(); i++) {
++            writer.sep(",");
++            call.operand(i).unparse(writer, 0, 0);
++          }
++          writer.endList(frame);
++        }
++
+         @Override public boolean argumentMustBeScalar(int ordinal) {
+           // Obvious, really.
+           return false;
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index 6e129f588..3af647153 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.avatica.util.TimeUnitRange;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeComparability;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCallBinding;
+ import org.apache.calcite.sql.SqlIdentifier;
+@@ -1444,6 +1445,35 @@ public abstract class OperandTypes {
+         }
+       };
+ 
++  public static final SqlOperandTypeChecker RECORD_TO_ROW =
++      new SqlSingleOperandTypeChecker() {
++        @Override public boolean checkSingleOperandType(
++            SqlCallBinding callBinding,
++            SqlNode node,
++            int iFormalOperand,
++            boolean throwOnFailure) {
++          checkArgument(0 == iFormalOperand);
++          RelDataType type = SqlTypeUtil.deriveType(callBinding, node);
++          boolean validationError = type.getFieldList().isEmpty();
++          for (RelDataTypeField field : type.getFieldList()) {
++            if (field.getType().isStruct()) {
++              validationError = true;
++              break;
++            }
++          }
++
++          if (validationError && throwOnFailure) {
++            throw callBinding.newValidationSignatureError();
++          }
++          return !validationError;
++        }
++
++        @Override public String getAllowedSignatures(SqlOperator op, String opName) {
++          return SqlUtil.getAliasedSignature(op, opName,
++              ImmutableList.of("RECORDTYPE(SINGLE FIELD)"));
++        }
++      };
++
+   /** Checker that returns whether a value is a array of record type with two fields. */
+   private static class MapFromEntriesOperandTypeChecker
+       implements SqlSingleOperandTypeChecker {
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+index c61aebd0b..7a4dc5769 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+@@ -1420,6 +1420,27 @@ public abstract class ReturnTypes {
+     return typeFactory.createTypeWithNullability(firstColType, true);
+   };
+ 
++  public static final SqlReturnTypeInference RECORD_TO_ROW = opBinding -> {
++    checkArgument(opBinding.getOperandCount() == 1);
++
++    final RelDataType recordType = opBinding.getOperandType(0);
++    int fieldCount = recordType.getFieldCount();
++    final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
++
++    RelDataTypeFactory.Builder builder = typeFactory.builder();
++    for (int i = 0; i < fieldCount; i++) {
++      RelDataTypeField fieldType = recordType.getFieldList().get(i);
++      if (fieldType == null) {
++        throw new AssertionError("expected a record type with one field: "
++            + recordType);
++      }
++      final RelDataType firstColType = fieldType.getType();
++      builder.add(fieldType.getName(),
++          typeFactory.createTypeWithNullability(firstColType, true));
++    }
++    return builder.build();
++  };
++
+   /**
+    * Type-inference strategy for SUM aggregate function inferred from the
+    * operand type, and nullable if the call occurs within a "GROUP BY ()"
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+index 2dab11f33..bbfb8bdb8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+@@ -1292,7 +1292,21 @@ public abstract class SqlTypeUtil {
+       RelDataType type1,
+       RelDataType type2) {
+     if (type1.isNullable() == type2.isNullable()) {
+-      return type1.equals(type2);
++      if (type1 instanceof RelRecordType) {
++        if (!(type2 instanceof RelRecordType) || type1.getFieldCount() != type2.getFieldCount()) {
++          return false;
++        }
++        for (int i = 0; i < type1.getFieldCount(); i++) {
++          RelDataTypeField field1 = type1.getFieldList().get(i);
++          RelDataTypeField field2 = type2.getFieldList().get(i);
++          if (!equalSansNullability(factory, field1.getType(), field2.getType())) {
++            return false;
++          }
++        }
++        return true;
++      } else {
++        return type1.equals(type2);
++      }
+     }
+     return type1.equals(
+         factory.createTypeWithNullability(type2, type1.isNullable()));
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 841b992c1..804bd3b53 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -3422,15 +3422,28 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+     if (operand.getKind().belongsTo(SqlKind.QUERY)
+         && call.getOperator().argumentMustBeScalar(operandOrdinal)) {
+-      operand =
+-          SqlStdOperatorTable.SCALAR_QUERY.createCall(
+-              operand.getParserPosition(),
+-              operand);
++      if (isRowQuery(operand)) {
++        operand =
++            SqlStdOperatorTable.ROW_QUERY.createCall(
++                operand.getParserPosition(),
++                operand);
++      } else {
++        operand =
++            SqlStdOperatorTable.SCALAR_QUERY.createCall(
++                operand.getParserPosition(),
++                operand);
++      }
++
+       call.setOperand(operandOrdinal, operand);
+     }
+     registerSubQueries(parentScope, operand);
+   }
+ 
++  private static boolean isRowQuery(SqlNode node) {
++    return node.getKind() == SqlKind.SELECT
++        && ((SqlSelect) node).getSelectList().size() > 1;
++  }
++
+   @Override public void validateIdentifier(SqlIdentifier id, SqlValidatorScope scope) {
+     final SqlQualified fqId = scope.fullyQualify(id);
+     if (this.config.columnReferenceExpansion()) {
+@@ -5283,32 +5296,57 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     final RelOptTable relOptTable = table instanceof RelOptTable
+         ? ((RelOptTable) table) : null;
+     for (SqlNode node : targetColumnList) {
+-      SqlIdentifier id = (SqlIdentifier) node;
+-      if (!id.isSimple() && targetTableAlias != null) {
+-        // checks that target column identifiers are prefixed with the target
+-        // table alias
+-        SqlIdentifier prefixId = id.skipLast(1);
+-        if (!prefixId.toString().equals(targetTableAlias.toString())) {
+-          throw newValidationError(prefixId,
+-              RESOURCE.unknownIdentifier(prefixId.toString()));
++      if (node instanceof SqlNodeList) {
++        SqlNodeList nodeList = (SqlNodeList) node;
++        if (nodeList.size() == 1) {
++          addTargetRowTypeFields(targetTableAlias, (SqlIdentifier) nodeList.get(0),
++              baseRowType, relOptTable,
++              assignedFields, fields);
++        } else {
++          final PairList<String, RelDataType> rowFields = PairList.of();
++          for (SqlNode n : nodeList) {
++            addTargetRowTypeFields(targetTableAlias, (SqlIdentifier) n, baseRowType, relOptTable,
++                assignedFields, rowFields);
++          }
++          RelDataTypeFactory.Builder builder = typeFactory.builder();
++          builder.addAll(rowFields);
++          RelDataType type = builder.build();
++          fields.add(SqlUtil.deriveAliasFromOrdinal(fields.size()), type);
+         }
++      } else {
++        addTargetRowTypeFields(targetTableAlias, (SqlIdentifier) node, baseRowType, relOptTable,
++            assignedFields, fields);
+       }
+-      RelDataTypeField targetField =
+-          SqlValidatorUtil.getTargetField(
+-              baseRowType, typeFactory, id, catalogReader, relOptTable);
+-      if (targetField == null) {
+-        throw newValidationError(id,
+-            RESOURCE.unknownTargetColumn(id.toString()));
+-      }
+-      if (!assignedFields.add(targetField.getIndex())) {
+-        throw newValidationError(id,
+-            RESOURCE.duplicateTargetColumn(targetField.getName()));
+-      }
+-      fields.add(targetField);
+     }
+     return typeFactory.createStructType(fields);
+   }
+ 
++  private void addTargetRowTypeFields(@Nullable SqlIdentifier targetTableAlias, SqlIdentifier id,
++      RelDataType baseRowType, @Nullable RelOptTable relOptTable, Set<Integer> assignedFields,
++      PairList<String, RelDataType> fields) {
++    if (!id.isSimple() && targetTableAlias != null) {
++      // checks that target column identifiers are prefixed with the target
++      // table alias
++      SqlIdentifier prefixId = id.skipLast(1);
++      if (!prefixId.toString().equals(targetTableAlias.toString())) {
++        throw newValidationError(prefixId,
++            RESOURCE.unknownIdentifier(prefixId.toString()));
++      }
++    }
++    RelDataTypeField targetField =
++        SqlValidatorUtil.getTargetField(
++            baseRowType, typeFactory, id, catalogReader, relOptTable);
++    if (targetField == null) {
++      throw newValidationError(id,
++          RESOURCE.unknownTargetColumn(id.toString()));
++    }
++    if (!assignedFields.add(targetField.getIndex())) {
++      throw newValidationError(id,
++          RESOURCE.duplicateTargetColumn(targetField.getName()));
++    }
++    fields.add(targetField);
++  }
++
+   @Override public void validateInsert(SqlInsert insert) {
+     final SqlValidatorNamespace targetNamespace = getNamespaceOrThrow(insert);
+     validateNamespace(targetNamespace, unknownType);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 903332211..53f84d835 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -1386,6 +1386,7 @@ public class SqlToRelConverter {
+       return;
+     case UNIQUE:
+       return;
++    case ROW_QUERY:
+     case SCALAR_QUERY:
+       // Convert the sub-query.  If it's non-correlated, convert it
+       // to a constant expression.
+@@ -1401,7 +1402,12 @@ public class SqlToRelConverter {
+       if (convertNonCorrelatedSubQuery(subQuery, bb, converted.r, false)) {
+         return;
+       }
+-      rel = convertToSingleValueSubq(query, converted.r);
++      if (call.getKind() == SqlKind.ROW_QUERY) {
++        // ROW_QUERY do nothing
++        rel = converted.r;
++      } else {
++        rel = convertToSingleValueSubq(query, converted.r);
++      }
+       subQuery.expr = bb.register(rel, JoinRelType.LEFT);
+       return;
+ 
+@@ -2067,6 +2073,7 @@ public class SqlToRelConverter {
+     case MAP_QUERY_CONSTRUCTOR:
+     case CURSOR:
+     case SET_SEMANTICS_TABLE:
++    case ROW_QUERY:
+     case SCALAR_QUERY:
+       if (!registerOnlyScalarSubQueries
+           || (kind == SqlKind.SCALAR_QUERY)) {
+@@ -4332,14 +4339,7 @@ public class SqlToRelConverter {
+       }
+     } else {
+       for (SqlNode node : targetColumnList) {
+-        SqlIdentifier id = (SqlIdentifier) node;
+-        RelDataTypeField field =
+-            SqlValidatorUtil.getTargetField(
+-                tableRowType, typeFactory, id, catalogReader, targetTable);
+-        if (field == null) {
+-          throw new AssertionError("column " + id + " not found");
+-        }
+-        targetColumnNames.add(field.getName());
++        convertToTargetColumn((SqlIdentifier) node, targetTable, targetColumnNames);
+       }
+     }
+ 
+@@ -4402,16 +4402,15 @@ public class SqlToRelConverter {
+ 
+     // convert update column list from SqlIdentifier to String
+     final List<String> targetColumnNameList = new ArrayList<>();
+-    final RelDataType targetRowType = targetTable.getRowType();
+     for (SqlNode node : call.getTargetColumnList()) {
+-      SqlIdentifier id = (SqlIdentifier) node;
+-      RelDataTypeField field =
+-          SqlValidatorUtil.getTargetField(
+-              targetRowType, typeFactory, id, catalogReader, targetTable);
+-      if (field == null) {
+-        throw new AssertionError("column " + id + " not found");
++      if (node instanceof SqlNodeList) {
++        // A list of identifiers in the case of a row query
++        for (SqlNode n : (SqlNodeList) node) {
++          convertToTargetColumn((SqlIdentifier) n, targetTable, targetColumnNameList);
++        }
++      } else {
++        convertToTargetColumn((SqlIdentifier) node, targetTable, targetColumnNameList);
+       }
+-      targetColumnNameList.add(field.getName());
+     }
+ 
+     RelNode sourceRel = convertSelect(sourceSelect, false);
+@@ -4421,7 +4420,12 @@ public class SqlToRelConverter {
+         ImmutableList.builder();
+     for (SqlNode n : call.getSourceExpressionList()) {
+       RexNode rn = bb.convertExpression(n);
+-      rexNodeSourceExpressionListBuilder.add(rn);
++      // if the source expression is a row constructor, we need to add all operands
++      if (rn instanceof RexCall && ((RexCall) rn).getOperator() == SqlStdOperatorTable.ROW) {
++        rexNodeSourceExpressionListBuilder.addAll(((RexCall) rn).getOperands());
++      } else {
++        rexNodeSourceExpressionListBuilder.add(rn);
++      }
+     }
+ 
+     return LogicalTableModify.create(targetTable, catalogReader, sourceRel,
+@@ -4429,23 +4433,28 @@ public class SqlToRelConverter {
+         rexNodeSourceExpressionListBuilder.build(), false);
+   }
+ 
++  private void convertToTargetColumn(SqlIdentifier id,
++      RelOptTable targetTable, List<String> targetColumnNameList) {
++    final RelDataType targetRowType = targetTable.getRowType();
++    RelDataTypeField field =
++        SqlValidatorUtil.getTargetField(
++            targetRowType, typeFactory, id, catalogReader, targetTable);
++    if (field == null) {
++      throw new AssertionError("column " + id + " not found");
++    }
++    targetColumnNameList.add(field.getName());
++  }
++
+   private RelNode convertMerge(SqlMerge call) {
+     RelOptTable targetTable = getTargetTable(call);
+ 
+     // convert update column list from SqlIdentifier to String
+     final List<String> targetColumnNameList = new ArrayList<>();
+-    final RelDataType targetRowType = targetTable.getRowType();
+     SqlUpdate updateCall = call.getUpdateCall();
+     if (updateCall != null) {
+       for (SqlNode node : updateCall.getTargetColumnList()) {
+-        SqlIdentifier id = (SqlIdentifier) node;
+-        RelDataTypeField field =
+-            SqlValidatorUtil.getTargetField(
+-                targetRowType, typeFactory, id, catalogReader, targetTable);
+-        if (field == null) {
+-          throw new AssertionError("column " + id + " not found");
+-        }
+-        targetColumnNameList.add(field.getName());
++        convertToTargetColumn((SqlIdentifier) node, targetTable,
++            targetColumnNameList);
+       }
+     }
+ 
+@@ -5688,6 +5697,7 @@ public class SqlToRelConverter {
+ 
+       case SELECT:
+       case EXISTS:
++      case ROW_QUERY:
+       case SCALAR_QUERY:
+       case ARRAY_QUERY_CONSTRUCTOR:
+       case MAP_QUERY_CONSTRUCTOR:
+@@ -5703,6 +5713,17 @@ public class SqlToRelConverter {
+           return rex;
+         }
+ 
++        // If ROW_QUERY or the resulting RexNode has more than one field in SELECT,
++        // construct a ROW expression by creating a list of RexNodes.
++        if (kind == SqlKind.ROW_QUERY
++            || (kind == SqlKind.SELECT && rex.getType().getFieldCount() > 1)) {
++          ImmutableList.Builder<RexNode> row = ImmutableList.builder();
++          for (int i = 0; i < rex.getType().getFieldCount(); i++) {
++            row.add(rexBuilder.makeFieldAccess(rex, i));
++          }
++          return rexBuilder.makeCall(SqlStdOperatorTable.ROW, row.build());
++        }
++
+         // The indicator column is the last field of the sub-query.
+         RexNode fieldAccess =
+             rexBuilder.makeFieldAccess(
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 50e5eec2a..0542d6bff 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -3254,6 +3254,12 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  @Test void testUpdateRowQuery() {
++    final String sql = "update emp\n"
++        + "set (empno, sal) = (select min(empno) as empno, max(sal) as sal from emp as e where e.deptno = emp.deptno)";
++    sql(sql).ok();
++  }
++
+   /**
+    * Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-3229">[CALCITE-3229]
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 0b4547696..60f0449d4 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -5718,10 +5718,9 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+ 
+   @Test void testJoinOnScalarFails() {
+     final String sql = "select * from emp as e join dept d\n"
+-        + "on d.deptno = ^(select 1, 2 from emp where deptno < e.deptno)^";
+-    final String expected = "(?s)Cannot apply '\\$SCALAR_QUERY' to arguments "
+-        + "of type '\\$SCALAR_QUERY\\(<RECORDTYPE\\(INTEGER EXPR\\$0, INTEGER "
+-        + "EXPR\\$1\\)>\\)'\\. Supported form\\(s\\).*";
++        + "on ^d.deptno = (select 1, 2 from emp where deptno < e.deptno)^";
++    final String expected = "(?s)Cannot apply '=' to arguments of type '<INTEGER> = "
++        + "<RECORDTYPE\\(INTEGER EXPR\\$0, INTEGER EXPR\\$1\\)>'\\. Supported form\\(s\\).*";
+     sql(sql).fails(expected);
+   }
+ 
+@@ -10122,6 +10121,33 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     s.withSql(sql1).fails(error);
+   }
+ 
++  @Test void testUpdateScalarQueryFails() {
++    final String sql = "update emp\n"
++        + "set empno = ^("
++        + "select min(empno) as empno, max(sal) as sal from emp as e where e.deptno = emp.deptno)^";
++    final String expected = "Cannot assign to target field 'EMPNO' of type INTEGER from source "
++        + "field 'EXPR\\$0' of type RecordType\\(INTEGER EMPNO, INTEGER SAL\\)";
++    sql(sql).fails(expected);
++  }
++
++  @Test void testUpdateRowQueryDupColumnFails() {
++    final String sql = "update emp\n"
++        + "set (empno, ^empno^) = ("
++        + "select min(empno) as empno, max(sal) as sal from emp as e where e.deptno = emp.deptno)";
++    final String expected = "Target column 'EMPNO' is assigned more than once";
++    sql(sql).fails(expected);
++  }
++
++  @Test void testUpdateRowQueryInvalidAssignmentFails() {
++    final String sql = "update emp\n"
++        + "set (empno, sal, deptno) = ^("
++        + "select min(empno) as empno, max(sal) as sal from emp as e where e.deptno = emp.deptno)^";
++    final String expected = "Cannot assign to target field 'EXPR\\$9' of type "
++        + "RecordType\\(INTEGER EMPNO, INTEGER SAL, INTEGER DEPTNO\\) from source "
++        + "field 'EXPR\\$0' of type RecordType\\(INTEGER EMPNO, INTEGER SAL\\)";
++    sql(sql).fails(expected);
++  }
++
+   @Test void testInsertTargetTableWithVirtualColumns() {
+     final SqlValidatorFixture s = fixture().withExtendedCatalog();
+     s.withSql("insert into VIRTUALCOLUMNS.VC_T1\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 522978282..47370525b 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -9247,6 +9247,23 @@ LogicalTableModify(table=[[CATALOG, SALES, EMP_MODIFIABLEVIEW2]], operation=[UPD
+   LogicalProject(ENAME=[$0], EMPNO=[$1], JOB=[$2], DEPTNO=[$3], SLACKER=[$4], SAL=[$5], EXTRA=[$6], HIREDATE=[$7], MGR=[$8], COMM=[$9], EXPR$0=[+($5, 5000)])
+     LogicalFilter(condition=[=($4, false)])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP_MODIFIABLEVIEW2]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testUpdateRowQuery">
++    <Resource name="sql">
++      <![CDATA[update emp
++set (empno, sal) = (select min(empno) as empno, max(sal) as sal from emp as e where e.deptno = emp.deptno)]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalTableModify(table=[[CATALOG, SALES, EMP]], operation=[UPDATE], updateColumnList=[[EMPNO, SAL]], sourceExpressionList=[[$0, $1]], flattened=[true])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], EXPR$0$$0=[$10], EXPR$0$$1=[$11])
++    LogicalJoin(condition=[=($7, $9)], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{0}], EMPNO=[MIN($1)], SAL=[MAX($2)])
++        LogicalProject(DEPTNO=[$7], EMPNO=[$0], SAL=[$5])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index a01a8c77d..72e8ad1b7 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -5163,6 +5163,36 @@ public class SqlParserTest {
+             + "WHERE (`EMPNO` = 12)");
+   }
+ 
++  @Test void testUpdateWithScalarQuery() {
++    final String sql = "UPDATE employees "
++        + " SET salary = (SELECT salary * 1.1 as salary"
++        + "       FROM employee_changes WHERE employees.id = employee_changes.id)"
++        + " WHERE department = 'Sales'";
++    final String expected = "UPDATE `EMPLOYEES` "
++        + "SET `SALARY` = (SELECT (`SALARY` * 1.1) AS `SALARY`\n"
++        + "FROM `EMPLOYEE_CHANGES`\n"
++        + "WHERE (`EMPLOYEES`.`ID` = `EMPLOYEE_CHANGES`.`ID`))\n"
++        + "WHERE (`DEPARTMENT` = 'Sales')";
++    sql(sql).ok(expected);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-6970">[CALCITE-6970]
++   * In UPDATE, allow SET to assign to multiple columns</a>.
++   */
++  @Test void testUpdateWithRowQuery() {
++    final String sql = "UPDATE employees "
++        + " SET (salary, bonus) = (SELECT salary * 1.1 as salary, bonus + 1000 as bonus"
++        + "       FROM employee_changes WHERE employees.id = employee_changes.id)"
++        + " WHERE department = 'Sales'";
++    final String expected = "UPDATE `EMPLOYEES` "
++        + "SET "
++        + "(`SALARY`, `BONUS`) = (SELECT (`SALARY` * 1.1) AS `SALARY`, (`BONUS` + 1000) AS `BONUS`\n"
++        + "FROM `EMPLOYEE_CHANGES`\nWHERE (`EMPLOYEES`.`ID` = `EMPLOYEE_CHANGES`.`ID`))\n"
++        + "WHERE (`DEPARTMENT` = 'Sales')";
++    sql(sql).ok(expected);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-6576">[CALCITE-6576]
+    * In SET clause of UPDATE statement, allow column identifiers to be prefixed

@@ -1,0 +1,232 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 22b5ed6d3..5e2ebccad 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -9084,6 +9084,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     private final List<String> aliasList;
+     private final SqlSelect select;
+     private final SqlNode root;
++    private int aggregateDepth;
++    private @Nullable SqlCall windowedCall;
+ 
+     OrderExpressionExpander(SqlSelect select, SqlNode root) {
+       super(getOrderScope(select));
+@@ -9169,6 +9171,22 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+         RelDataTypeField field = nameMatcher.field(rowType, alias);
+         if (field != null) {
+           final SqlNode expanded = nthSelectItem(field.getIndex(), id.getParserPosition());
++          if (aggregateDepth > 0 && aggOrOverFinder.findAgg(expanded) != null) {
++            // An alias for an aggregate expression can never be valid inside
++            // an aggregate argument, as it would nest aggregates. Resolve to
++            // the input column of the same name, if one exists, e.g.
++            // 'select max(sal) as sal from emp order by max(sal)'.
++            final SelectScope selectScope = getRawSelectScopeNonNull(select);
++            final SqlNode common =
++                expandCommonColumn(select, id, selectScope, false);
++            if (common != id) {
++              return common;
++            }
++            if (!selectScope.findQualifyingTableNames(alias, id, nameMatcher)
++                .isEmpty()) {
++              return selectScope.fullyQualify(id).identifier;
++            }
++          }
+           if (getScope() instanceof SqlLambdaScope) {
+             // The select item replaces the alias in the lambda body
+             checkLegalInLambda(expanded, id);
+@@ -9230,22 +9248,89 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+           return lambda;
+         }
+         final SqlNode body = lambda.getExpression();
+-        final SqlNode expandedBody =
+-            requireNonNull(body.accept(this), "expandedBody");
++        final int previousDepth = aggregateDepth;
++        final SqlCall previousWindowedCall = windowedCall;
++        aggregateDepth = 0;
++        windowedCall = null;
++        final SqlNode expandedBody;
++        try {
++          expandedBody = requireNonNull(body.accept(this), "expandedBody");
++        } finally {
++          aggregateDepth = previousDepth;
++          windowedCall = previousWindowedCall;
++        }
+         if (expandedBody != body) {
+           lambda.setOperand(1, expandedBody);
+           validateLambda(lambda);
+         }
+         return lambda;
+       }
++      final SqlCall previousWindowedCall = windowedCall;
++      final boolean windowed = call == windowedCall;
++      if (windowed) {
++        switch (call.getKind()) {
++        case FILTER:
++        case WITHIN_DISTINCT:
++        case WITHIN_GROUP:
++        case IGNORE_NULLS:
++        case RESPECT_NULLS:
++        case SEPARATOR:
++          windowedCall = call.operand(0) instanceof SqlCall
++              ? call.operand(0) : null;
++          break;
++        default:
++          windowedCall = null;
++          break;
++        }
++      }
++      final boolean aggregate = !windowed && isAggregate(call);
+       // Only visit expression arguments. For DOT calls (e.g. 'employees[1].detail'),
+       // operand[1] is a field name, not a column reference, and must not be qualified.
+       CallCopyingArgHandler argHandler = new CallCopyingArgHandler(call, false);
+-      call.getOperator().acceptCall(this, call, true, argHandler);
++      try {
++        if (call.getKind() == SqlKind.OVER
++            && call.operand(0) instanceof SqlCall) {
++          windowedCall = call.operand(0);
++        }
++        if (aggregate) {
++          aggregateDepth++;
++        }
++        call.getOperator().acceptCall(this, call, true, argHandler);
++      } finally {
++        if (aggregate) {
++          aggregateDepth--;
++        }
++        windowedCall = windowed ? null : previousWindowedCall;
++      }
+       final SqlNode expanded = argHandler.result();
+       setOriginal(expanded, call);
+       return expanded;
+     }
++
++    private boolean isAggregate(SqlCall call) {
++      final SqlOperator operator = call.getOperator();
++      if (operator.isAggregator() && !operator.requiresOver()) {
++        return true;
++      }
++      if (operator instanceof SqlFunction) {
++        final SqlFunction function = (SqlFunction) operator;
++        if (function.getFunctionType().isUserDefinedNotSpecificFunction()) {
++          final List<SqlOperator> list = new ArrayList<>();
++          final SqlIdentifier identifier = function.getSqlIdentifier();
++          if (identifier != null) {
++            opTab.lookupOperatorOverloads(identifier,
++                function.getFunctionType(), SqlSyntax.FUNCTION, list,
++                catalogReader.nameMatcher());
++            for (SqlOperator operator2 : list) {
++              if (operator2.isAggregator() && !operator2.requiresOver()) {
++                return true;
++              }
++            }
++          }
++        }
++      }
++      return false;
++    }
+   }
+ 
+   /**
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 9879bdb1b..5f70bdbd2 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -3802,16 +3802,18 @@ public class JdbcTest {
+             + "store_id=0; grocery_sqft=null\n");
+   }
+ 
+-  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7744">[CALCITE-7744]</a>
+-   * ORDER BY agg(col) on a query where an alias shadows col produces an invalid
+-   * plan containing an aggregate call in a Project. */
+-  @Test void testOrderByAggregateAliasShadowingRejected() {
++  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7875">[CALCITE-7875]</a>
++   * ORDER BY max(sal) cannot run when a SELECT item max(sal) is aliased SAL;
++   * PostgreSQL resolves sal inside the aggregate to the input column.
++   * See also [CALCITE-7744]. */
++  @Test void testOrderByAggregateAliasShadowing() {
+     CalciteAssert.that()
+         .with(CalciteAssert.Config.SCOTT)
+-        .query("SELECT max(sal) AS sal, deptno, job "
+-            + "FROM emp GROUP BY deptno, job ORDER BY max(sal)")
+-        .throws_("Aggregate expressions cannot be nested: 'SAL' is a "
+-            + "SELECT-list alias for an aggregate expression");
++        .query("SELECT max(sal) AS sal, deptno "
++            + "FROM emp GROUP BY deptno ORDER BY max(sal)")
++        .returns("SAL=2850.00; DEPTNO=30\n"
++            + "SAL=3000.00; DEPTNO=20\n"
++            + "SAL=5000.00; DEPTNO=10\n");
+   }
+ 
+   static Stream<Arguments> orderByAliasQueries() {
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 2fba2e8a0..84811355f 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -9212,38 +9212,48 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .fails(ERR_NESTED_AGG);
+   }
+ 
+-  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7744">[CALCITE-7744]</a>
+-   * ORDER BY agg(col) on a query where an alias shadows col produces an invalid
+-   * plan containing an aggregate call in a Project. */
++  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7875">[CALCITE-7875]</a>
++   * ORDER BY max(sal) cannot run when a SELECT item max(sal) is aliased SAL;
++   * PostgreSQL resolves sal inside the aggregate to the input column.
++   * See also [CALCITE-7744]. */
+   @ParameterizedTest
+   @ValueSource(strings = {
+-      "^max(sal)^",
+-      "^max(sal)^ desc",
+-      "sal + ^max(sal)^",
+-      "^sum(sal + 1)^",
+-      "^max(1 + sal)^",
+-      "^max(sal + sal)^",
+-      "^max(\"SAL\")^ nulls last"
++      "max(sal)",
++      "max(sal) desc",
++      "sal + max(sal)",
++      "sum(sal + 1)",
++      "max(1 + sal)",
++      "max(sal + sal)",
++      "max(\"SAL\") nulls last",
++      "sal",
++      "sal + 0"
+   })
+-  void testOrderByAggregateAliasShadowingRejected(String orderBy) {
+-    final String error = "Aggregate expressions cannot be nested: 'SAL' is a "
+-        + "SELECT-list alias for an aggregate expression";
++  void testOrderByAggregateAliasShadowing(String orderBy) {
+     sql("select max(sal) as sal, deptno, job from emp\n"
+         + "group by deptno, job order by " + orderBy)
+-        .fails(error);
++        .ok();
+   }
+ 
+   @ParameterizedTest
+   @ValueSource(strings = {
+-      "^max(sal)^",
+-      "^max(2 * sal)^",
+-      "case when true then ^sum(sal + 1)^ else 0 end"
++      "max(sal)",
++      "max(2 * sal)",
++      "case when true then sum(sal + 1) else 0 end"
+   })
+-  void testOrderByAliasRejectsAggregateExpressions(String orderBy) {
++  void testOrderByAggregateExpressionAliasShadowing(String orderBy) {
+     sql("select max(sal) + 1 as sal, deptno, job from emp\n"
+         + "group by deptno, job order by " + orderBy)
+-        .fails("Aggregate expressions cannot be nested: 'SAL' is a "
++        .ok();
++  }
++
++  @Test void testOrderByAggregateAliasNoInputColumnRejected() {
++    sql("select max(sal) as x, deptno, job from emp\n"
++        + "group by deptno, job order by ^max(x)^")
++        .fails("Aggregate expressions cannot be nested: 'X' is a "
+             + "SELECT-list alias for an aggregate expression");
++    sql("select max(sal) as sal, deptno, job from emp\n"
++        + "group by deptno, job order by sum(sal) over ()")
++        .ok();
+   }
+ 
+   @Test void testOrderByAggregateAliasFilterRejected() {

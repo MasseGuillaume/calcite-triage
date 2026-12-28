@@ -1,0 +1,270 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+index 06043a567..224784b40 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+@@ -69,6 +69,7 @@ import java.lang.reflect.Method;
+ import java.lang.reflect.Modifier;
+ import java.lang.reflect.Type;
+ import java.math.BigDecimal;
++import java.math.RoundingMode;
+ import java.sql.Date;
+ import java.sql.Time;
+ import java.sql.Timestamp;
+@@ -481,10 +482,25 @@ public class EnumUtils {
+     if (toPrimitive != null) {
+       if (fromPrimitive != null) {
+         // E.g. from "float" to "double"
+-        return Expressions.convert_(
++        if (toPrimitive == Primitive.BOOLEAN) {
++          // Conversion to Boolean can use the existing 'convert_' function
++          return Expressions.convert_(operand, toPrimitive.getPrimitiveClass());
++        }
++        // Other destination types require checked conversions
++        return Expressions.convertChecked(
+             operand, toPrimitive.getPrimitiveClass());
+       }
+-      if (fromNumber || fromBox == Primitive.CHAR) {
++      if (fromType == BigDecimal.class && toPrimitive.isFixedNumeric()) {
++        // Conversion from decimal to an exact type
++        ConstantExpression zero = Expressions.constant(0);
++        // Elsewhere Calcite uses this rounding mode implicitly, so we have to be consistent.
++        // E.g., this is the rounding mode used by BigDecimal.longValue().
++        Expression rounding = Expressions.constant(RoundingMode.DOWN);
++        // Generate 'rounded = operand.setScale(0, RoundingMode.DOWN);'
++        Expression rounded = Expressions.call(operand, "setScale", zero, rounding);
++        // Generate 'return rounded.to*ValueExact()'
++        return Expressions.unboxExact(rounded, toPrimitive);
++      } else if (fromNumber || fromBox == Primitive.CHAR) {
+         // Generate "x.shortValue()".
+         return Expressions.unbox(operand, toPrimitive);
+       } else {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index 3ec66e94e..8621e3624 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -776,13 +776,8 @@ public class RexBuilder {
+ 
+     if (SqlTypeName.INT_TYPES.contains(sqlType)) {
+       final BigDecimal decimalValue = (BigDecimal) value;
+-      final int s = decimalValue.scale();
+-      if (s != 0) {
+-        return false;
+-      }
+       try {
+-        // will trigger ArithmeticException when the value
+-        // cannot be represented exactly as a long
++        // Will throw ArithmeticException if the value cannot be represented using a 'long'
+         long l = decimalValue.longValueExact();
+         switch (sqlType) {
+         case TINYINT:
+@@ -799,7 +794,6 @@ public class RexBuilder {
+         return false;
+       }
+     }
+-
+     return true;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNumericLiteral.java b/core/src/main/java/org/apache/calcite/sql/SqlNumericLiteral.java
+index ebf018ea5..7b9f6ac31 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNumericLiteral.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNumericLiteral.java
+@@ -99,15 +99,21 @@ public class SqlNumericLiteral extends SqlLiteral {
+     if (isExact) {
+       int scaleValue = requireNonNull(scale, "scale");
+       if (0 == scaleValue) {
+-        BigDecimal bd = getValueNonNull();
+-        SqlTypeName result;
+-        long l = bd.longValue();
+-        if ((l >= Integer.MIN_VALUE) && (l <= Integer.MAX_VALUE)) {
+-          result = SqlTypeName.INTEGER;
+-        } else {
+-          result = SqlTypeName.BIGINT;
++        try {
++          BigDecimal bd = getValueNonNull();
++          SqlTypeName result;
++          // Will throw if the number cannot be represented as a long.
++          long l = bd.longValue();
++          if ((l >= Integer.MIN_VALUE) && (l <= Integer.MAX_VALUE)) {
++            result = SqlTypeName.INTEGER;
++          } else {
++            result = SqlTypeName.BIGINT;
++          }
++          return typeFactory.createSqlType(result);
++        } catch (ArithmeticException ex) {
++          // This indicates that the value does not fit in any integer type.
++          // Fallback to DECIMAL.
+         }
+-        return typeFactory.createSqlType(result);
+       }
+ 
+       // else we have a decimal
+diff --git a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+index 310934bf6..3570360cf 100644
+--- a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+@@ -140,11 +140,11 @@ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[
+     LogicalUnion(all=[false])
+       LogicalUnion(all=[false])
+         LogicalUnion(all=[false])
+-          LogicalValues(tuples=[[{ 'a', 1, 1, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++          LogicalValues(tuples=[[{ 'a', 1, 1.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+           LogicalValues(tuples=[[{ 'b', 2, 2, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+-        LogicalValues(tuples=[[{ 'c', 3, 3, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+-      LogicalValues(tuples=[[{ 'd', 4, 4, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+-    LogicalValues(tuples=[[{ 'e', 5, 5, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++        LogicalValues(tuples=[[{ 'c', 3, 3.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++      LogicalValues(tuples=[[{ 'd', 4, 4.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++    LogicalValues(tuples=[[{ 'e', 5, 5.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -155,7 +155,7 @@ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[
+     <Resource name="plan">
+       <![CDATA[
+ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[false])
+-  LogicalValues(tuples=[[{ 'a', 1, 1, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'b', 2, 2, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'c', 3, 3, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'd', 4, 4, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'e', 5, 5, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++  LogicalValues(tuples=[[{ 'a', 1, 1.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'b', 2, 2, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'c', 3, 3.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'd', 4, 4.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'e', 5, 5.0, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/linq4j/src/main/java/org/apache/calcite/linq4j/tree/Expressions.java b/linq4j/src/main/java/org/apache/calcite/linq4j/tree/Expressions.java
+index a7f7545b8..ebde1a4d3 100644
+--- a/linq4j/src/main/java/org/apache/calcite/linq4j/tree/Expressions.java
++++ b/linq4j/src/main/java/org/apache/calcite/linq4j/tree/Expressions.java
+@@ -622,49 +622,8 @@ public abstract class Expressions {
+    * operation that throws an exception if the target type is
+    * overflowed.
+    */
+-  public static Expression convertChecked(Expression expression,
+-      Type type) {
+-    if (type == Byte.class
+-            || type == Short.class
+-            || type == Integer.class
+-            || type == Long.class) {
+-      Class<?> typeClass = (Class<?>) type;
+-
+-      Object minValue;
+-      Object maxValue;
+-
+-      try {
+-        minValue = typeClass.getField("MIN_VALUE").get(null);
+-        maxValue = typeClass.getField("MAX_VALUE").get(null);
+-      } catch (IllegalAccessException | NoSuchFieldException e) {
+-        throw new RuntimeException(e);
+-      }
+-
+-      ThrowStatement throwStmt =
+-          Expressions.throw_(
+-              Expressions.new_(
+-                IllegalArgumentException.class,
+-                Expressions.constant("value is outside the range of " + typeClass.getName())));
+-
+-      // Covers all lower precision types
+-      Expression longValue = Expressions.call(expression, "longValue");
+-
+-      Expression minCheck = Expressions.lessThan(longValue, Expressions.constant(minValue));
+-      Expression maxCheck = Expressions.greaterThan(longValue, Expressions.constant(maxValue));
+-
+-      Primitive primitive = requireNonNull(Primitive.ofBox(type));
+-      String primitiveName = requireNonNull(primitive.primitiveName);
+-      Expression convertExpr = Expressions.call(expression, primitiveName + "Value");
+-
+-      return Expressions.convert_(
+-          Expressions.makeTernary(
+-            ExpressionType.Conditional,
+-            Expressions.or(minCheck, maxCheck),
+-            Expressions.fromStatement(throwStmt),
+-            convertExpr), type);
+-    }
+-
+-    throw new IllegalArgumentException("Type " + type.getTypeName() + " is not supported yet");
++  public static Expression convertChecked(Expression expression, Type type) {
++    return new UnaryExpression(ExpressionType.ConvertChecked, type, expression);
+   }
+ 
+   /**
+@@ -1482,6 +1441,13 @@ public abstract class Expressions {
+     return box(expression, primitive);
+   }
+ 
++  /** Returns an expression to unbox the value of a boxed-primitive expression exactly.
++   * E.g. {@code unboxExact(e, Primitive.INT)} returns {@code e.intValueExact()}.
++   * It is assumed that e is of the right box type (or {@link Number})."Value */
++  public static Expression unboxExact(Expression expression, Primitive primitive) {
++    return call(expression, requireNonNull(primitive.primitiveName) + "ValueExact");
++  }
++
+   /** Returns an expression to unbox the value of a boxed-primitive expression.
+    * E.g. {@code unbox(e, Primitive.INT)} returns {@code e.intValue()}.
+    * It is assumed that e is of the right box type (or {@link Number})."Value */
+diff --git a/linq4j/src/main/java/org/apache/calcite/linq4j/tree/UnaryExpression.java b/linq4j/src/main/java/org/apache/calcite/linq4j/tree/UnaryExpression.java
+index 4e30d69f4..09d3bc521 100644
+--- a/linq4j/src/main/java/org/apache/calcite/linq4j/tree/UnaryExpression.java
++++ b/linq4j/src/main/java/org/apache/calcite/linq4j/tree/UnaryExpression.java
+@@ -51,6 +51,24 @@ public class UnaryExpression extends Expression {
+         expression.accept(writer, nodeType.rprec, rprec);
+       }
+       return;
++    case ConvertChecked:
++      // This is ugly, but Java does not seem to have any facilities
++      // to perform checked cast between scalar types!
++      // So we use the existing linq4j Primitive.numberValue method
++      // which does overflow checking.
++      if (!writer.requireParentheses(this, lprec, rprec)) {
++        // Generate Java code that looks like e.g.,
++        // ((Number)org.apache.calcite.linq4j.tree.Primitive.of(int.class)
++        //     .numberValue(literal_value)).intValue();
++        writer.append("((Number)")
++            .append("org.apache.calcite.linq4j.tree.Primitive.of(")
++            .append(type)
++            .append(".class)")
++            .append(".numberValue(");
++        expression.accept(writer, nodeType.rprec, rprec);
++        writer.append(")).").append(type).append("Value()");
++      }
++      return;
+     default:
+       break;
+     }
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/test/SqlOperatorFixture.java b/testkit/src/main/java/org/apache/calcite/sql/test/SqlOperatorFixture.java
+index 20c2dc27d..a4e2d0aaa 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/test/SqlOperatorFixture.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/test/SqlOperatorFixture.java
+@@ -658,11 +658,13 @@ public interface SqlOperatorFixture extends AutoCloseable {
+ 
+   default void checkCastFails(String value, String targetType,
+       String expectedError, boolean runtime, CastType castType) {
+-    final String query = getCastString(value, targetType, !runtime, castType);
+-    if (castType == CastType.CAST || !runtime) {
+-      checkFails(query, expectedError, runtime);
++    // Safe casts should never fail
++    boolean shouldFail = castType == CastType.CAST;
++    final String castString = getCastString(value, targetType, shouldFail && !runtime, castType);
++    if (shouldFail) {
++      checkFails(castString, expectedError, runtime);
+     } else {
+-      checkNull(query);
++      checkNull(castString);
+     }
+   }
+ 
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index f8bb5be71..9d42569d0 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -629,10 +629,10 @@ public class SqlOperatorTest {
+         // Calcite cannot even represent a literal so large, so
+         // for this query even the safe casts fail at compile-time
+         // (runtime == false).
+-        f.checkCastFails(numeric.maxOverflowNumericString,
+-            type, LITERAL_OUT_OF_RANGE_MESSAGE, false, castType);
+-        f.checkCastFails(numeric.minOverflowNumericString,
+-            type, LITERAL_OUT_OF_RANGE_MESSAGE, false, castType);
++        f.checkFails("cast(^" + numeric.maxOverflowNumericString + "^ as BIGINT)",
++            LITERAL_OUT_OF_RANGE_MESSAGE, false);
++        f.checkFails("cast(^" + numeric.minOverflowNumericString + "^ as BIGINT)",
++            LITERAL_OUT_OF_RANGE_MESSAGE, false);
+       } else {
+         if (numeric != Numeric.DECIMAL5_2) {
+           // This condition is for bug [CALCITE-6078], not yet fixed

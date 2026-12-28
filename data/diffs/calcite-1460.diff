@@ -1,0 +1,197 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
+index b85fd445a..1ab15ac78 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
+@@ -22,11 +22,14 @@ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptRuleCall;
+ import org.apache.calcite.plan.RelOptRuleOperand;
+ import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.rel.RelCollation;
++import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Calc;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.logical.LogicalCalc;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.logical.LogicalWindow;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexDynamicParam;
+@@ -53,6 +56,7 @@ import com.google.common.collect.Lists;
+ 
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.Deque;
+ import java.util.HashSet;
+ import java.util.List;
+@@ -165,6 +169,18 @@ public abstract class ProjectToWindowRule extends RelOptRule {
+       final CalcRelSplitter transform = new WindowedAggRelSplitter(calc,
+           call.builder()) {
+         @Override protected RelNode handle(RelNode rel) {
++          if (rel instanceof LogicalProject && rel.getInput(0) instanceof LogicalWindow) {
++            // LogicalWindow doesn't change collation
++            // so need to reset collation to that of input rel
++            RelCollation inputCollation =
++                input.getTraitSet().getTrait(RelCollationTraitDef.INSTANCE);
++            if (inputCollation != null) {
++              final RelTraitSet traits = rel.getTraitSet().replace(inputCollation);
++              final RelNode window = rel.getInput(0);
++              final RelNode newWindow = window.copy(traits, window.getInputs());
++              return rel.copy(rel.getTraitSet(), Collections.singletonList(newWindow));
++            }
++          }
+           if (!(rel instanceof LogicalCalc)) {
+             return rel;
+           }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index ed063f736..72b072ce4 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -6122,6 +6122,56 @@ public class RelOptRulesTest extends RelOptTestBase {
+     checkPlanning(FilterJoinRule.FILTER_ON_JOIN, query);
+   }
+ 
++  @Test public void testWindowOnSortedInput() {
++    // Create a customized test with RelCollation trait in the test cluster.
++    Tester tester = new TesterImpl(getDiffRepos(), true, true, false, false,
++        true, null, null) {
++      @Override public RelOptPlanner createPlanner() {
++        return new MockRelOptPlanner(Contexts.empty()) {
++          @Override public List<RelTraitDef> getRelTraitDefs() {
++            return ImmutableList.of(RelCollationTraitDef.INSTANCE);
++          }
++          @Override public RelTraitSet emptyTraitSet() {
++            return RelTraitSet.createEmpty().plus(
++                RelCollationTraitDef.INSTANCE.getDefault());
++          }
++        };
++      }
++    };
++
++    final HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(SortProjectTransposeRule.INSTANCE)
++        .build();
++    final HepProgram program = HepProgram.builder()
++        .addRuleInstance(ProjectToWindowRule.PROJECT)
++        .build();
++
++    final String sql = "select mgr, deptno, sum(sal) over (partition by deptno)\n"
++        + "from emp\n"
++        + "order by mgr, deptno";
++
++    RelNode r = checkPlanning(tester, preProgram, new HepPlanner(program), sql);
++    RelCollation ci = r.getInput(0).getTraitSet().getTrait(RelCollationTraitDef.INSTANCE);
++    assertEquals("Window collation is incorrect", "[3, 7]", ci.toString());
++    RelCollation co = r.getTraitSet().getTrait(RelCollationTraitDef.INSTANCE);
++    assertEquals("Project collation is incorrect", "[0, 1]", co.toString());
++  }
++
++  @Test public void testWindowOnSortedInput1() {
++    final HepProgram preProgram = new HepProgramBuilder()
++        .addRuleInstance(SortProjectTransposeRule.INSTANCE)
++        .build();
++    final HepProgram program = HepProgram.builder()
++        .addRuleInstance(ProjectToWindowRule.PROJECT)
++        .build();
++
++    final String sql = "select mgr, deptno, sum(sal) over (partition by deptno)\n"
++        + "from emp\n"
++        + "order by mgr, deptno";
++
++    checkPlanning(tester, preProgram, new HepPlanner(program), sql);
++  }
++
+   /**
+    * Custom implementation of {@link Filter} for use
+    * in test case to verify that {@link FilterMultiJoinMergeRule}
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptTestBase.java b/core/src/test/java/org/apache/calcite/test/RelOptTestBase.java
+index be68d407e..bd0b6e6c7 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptTestBase.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptTestBase.java
+@@ -167,10 +167,11 @@ abstract class RelOptTestBase extends SqlToRelTestBase {
+    * @param preProgram Program to execute before comparing before state
+    * @param planner    Planner
+    * @param sql        SQL query
++   * @return           Rel tree after planning to do additional checks
+    */
+-  protected void checkPlanning(Tester tester, HepProgram preProgram,
++  protected RelNode checkPlanning(Tester tester, HepProgram preProgram,
+       RelOptPlanner planner, String sql) {
+-    checkPlanning(tester, preProgram, planner, sql, false);
++    return checkPlanning(tester, preProgram, planner, sql, false);
+   }
+ 
+   /**
+@@ -182,8 +183,9 @@ abstract class RelOptTestBase extends SqlToRelTestBase {
+    * @param planner    Planner
+    * @param sql        SQL query
+    * @param unchanged  Whether the rule is to have no effect
++   * @return           Rel tree after planning to do additional checks
+    */
+-  protected void checkPlanning(Tester tester, HepProgram preProgram,
++  protected RelNode checkPlanning(Tester tester, HepProgram preProgram,
+       RelOptPlanner planner, String sql, boolean unchanged) {
+     final DiffRepository diffRepos = getDiffRepos();
+     String sql2 = diffRepos.expand("sql", sql);
+@@ -236,6 +238,7 @@ abstract class RelOptTestBase extends SqlToRelTestBase {
+       }
+     }
+     SqlToRelTestBase.assertValid(r);
++    return r;
+   }
+ 
+   /** Sets the SQL statement for a test. */
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index fd445c5f9..c758adce5 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -11664,4 +11664,48 @@ LogicalProject(ENAME=[$1])
+ ]]>
+         </Resource>
+     </TestCase>
++  <TestCase name="testWindowOnSortedInput">
++    <Resource name="sql">
++      <![CDATA[select mgr, deptno, sum(sal) over (partition by deptno)
++from emp
++order by mgr, deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(MGR=[$3], DEPTNO=[$7], EXPR$2=[SUM($5) OVER (PARTITION BY $7 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)])
++  LogicalSort(sort0=[$3], sort1=[$7], dir0=[ASC], dir1=[ASC])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(MGR=[$3], DEPTNO=[$7], $2=[$9])
++  LogicalWindow(window#0=[window(partition {7} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [SUM($5)])])
++    LogicalSort(sort0=[$3], sort1=[$7], dir0=[ASC], dir1=[ASC])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testWindowOnSortedInput1">
++    <Resource name="sql">
++      <![CDATA[select mgr, deptno, sum(sal) over (partition by deptno)
++from emp
++order by mgr, deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(MGR=[$3], DEPTNO=[$7], EXPR$2=[SUM($5) OVER (PARTITION BY $7 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)])
++  LogicalSort(sort0=[$3], sort1=[$7], dir0=[ASC], dir1=[ASC])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(MGR=[$3], DEPTNO=[$7], $2=[$9])
++  LogicalWindow(window#0=[window(partition {7} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [SUM($5)])])
++    LogicalSort(sort0=[$3], sort1=[$7], dir0=[ASC], dir1=[ASC])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
+ </Root>

@@ -1,0 +1,152 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 99e52c5e4..a063e5b8f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -4474,6 +4474,21 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       SqlNode condition,
+       String clause) {
+     validateNoAggs(aggOrOverOrGroupFinder, condition, clause);
++    //  SqlSelect need to expand alias
++    condition.accept(new SqlShuttle() {
++      @Override public @Nullable SqlNode visit(SqlCall call) {
++        call.getOperandList()
++            .stream()
++            .filter(Objects::nonNull)
++            .forEach(node -> node.accept(this));
++        if (call.getKind() == SqlKind.SELECT) {
++          SqlSelect select = (SqlSelect) call;
++          validateHavingClause(select);
++          return select;
++        }
++        return call;
++      }
++    });
+     inferUnknownTypes(
+         booleanType,
+         scope,
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index f7460a661..fdbaf6e96 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -378,6 +378,28 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+         .withConformance(SqlConformanceEnum.LENIENT).ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5486">[CALCITE-5486]
++   * SubQuery not support HAVING alias in where condition</a>. */
++  @Test void testHavingAliasInSubQuery1() {
++    final String sql = "select * from emp where sal >\n"
++        + " (select avg(sal) as s"
++        + "    from emp having s > 0"
++        + "  )";
++    sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
++  }
++
++  @Test void testHavingAliasInSubQuery2() {
++    final String sql = "select * from emp e "
++        + "left join dept d "
++        + "on e.deptno = d.deptno "
++        + "and sal >\n"
++        + " (select avg(sal) as s"
++        + "    from emp having s > 0"
++        + "  )";
++    sql(sql).withConformance(SqlConformanceEnum.LENIENT).ok();
++  }
++
+   @Test void testAliasInHaving() {
+     sql("select count(empno) as e from emp having e > 1")
+         .withConformance(SqlConformanceEnum.LENIENT).ok();
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 17cc9306a..d7ebbcb86 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -5709,6 +5709,19 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .withConformance(lenient).ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5486">[CALCITE-5486]
++   * SubQuery not support HAVING alias in where condition</a>. */
++  @Test void testHavingAliasInCondition() {
++    sql("select * from emp where sal >\n"
++        + " (select avg(sal) as s"
++        + "    from emp having ^s^ > 0"
++        + "  )")
++        .fails("Column 'S' not found in any table")
++        .withConformance(SqlConformanceEnum.LENIENT)
++        .ok();
++  }
++
+   /**
+    * Tests validation of the ORDER BY clause when DISTINCT is present.
+    */
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index b69a9a400..169fa596e 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -2598,6 +2598,64 @@ LogicalProject(DEPTNO=[$0])
+     LogicalAggregate(group=[{0}], agg#0=[SUM($1)], agg#1=[SUM($2)])
+       LogicalProject(DEPTNO=[$7], $f1=[CASE(SEARCH($7, Sarg[1, 2]), 0, 1)], $f2=[CASE(SEARCH($7, Sarg[3, 4]), 0, 1)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testHavingAliasInSubQuery">
++    <Resource name="sql">
++      <![CDATA[select * from emp where sal >
++ (select avg(sal) as s    from emp having s > 0  )]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++  LogicalFilter(condition=[>($5, $9)])
++    LogicalJoin(condition=[true], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{}], agg#0=[SINGLE_VALUE($0)])
++        LogicalFilter(condition=[>($0, 0)])
++          LogicalAggregate(group=[{}], S=[AVG($0)])
++            LogicalProject(SAL=[$5])
++              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testHavingAliasInSubQuery1">
++    <Resource name="sql">
++      <![CDATA[select * from emp where sal >
++ (select avg(sal) as s    from emp having s > 0  )]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++  LogicalFilter(condition=[>($5, $9)])
++    LogicalJoin(condition=[true], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{}], agg#0=[SINGLE_VALUE($0)])
++        LogicalFilter(condition=[>($0, 0)])
++          LogicalAggregate(group=[{}], S=[AVG($0)])
++            LogicalProject(SAL=[$5])
++              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testHavingAliasInSubQuery2">
++    <Resource name="sql">
++      <![CDATA[select * from emp e left join dept d on e.deptno = d.deptno and sal >
++ (select avg(sal) as s    from emp having s > 0  )]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$9], NAME=[$10])
++  LogicalJoin(condition=[AND(=($7, $9), >($5, $0))], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalJoin(condition=[true], joinType=[left])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalAggregate(group=[{}], agg#0=[SINGLE_VALUE($0)])
++        LogicalFilter(condition=[>($0, 0)])
++          LogicalAggregate(group=[{}], S=[AVG($0)])
++            LogicalProject(SAL=[$5])
++              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

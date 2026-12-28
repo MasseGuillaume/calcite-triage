@@ -1,0 +1,251 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index cc51ed99a..cc29e12e6 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -312,6 +312,7 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SIND;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SINH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SORT_ARRAY;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SOUNDEX;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.SOUNDEX_MYSQL;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SOUNDEX_SPARK;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SPACE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.SPLIT;
+@@ -803,6 +804,7 @@ public class RexImpTable implements RexImplementorTable {
+       defineMethod(STRCMP, BuiltInMethod.STRCMP.method, NullPolicy.STRICT);
+       defineMethod(SOUNDEX, BuiltInMethod.SOUNDEX.method, NullPolicy.STRICT);
+       defineMethod(SOUNDEX_SPARK, BuiltInMethod.SOUNDEX_SPARK.method, NullPolicy.STRICT);
++      defineMethod(SOUNDEX_MYSQL, BuiltInMethod.SOUNDEX_MYSQL.method, NullPolicy.STRICT);
+       defineMethod(DIFFERENCE, BuiltInMethod.DIFFERENCE.method, NullPolicy.STRICT);
+       defineMethod(REVERSE, BuiltInMethod.REVERSE.method, NullPolicy.STRICT);
+       defineReflective(REVERSE_SPARK, BuiltInMethod.REVERSE.method,
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 8fcdade82..0d6d00fb2 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -303,6 +303,38 @@ public class SqlFunctions {
+           .appendOffsetId()
+           .toFormatter(Locale.ROOT);
+ 
++  // helper method for implementation non-standard soundex function
++  private static char soundexCode(char c) {
++    switch (Character.toUpperCase(c)) {
++    case 'B':
++    case 'F':
++    case 'P':
++    case 'V':
++      return '1';
++    case 'C':
++    case 'G':
++    case 'J':
++    case 'K':
++    case 'Q':
++    case 'S':
++    case 'X':
++    case 'Z':
++      return '2';
++    case 'D':
++    case 'T':
++      return '3';
++    case 'L':
++      return '4';
++    case 'M':
++    case 'N':
++      return '5';
++    case 'R':
++      return '6';
++    default:
++      return '0';
++    }
++  }
++
+   /** Whether the current Java version is 8 (1.8). */
+   private static final boolean IS_JDK_8 =
+       requireNonNull(System.getProperty("java.version"), "system property java.version")
+@@ -1581,6 +1613,32 @@ public class SqlFunctions {
+     }
+   }
+ 
++  /** SQL SOUNDEX(string) function.
++   *
++   * <p>If s is multibyte character it will return not reliable result either instead of throwing
++   * exception. And it returns an arbitrarily long string instead of standard 4 chars length.*/
++  public static String soundexMySQL(String s) {
++    if (s.length() == 0) {
++      return "";
++    }
++
++    StringBuilder result = new StringBuilder();
++    result.append(Character.toUpperCase(s.charAt(0)));
++
++    for (int i = 1; i < s.length(); i++) {
++      char code = soundexCode(s.charAt(i));
++      if (code != '0' && code != soundexCode(s.charAt(i - 1))) {
++        result.append(code);
++      }
++    }
++
++    while (result.length() < SOUNDEX_LENGTH) {
++      result.append('0');
++    }
++
++    return result.toString();
++  }
++
+   /** SQL DIFFERENCE(string, string) function. */
+   public static int difference(String s0, String s1) {
+     String result0 = soundex(s0);
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 25ca817d5..832356ea7 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -924,6 +924,9 @@ public enum SqlKind {
+   /** {@code SOUNDEX} function (Spark semantics). */
+   SOUNDEX_SPARK,
+ 
++  /** {@code SOUNDEX} function (MySQL semantics). */
++  SOUNDEX_MYSQL,
++
+   /** {@code SUBSTR} function (BigQuery semantics). */
+   SUBSTR_BIG_QUERY,
+ 
+@@ -1904,6 +1907,7 @@ public enum SqlKind {
+     case REVERSE:
+     case REVERSE_SPARK:
+     case SOUNDEX_SPARK:
++    case SOUNDEX_MYSQL:
+     case STRING_TO_ARRAY:
+     case SUBSTR_BIG_QUERY:
+     case SUBSTR_MYSQL:
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index bf99cdbb8..3af462131 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -1137,7 +1137,7 @@ public abstract class SqlLibraryOperators {
+           OperandTypes.STRING_STRING,
+           SqlFunctionCategory.STRING);
+ 
+-  @LibraryOperator(libraries = {BIG_QUERY, MYSQL, POSTGRESQL, ORACLE, HIVE})
++  @LibraryOperator(libraries = {BIG_QUERY, POSTGRESQL, ORACLE, HIVE})
+   public static final SqlFunction SOUNDEX =
+       SqlBasicFunction.create("SOUNDEX",
+           ReturnTypes.VARCHAR_4_NULLABLE,
+@@ -1150,6 +1150,12 @@ public abstract class SqlLibraryOperators {
+       ((SqlBasicFunction) SOUNDEX).withKind(SqlKind.SOUNDEX_SPARK)
+           .withReturnTypeInference(ReturnTypes.VARCHAR_NULLABLE);
+ 
++  /** The MySQL variant of SOUNDEX can return more than four characters. */
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlFunction SOUNDEX_MYSQL =
++      ((SqlBasicFunction) SOUNDEX).withKind(SqlKind.SOUNDEX_MYSQL)
++          .withReturnTypeInference(ReturnTypes.VARCHAR_NULLABLE);
++
+   @LibraryOperator(libraries = {POSTGRESQL})
+   public static final SqlFunction DIFFERENCE =
+       SqlBasicFunction.create("DIFFERENCE",
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 9d2cc1f14..a00169545 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -482,6 +482,7 @@ public enum BuiltInMethod {
+       int.class),
+   SOUNDEX(SqlFunctions.class, "soundex", String.class),
+   SOUNDEX_SPARK(SqlFunctions.class, "soundexSpark", String.class),
++  SOUNDEX_MYSQL(SqlFunctions.class, "soundexMySQL", String.class),
+   STRCMP(SqlFunctions.class, "strcmp", String.class, String.class),
+   DIFFERENCE(SqlFunctions.class, "difference", String.class, String.class),
+   REVERSE(SqlFunctions.class, "reverse", String.class),
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 1abff210d..e3577334b 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -11793,6 +11793,20 @@ class RelToSqlConverterTest {
+     sql(query).withSpark().withLibrary(SqlLibrary.SPARK).ok(expectedSql);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5840">[CALCITE-5840]
++   * Incorrect SOUNDEX function semantics in MySQL library</a>.
++   *
++   * <p>The MySQL dialect should unparse SOUNDEX_MYSQL as SOUNDEX.
++   */
++  @Test void testMySQLSoundexFunction() {
++    final String query = "select soundex('Miller') from \"product\"\n";
++    final String expectedSql = "SELECT SOUNDEX('Miller')\n"
++        + "FROM `foodmart`.`product`";
++
++    sql(query).withMysql().withLibrary(SqlLibrary.MYSQL).ok(expectedSql);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-6213">[CALCITE-6213]
+    * The default behavior of NullCollation in Presto is LAST </a>.
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index a305e1eb7..f8c6ae412 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -3413,8 +3413,9 @@ In the following:
+ | b p | SHA512(string)                               | Calculates a SHA-512 hash value of *string* and returns it as a hex string
+ | p | SIND(numeric)                                  | Returns the sine of *numeric* in degrees as a double. Returns NaN if *numeric* is NaN. Fails if *numeric* is greater than the maximum double value.
+ | * | SINH(numeric)                                  | Returns the hyperbolic sine of *numeric*
+-| b m o p r h | SOUNDEX(string)                        | Returns the phonetic representation of *string*; throws if *string* is encoded with multi-byte encoding such as UTF-8
++| b o p r h | SOUNDEX(string)                        | Returns the phonetic representation of *string*; throws if *string* is encoded with multi-byte encoding such as UTF-8
+ | s | SOUNDEX(string)                                | Returns the phonetic representation of *string*; return original *string* if *string* is encoded with multi-byte encoding such as UTF-8
++| m | SOUNDEX(string)                                | Returns the phonetic representation of *string* without truncating it to four characters. Results may be unreliable for multibyte characters.
+ | m s h | SPACE(integer)                               | Returns a string of *integer* spaces; returns an empty string if *integer* is less than 1
+ | b | SPLIT(string [, delimiter ])                   | Returns the string array of *string* split at *delimiter* (if omitted, default is comma).  If the *string* is empty it returns an empty array, otherwise, if the *delimiter* is empty, it returns an array containing the original *string*.
+ | p | SPLIT_PART(string, delimiter, n)               | Returns the *n*th field in *string* using *delimiter*; returns empty string if *n* is less than 1 or greater than the number of fields, and the n can be negative to count from the end.
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 61cbdf70f..f93e593e3 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -6416,8 +6416,8 @@ public class SqlOperatorTest {
+         "No match found for function signature SOUNDEX\\(<CHARACTER>\\)",
+         false);
+     final List<SqlLibrary> libraries =
+-        list(SqlLibrary.BIG_QUERY, SqlLibrary.MYSQL,
+-            SqlLibrary.ORACLE, SqlLibrary.POSTGRESQL, SqlLibrary.REDSHIFT, SqlLibrary.HIVE);
++        list(SqlLibrary.BIG_QUERY, SqlLibrary.ORACLE, SqlLibrary.POSTGRESQL,
++            SqlLibrary.REDSHIFT, SqlLibrary.HIVE);
+     final Consumer<SqlOperatorFixture> consumer = f -> {
+       f.checkString("SOUNDEX('TECH ON THE NET')", "T253", "VARCHAR(4) NOT NULL");
+       f.checkString("SOUNDEX('Miller')", "M460", "VARCHAR(4) NOT NULL");
+@@ -6447,7 +6447,7 @@ public class SqlOperatorTest {
+       f.checkString("SOUNDEX('m')", "M000", "VARCHAR NOT NULL");
+       f.checkString("SOUNDEX('mu')", "M000", "VARCHAR NOT NULL");
+       f.checkString("SOUNDEX('mile')", "M400", "VARCHAR NOT NULL");
+-      // note: it's different with soundex for bigquery/mysql/oracle/pg
++      // Spark returns the original string for unmapped characters.
+       f.checkString("SOUNDEX(_UTF8'\u5B57\u5B57')",
+           "字字", "VARCHAR NOT NULL");
+       f.checkString("SOUNDEX(_UTF8'\u5B57\u5B57\u5B57\u5B57')",
+@@ -6457,6 +6457,30 @@ public class SqlOperatorTest {
+     f0.forEachLibrary(list(SqlLibrary.SPARK), consumer);
+   }
+ 
++  @Test void testSoundexMySQLFunc() {
++    final SqlOperatorFixture f0 = fixture().setFor(SqlLibraryOperators.SOUNDEX_MYSQL);
++    f0.checkFails("^soundex('tech on the net')^",
++        "No match found for function signature SOUNDEX\\(<CHARACTER>\\)",
++        false);
++    final Consumer<SqlOperatorFixture> consumer = f -> {
++      f.checkString("SOUNDEX('TECH ON THE NET')", "T25353", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('Miller')", "M460", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('miler')", "M460", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('myller')", "M460", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('muller')", "M460", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('m')", "M000", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('mu')", "M000", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX('mile')", "M400", "VARCHAR NOT NULL");
++      // MySQL retains the first character and pads the result with zeros.
++      f.checkString("SOUNDEX(_UTF8'\u5B57\u5B57')",
++          "字000", "VARCHAR NOT NULL");
++      f.checkString("SOUNDEX(_UTF8'\u5B57\u5B57\u5B57\u5B57')",
++          "字000", "VARCHAR NOT NULL");
++      f.checkNull("SOUNDEX(cast(null as varchar(1)))");
++    };
++    f0.forEachLibrary(list(SqlLibrary.MYSQL), consumer);
++  }
++
+   @Test void testDifferenceFunc() {
+     final SqlOperatorFixture f0 = fixture()
+         .setFor(SqlLibraryOperators.DIFFERENCE);

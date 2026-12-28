@@ -1,0 +1,419 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 92369ac88..1bcd8c0b1 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -23,6 +23,7 @@ import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.interpreter.Bindables;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.linq4j.function.Experimental;
++import org.apache.calcite.plan.hep.HepRelVertex;
+ import org.apache.calcite.plan.volcano.RelSubset;
+ import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelHomogeneousShuttle;
+@@ -5149,6 +5150,11 @@ public abstract class RelOptUtil {
+     private final VariableUsedVisitor vuv = new VariableUsedVisitor(this);
+ 
+     @Override public RelNode visit(RelNode other) {
++      if (other instanceof HepRelVertex) {
++        // A vertex has no inputs; the plan below it is in its current rel
++        other.stripped().accept(this);
++        return other;
++      }
+       other.collectVariablesUsed(vuv.variables);
+       other.accept(vuv);
+       RelNode result = super.visit(other);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/CorrelateProjectExtractor.java b/core/src/main/java/org/apache/calcite/sql2rel/CorrelateProjectExtractor.java
+index 2b7763b56..8aa79bcc0 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/CorrelateProjectExtractor.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/CorrelateProjectExtractor.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql2rel;
+ 
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rel.RelHomogeneousShuttle;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Correlate;
+@@ -136,14 +137,11 @@ public final class CorrelateProjectExtractor extends RelHomogeneousShuttle {
+     // Transform the correlated expression from the right side to an expression over the left side
+     builder.push(left);
+ 
+-    ImmutableBitSet.Builder requiredColumns = ImmutableBitSet.builder();
+     List<RexNode> callsWithCorrelationOverLeft = new ArrayList<>();
+     for (RexNode callInRight : callsWithCorrelationInRight) {
+-      if (isDirectFieldAccess(callInRight, correlate.getCorrelationId())) {
+-        // Direct field accesses stay in the right side and keep reading their
+-        // original left column; that column must remain a required column.
+-        requiredColumns.set(((RexFieldAccess) callInRight).getField().getIndex());
+-      } else {
++      // Direct field accesses stay in the right side and keep reading their
++      // original left column
++      if (!isDirectFieldAccess(callInRight, correlate.getCorrelationId())) {
+         callsWithCorrelationOverLeft.add(replaceCorrelationsWithInputRef(callInRight, builder));
+       }
+     }
+@@ -163,19 +161,13 @@ public final class CorrelateProjectExtractor extends RelHomogeneousShuttle {
+       }
+     }
+ 
+-    // Select the required fields/columns from the left side of the correlation: the columns
+-    // read by the direct field accesses plus the newly projected columns, which are at the
+-    // end of the left relational expression.
+-    List<RexNode> requiredFields =
+-        builder.fields(
+-            requiredColumns
+-                .set(oldLeft, oldLeft + callsWithCorrelationOverLeft.size())
+-                .build()
+-                .asList());
+-
+     final int newLeft = builder.fields().size();
+     // Transform the expressions in the right side using the mapping constructed earlier.
+     right = replaceExpressionsUsingMap(right, transformMapping);
++    // The required columns are the columns that any node of the new right side reads
++    final List<RexNode> requiredFields =
++        builder.fields(
++            RelOptUtil.correlationColumns(correlate.getCorrelationId(), right).asList());
+     builder.push(right);
+ 
+     builder.correlate(correlate.getJoinType(), correlate.getCorrelationId(), requiredFields);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 701931a25..d9d00cfe4 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -291,8 +291,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
+ 
+     // Re-propagate the hints.
+     newRootRel = RelOptUtil.propagateRelHints(newRootRel, true);
+-    // TODO: check invariant here
+-    // CorrelateInvariantChecker.isValid(newRootRel, Litmus.THROW);
++    CorrelateInvariantChecker.isValid(newRootRel, Litmus.THROW);
+     return newRootRel;
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java b/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
+index a0e921f1d..810e6c980 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
+@@ -16,6 +16,9 @@
+  */
+ package org.apache.calcite.plan;
+ 
++import org.apache.calcite.plan.hep.HepPlanner;
++import org.apache.calcite.plan.hep.HepProgram;
++import org.apache.calcite.plan.hep.HepRelVertex;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelCollations;
+@@ -55,6 +58,8 @@ import org.apache.calcite.test.CalciteAssert;
+ import org.apache.calcite.test.SmallStack;
+ import org.apache.calcite.tools.Frameworks;
+ import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.Holder;
++import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.TestUtil;
+ import org.apache.calcite.util.Util;
+@@ -88,6 +93,8 @@ import static org.hamcrest.Matchers.hasToString;
+ import static org.hamcrest.Matchers.lessThanOrEqualTo;
+ import static org.junit.jupiter.api.Assertions.fail;
+ 
++import static java.util.Objects.requireNonNull;
++
+ /**
+  * Unit test for {@link RelOptUtil} and other classes in this package.
+  */
+@@ -1240,6 +1247,32 @@ class RelOptUtilTest {
+     assertThat(RelOptUtil.isRepeatable(subset), is(false));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8073">[CALCITE-8073]
++   * RelDecorrelator produces invalid plan</a>. The inputs of a node in a
++   * HepPlanner are vertices; the variables that the plan below them uses must be
++   * found. */
++  @Test void testVariablesUsedBelowHepRelVertex() {
++    final RelBuilder b = relBuilder;
++    final Holder<RexCorrelVariable> v = Holder.empty();
++    b.push(deptScan).variable(v::set).build();
++    final CorrelationId id = v.get().id;
++    final RelNode plan = b.push(empScan)
++        .filter(b.equals(b.field("DEPTNO"), b.field(v.get(), "DEPTNO")))
++        .project(b.field("SAL"))
++        .build();
++    final HepPlanner planner = new HepPlanner(HepProgram.builder().build());
++    planner.setRoot(plan);
++    final RelNode vertex = requireNonNull(planner.getRoot(), "root");
++    assertThat(vertex, instanceOf(HepRelVertex.class));
++
++    // The Filter that uses the variable is below the Project
++    for (RelNode rel : ImmutableList.of(plan, vertex, vertex.stripped())) {
++      assertThat(RelOptUtil.getVariablesUsed(rel), is(ImmutableSet.of(id)));
++      assertThat(RelOptUtil.correlationColumns(id, rel), is(ImmutableBitSet.of(0)));
++    }
++  }
++
+   /** Dummy sub-class of ConverterRule, to check whether generated descriptions
+    * are OK. */
+   private static class MyConverterRule extends ConverterRule {
+diff --git a/core/src/test/java/org/apache/calcite/sql2rel/CorrelateProjectExtractorTest.java b/core/src/test/java/org/apache/calcite/sql2rel/CorrelateProjectExtractorTest.java
+index 1bc57fbcb..9a32fa32d 100644
+--- a/core/src/test/java/org/apache/calcite/sql2rel/CorrelateProjectExtractorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql2rel/CorrelateProjectExtractorTest.java
+@@ -252,4 +252,49 @@ public class CorrelateProjectExtractorTest {
+         + "      LogicalTableScan(table=[[scott, DEPT]])\n";
+     assertThat(after, hasTree(planAfter));
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8073">[CALCITE-8073]
++   * RelDecorrelator produces invalid plan</a>. The Join condition reads $cor0.JOB,
++   * so JOB stays a required column. */
++  @Test void testCorrelationCallInFilterAndFieldAccessInJoin() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final Holder<RexCorrelVariable> v = Holder.empty();
++    RelNode before = builder.scan("EMP")
++        .variable(v::set)
++        .scan("DEPT")
++        .filter(
++            builder.equals(builder.field(0),
++                builder.call(
++                    SqlStdOperatorTable.PLUS,
++                    builder.literal(10),
++                    builder.field(v.get(), "DEPTNO"))))
++        .scan("DEPT")
++        .join(JoinRelType.INNER,
++            builder.equals(builder.field(2, 1, "DNAME"), builder.field(v.get(), "JOB")))
++        .correlate(JoinRelType.LEFT, v.get().id, builder.field(2, 0, "JOB"),
++            builder.field(2, 0, "DEPTNO"))
++        .build();
++
++    final String planBefore = ""
++        + "LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{2, 7}])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n"
++        + "  LogicalJoin(condition=[=($4, $cor0.JOB)], joinType=[inner])\n"
++        + "    LogicalFilter(condition=[=($0, +(10, $cor0.DEPTNO))])\n"
++        + "      LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalTableScan(table=[[scott, DEPT]])\n";
++    assertThat(before, hasTree(planBefore));
++
++    RelNode after = before.accept(new CorrelateProjectExtractor(RelFactories.LOGICAL_BUILDER));
++    final String planAfter = ""
++        + "LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], DEPTNO0=[$9], DNAME=[$10], LOC=[$11], DEPTNO00=[$12], DNAME0=[$13], LOC0=[$14])\n"
++        + "  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{2, 8}])\n"
++        + "    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], $f8=[+(10, $7)])\n"
++        + "      LogicalTableScan(table=[[scott, EMP]])\n"
++        + "    LogicalJoin(condition=[=($4, $cor0.JOB)], joinType=[inner])\n"
++        + "      LogicalFilter(condition=[=($0, $cor0.$f8)])\n"
++        + "        LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "      LogicalTableScan(table=[[scott, DEPT]])\n";
++    assertThat(after, hasTree(planAfter));
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+index 5ce02d377..a0ed687e6 100644
+--- a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+@@ -1975,9 +1975,8 @@ public class RelDecorrelatorTest {
+     assertThat(decorrelateSql(sql), hasTree(planAfter));
+   }
+ 
+-  private RelNode decorrelateSql(String sql) {
+-    final FrameworkConfig frameworkConfig = config().build();
+-    final RelBuilder builder = RelBuilder.create(frameworkConfig);
++  /** Converts a query to a plan, and replaces each sub-query with a Correlate. */
++  private static RelNode createCorrelates(String sql, RelBuilder builder) {
+     final RelOptCluster cluster = builder.getCluster();
+     final RelNode originalRel = convertSql(sql);
+     final HepProgram hepProgram = HepProgram.builder()
+@@ -1989,10 +1988,13 @@ public class RelDecorrelatorTest {
+         .build();
+     final Program program =
+         Programs.of(hepProgram, true, requireNonNull(cluster.getMetadataProvider()));
+-    final RelNode before =
+-        program.run(cluster.getPlanner(), originalRel, cluster.traitSet(),
+-            Collections.emptyList(), Collections.emptyList());
+-    return RelDecorrelator.decorrelateQuery(before, builder,
++    return program.run(cluster.getPlanner(), originalRel, cluster.traitSet(),
++        Collections.emptyList(), Collections.emptyList());
++  }
++
++  private RelNode decorrelateSql(String sql) {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    return RelDecorrelator.decorrelateQuery(createCorrelates(sql, builder), builder,
+         RuleSets.ofList(Collections.emptyList()), RuleSets.ofList(Collections.emptyList()));
+   }
+ 
+@@ -2852,4 +2854,81 @@ public class RelDecorrelatorTest {
+             () -> TopDownGeneralDecorrelator.decorrelateQuery(plan, builder));
+     assertThat(e2.getMessage(), containsString("$cor0 is used in LogicalFilter"));
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8073">[CALCITE-8073]
++   * RelDecorrelator produces invalid plan</a>. The Filter below the
++   * inner Aggregate uses $cor1, so RemoveCorrelationForScalarAggregateRule must
++   * not remove the Correlate. */
++  @Test void testScalarAggregateOverNestedCorrelation() {
++    final String sql = "SELECT d.deptno,\n"
++        + "  (SELECT 1 + SUM(d.deptno + x.m)\n"
++        + "   FROM (SELECT MIN(e.sal) AS m FROM emp AS e WHERE e.deptno = d.deptno) AS x) AS c\n"
++        + "FROM dept AS d";
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RelNode before = createCorrelates(sql, builder);
++    final String planBefore = ""
++        + "LogicalProject(DEPTNO=[$0], C=[$3])\n"
++        + "  LogicalCorrelate(correlation=[$cor1], joinType=[left], requiredColumns=[{0}])\n"
++        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalProject(EXPR$0=[+(1, $0)])\n"
++        + "      LogicalAggregate(group=[{}], agg#0=[SUM($0)])\n"
++        + "        LogicalProject($f0=[+($cor1.DEPTNO, $0)])\n"
++        + "          LogicalAggregate(group=[{}], M=[MIN($0)])\n"
++        + "            LogicalProject(SAL=[$5])\n"
++        + "              LogicalFilter(condition=[=($7, $cor1.DEPTNO)])\n"
++        + "                LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(before, hasTree(planBefore));
++
++    final RelNode after = RelDecorrelator.decorrelateQuery(before, builder);
++    final String planAfter = ""
++        + "LogicalProject(DEPTNO=[$0], C=[+(1, $4)])\n"
++        + "  LogicalJoin(condition=[=($0, $3)], joinType=[left])\n"
++        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalAggregate(group=[{0}], agg#0=[SUM($1)])\n"
++        + "      LogicalProject(DEPTNO=[$0], $f0=[+($0, $1)])\n"
++        + "        LogicalAggregate(group=[{0}], M=[MIN($1)])\n"
++        + "          LogicalProject(DEPTNO=[$7], SAL=[$5])\n"
++        + "            LogicalFilter(condition=[IS NOT NULL($7)])\n"
++        + "              LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(after, hasTree(planAfter));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8073">[CALCITE-8073]
++   * RelDecorrelator produces invalid plan</a>. As {@link
++   * #testScalarAggregateOverNestedCorrelation()}, but for
++   * RemoveCorrelationForScalarProjectRule. */
++  @Test void testScalarProjectOverNestedCorrelation() {
++    final String sql = "SELECT d.deptno,\n"
++        + "  (SELECT d.deptno + x.sal\n"
++        + "   FROM (SELECT DISTINCT e.sal FROM emp AS e WHERE e.deptno = d.deptno) AS x) AS c\n"
++        + "FROM dept AS d";
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RelNode before = createCorrelates(sql, builder);
++    final String planBefore = ""
++        + "LogicalProject(DEPTNO=[$0], C=[$3])\n"
++        + "  LogicalCorrelate(correlation=[$cor1], joinType=[left], requiredColumns=[{0}])\n"
++        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalAggregate(group=[{}], agg#0=[SINGLE_VALUE($0)])\n"
++        + "      LogicalProject(EXPR$0=[+($cor1.DEPTNO, $0)])\n"
++        + "        LogicalAggregate(group=[{0}])\n"
++        + "          LogicalProject(SAL=[$5])\n"
++        + "            LogicalFilter(condition=[=($7, $cor1.DEPTNO)])\n"
++        + "              LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(before, hasTree(planBefore));
++
++    final RelNode after = RelDecorrelator.decorrelateQuery(before, builder);
++    final String planAfter = ""
++        + "LogicalProject(DEPTNO=[$0], C=[$4])\n"
++        + "  LogicalJoin(condition=[=($0, $3)], joinType=[left])\n"
++        + "    LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalAggregate(group=[{0}], agg#0=[SINGLE_VALUE($1)])\n"
++        + "      LogicalProject(DEPTNO=[$1], EXPR$0=[+($1, $0)])\n"
++        + "        LogicalAggregate(group=[{0, 1}])\n"
++        + "          LogicalProject(SAL=[$5], DEPTNO=[$7])\n"
++        + "            LogicalFilter(condition=[IS NOT NULL($7)])\n"
++        + "              LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(after, hasTree(planAfter));
++  }
+ }
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index 869094ff3..2fda41cb4 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -12060,3 +12060,87 @@ select dname from dept as d where exists (
+ (1 row)
+ 
+ !ok
++
++# [CALCITE-8073] RelDecorrelator produces invalid plan
++# The scalar sub-query and the sub-query inside it both use t1.
++# Result validated with DuckDB and PostgreSQL
++WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 100), (2, 200))
++SELECT t1.k,
++  (SELECT 1 + COUNT(t2.v)
++   FROM t AS t2
++   WHERE t2.k = t1.k
++     AND t2.v > (SELECT MIN(t3.v) FROM t AS t3 WHERE t3.k = t1.k)) AS c
++FROM (SELECT DISTINCT k FROM t) AS t1
++ORDER BY t1.k;
+++---+---+
++| K | C |
+++---+---+
++| 1 | 2 |
++| 2 | 2 |
+++---+---+
++(2 rows)
++
++!ok
++
++# As above, but the scalar sub-query uses the outer column in the argument of the aggregate.
++# Result validated with DuckDB and PostgreSQL
++select d.deptno,
++  (select 1 + sum(d.deptno + x.m)
++   from (select min(e.sal) as m from emp as e where e.deptno = d.deptno) as x) as c
++from dept as d
++order by d.deptno;
+++--------+---------+
++| DEPTNO | C       |
+++--------+---------+
++|     10 | 1311.00 |
++|     20 |  821.00 |
++|     30 |  981.00 |
++|     40 |         |
+++--------+---------+
++(4 rows)
++
++!ok
++
++# As above, but the scalar sub-query has no aggregate, and compares a unique column with the outer column.
++# Result validated with DuckDB and PostgreSQL
++select d.deptno,
++  (select x.m
++   from (select e.deptno, min(e.sal) as m
++         from emp as e
++         where e.empno > d.deptno
++         group by e.deptno) as x
++   where x.deptno = d.deptno) as c
++from dept as d
++order by d.deptno;
+++--------+---------+
++| DEPTNO | C       |
+++--------+---------+
++|     10 | 1300.00 |
++|     20 |  800.00 |
++|     30 |  950.00 |
++|     40 |         |
+++--------+---------+
++(4 rows)
++
++!ok
++
++# As above, but the scalar sub-query uses the outer column in the expression that it returns.
++# Result validated with DuckDB and PostgreSQL
++select d.deptno,
++  (select d.deptno + x.sal
++   from (select distinct e.sal
++         from emp as e
++         where e.deptno = d.deptno and e.job = 'MANAGER') as x) as c
++from dept as d
++order by d.deptno;
+++--------+---------+
++| DEPTNO | C       |
+++--------+---------+
++|     10 | 2460.00 |
++|     20 | 2995.00 |
++|     30 | 2880.00 |
++|     40 |         |
+++--------+---------+
++(4 rows)
++
++!ok

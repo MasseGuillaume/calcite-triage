@@ -1,0 +1,244 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
+index ab6ff2b93..da11fbf6f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
+@@ -391,11 +391,12 @@ public class RelMdPredicates
+     final List<RexNode> aggPullUpPredicates = new ArrayList<>();
+ 
+     ImmutableBitSet groupKeys = agg.getGroupSet();
+-    if (groupKeys.isEmpty()) {
+-      // "GROUP BY ()" can convert an empty relation to a non-empty relation, so
+-      // it is not valid to pull up predicates. In particular, consider the
+-      // predicate "false": it is valid on all input rows (trivially - there are
+-      // no rows!) but not on the output (there is one row).
++    if (agg.hasEmptyGroup()) {
++      // An empty grouping set, as in "GROUP BY ()" or "GROUP BY ROLLUP (x)", can
++      // convert an empty relation to a non-empty relation, so it is not valid to
++      // pull up predicates. In particular, consider the predicate "false": it is
++      // valid on all input rows (trivially - there are no rows!) but not on the
++      // output (there is one row).
+       return RelOptPredicateList.of(rexBuilder, aggPullUpPredicates);
+     }
+     Mapping m =
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
+index 552db3b80..cb1a7d09e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterAggregateTransposeRule.java
+@@ -97,12 +97,14 @@ public class FilterAggregateTransposeRule
+     final Filter filterRel = call.rel(0);
+     final Aggregate aggRel = call.rel(1);
+ 
+-    final int groupCount = aggRel.getGroupCount();
+-    if (groupCount == 0) {
+-      // We can not push the Filter pass the Aggregate without group keys. The whole
+-      // input dataset would be the only group if there is no GROUP BY. Think about the case:
+-      // 'select count(*) from T1 having false', the result is expected to be an empty set,
+-      // but it would return zero if we push the Filter pass the Aggregate.
++    if (aggRel.hasEmptyGroup()) {
++      // An empty grouping set produces one row even if the input is empty, so a Filter
++      // below the Aggregate cannot remove this row. This covers two cases:
++      // - There are no group keys (groupCount = 0); the only grouping set is empty:
++      //     select count(*) from T1 having false
++      // - There are group keys, but one of the grouping sets is empty:
++      //     select count(*) from T1 group by rollup (x) having false
++      // Both queries must return no rows.
+       return;
+     }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 7658c9194..f63746446 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -4007,6 +4007,31 @@ public class RelMetadataTest {
+     assertThat(pulledUpPredicates, sortsAs("[=($0, 1)]"));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8060">[CALCITE-8060]
++   * FilterAggregateTransposeRule keeps the row of the empty grouping set when
++   * the filter references no columns</a>.
++   *
++   * <p>An empty grouping set produces a row even if no input row satisfies the
++   * predicate, so the predicate does not hold on the output. */
++  @Test void testPullUpConstantPredicateFromAggregation() {
++    final String predicate = "[=(CHAR_LENGTH('a'), 2)]";
++    checkPullUpConstantPredicate("deptno", predicate);
++    checkPullUpConstantPredicate("grouping sets ((deptno), (deptno, job))", predicate);
++    checkPullUpConstantPredicate("rollup (deptno)", "[]");
++    checkPullUpConstantPredicate("grouping sets ((deptno, job), ())", "[]");
++  }
++
++  private void checkPullUpConstantPredicate(String groupBy, String expected) {
++    final String sql = "select deptno, count(*)\n"
++        + "from (select * from emp where char_length('a') = 2)\n"
++        + "group by " + groupBy;
++    final RelNode rel = sql(sql).toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    assertThat(groupBy, mq.getPulledUpPredicates(rel).pulledUpPredicates,
++        sortsAs(expected));
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1960">[CALCITE-1960]
+    * RelMdPredicates.getPredicates is slow if there are many equivalent
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index b9973ca31..cf7f1e4a5 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -1662,6 +1662,28 @@ class RelOptRulesTest extends RelOptTestBase {
+     relFn(relFn).withRule(FilterAggregateTransposeRule.Config.DEFAULT.toRule()).checkUnchanged();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8060">[CALCITE-8060]
++   * FilterAggregateTransposeRule keeps the row of the empty grouping set when
++   * the filter references no columns</a>. */
++  @Test void testDoNotPushConstantFilterPastAggWithEmptyGroupingSet() {
++    final String sql = "select count(*) as c\n"
++        + "from dept\n"
++        + "group by rollup (name)\n"
++        + "having char_length('a') = 2";
++    sql(sql).withRule(CoreRules.FILTER_AGGREGATE_TRANSPOSE).checkUnchanged();
++  }
++
++  /** As {@link #testDoNotPushConstantFilterPastAggWithEmptyGroupingSet()}, but
++   * no grouping set is empty, so the rule can push the filter. */
++  @Test void testPushConstantFilterPastAggWithoutEmptyGroupingSet() {
++    final String sql = "select count(*) as c\n"
++        + "from dept\n"
++        + "group by grouping sets ((name), (name, deptno))\n"
++        + "having char_length('a') = 2";
++    sql(sql).withRule(CoreRules.FILTER_AGGREGATE_TRANSPOSE).check();
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-448">[CALCITE-448]
+    * FilterIntoJoinRule creates filters containing invalid RexInputRef</a>. */
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 9f131003d..9550c7f20 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -5542,6 +5542,23 @@ LogicalAggregate(group=[{0}], EXPR$1=[SUM($3)], EXPR$2=[MIN($4)], EXPR$3=[COUNT(
+   LogicalAggregate(group=[{0, 1, 2}], EXPR$1=[SUM($1)], EXPR$2=[MIN($1)])
+     LogicalProject(DEPTNO=[$7], COMM=[$6], SAL=[$5])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testDoNotPushConstantFilterPastAggWithEmptyGroupingSet">
++    <Resource name="sql">
++      <![CDATA[select count(*) as c
++from dept
++group by rollup (name)
++having char_length('a') = 2]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(C=[$1])
++  LogicalFilter(condition=[=(CHAR_LENGTH('a'), 2)])
++    LogicalAggregate(group=[{0}], groups=[[{0}, {}]], C=[COUNT()])
++      LogicalProject(NAME=[$1])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -16278,6 +16295,32 @@ LogicalAggregate(group=[{0}], EXPR$1=[BOOL_AND($1)], EXPR$2=[BOOL_OR($2)])
+     LogicalAggregate(group=[{0}], EXPR$1=[BOOL_AND($1)], EXPR$2=[BOOL_OR($1)])
+       LogicalProject(ENAME=[$1], EMPBOL=[=(MOD($0, 2), 1)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testPushConstantFilterPastAggWithoutEmptyGroupingSet">
++    <Resource name="sql">
++      <![CDATA[select count(*) as c
++from dept
++group by grouping sets ((name), (name, deptno))
++having char_length('a') = 2]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(C=[$2])
++  LogicalFilter(condition=[=(CHAR_LENGTH('a'), 2)])
++    LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}]], C=[COUNT()])
++      LogicalProject(NAME=[$1], DEPTNO=[$0])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(C=[$2])
++  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}]], C=[COUNT()])
++    LogicalFilter(condition=[=(CHAR_LENGTH('a'), 2)])
++      LogicalProject(NAME=[$1], DEPTNO=[$0])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/agg.iq b/core/src/test/resources/sql/agg.iq
+index f3dbc8398..6d73bbd90 100644
+--- a/core/src/test/resources/sql/agg.iq
++++ b/core/src/test/resources/sql/agg.iq
+@@ -5365,3 +5365,22 @@ group by x1, x2, x3, x4, x5, x6, a;
+ (2 rows)
+ 
+ !ok
++
++# [CALCITE-8060] FilterAggregateTransposeRule keeps the row of the empty grouping set when the filter references no columns
++# The predicate below the aggregate does not hold on the row of the empty
++# grouping set, so the planner must keep the HAVING clause.
++# Result validated with Postgres 14.13 and DuckDB 2.0.0.
++select count(*) as c
++from (
++  select *
++  from dept
++  where char_length(dname) = -1 and char_length('a') = 2) as t
++group by rollup (loc)
++having char_length('a') = 2;
+++---+
++| C |
+++---+
+++---+
++(0 rows)
++
++!ok
+diff --git a/core/src/test/resources/sql/hep.iq b/core/src/test/resources/sql/hep.iq
+index 2ec0d21ff..9c501c7b3 100644
+--- a/core/src/test/resources/sql/hep.iq
++++ b/core/src/test/resources/sql/hep.iq
+@@ -484,4 +484,35 @@ from (values (1), (1), (3)) as t(x);
+ !ok
+ !set hep-rules original
+ 
++# [CALCITE-8060] FilterAggregateTransposeRule keeps the row of the empty grouping set when the filter references no columns
++!set hep-rules "
+++CoreRules.FILTER_AGGREGATE_TRANSPOSE"
++
++# Result validated with Postgres 14.13 and DuckDB 2.0.0.
++select count(*) as c
++from dept
++group by rollup (loc)
++having char_length('a') = 2;
+++---+
++| C |
+++---+
+++---+
++(0 rows)
++
++!ok
++
++# Result validated with Postgres 14.13 and DuckDB 2.0.0.
++select count(*) as c
++from dept
++group by grouping sets ((dname, loc), (loc), ())
++having char_length('a') = 2;
+++---+
++| C |
+++---+
+++---+
++(0 rows)
++
++!ok
++!set hep-rules original
++
+ # End hep.iq

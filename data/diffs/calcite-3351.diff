@@ -1,0 +1,235 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 7220052d1..f4b019c81 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -178,6 +178,7 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.FORMAT_TIMESTAMP;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.FROM_BASE32;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.FROM_BASE64;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.FROM_HEX;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.HAMMING_DISTANCE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.ILIKE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_DEPTH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_INSERT;
+@@ -550,6 +551,7 @@ public class RexImpTable {
+       defineMethod(LEVENSHTEIN, BuiltInMethod.LEVENSHTEIN.method, NullPolicy.STRICT);
+       defineMethod(SPLIT, "split", NullPolicy.STRICT);
+       defineMethod(PARSE_URL, BuiltInMethod.PARSE_URL.method, NullPolicy.STRICT);
++      defineMethod(HAMMING_DISTANCE, BuiltInMethod.HAMMING_DISTANCE.method, NullPolicy.STRICT);
+ 
+       map.put(TRIM, new TrimImplementor());
+ 
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 1b267bc59..3c434e40d 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -900,6 +900,9 @@ public interface CalciteResource {
+   @BaseMessage("Array index {0,number,#} is out of bounds")
+   ExInst<CalciteException> arrayIndexOutOfBounds(int idx);
+ 
++  @BaseMessage("The input strings to hamming_distance function must have the same length")
++  ExInst<CalciteException> illegalArgumentsInHammingDistanceFunc();
++
+   @BaseMessage("Substring error: negative substring length not allowed")
+   ExInst<CalciteException> illegalNegativeSubstringLength();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 98fa1330b..0fe05f7e6 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -997,6 +997,28 @@ public class SqlFunctions {
+     return extractValue;
+   }
+ 
++  /**
++   * SQL {@code HAMMING_DISTANCE} function.
++   */
++  public static @Nullable Long hammingDistance(
++      @Nullable String a, @Nullable String b) {
++    if (a == null || b == null) {
++      return null;
++    }
++
++    if (a.length() != b.length()) {
++      throw RESOURCE.illegalArgumentsInHammingDistanceFunc().ex();
++    }
++
++    int distance = 0;
++    for (int i = 0; i < a.length(); i++) {
++      if (a.charAt(i) != b.charAt(i)) {
++        distance++;
++      }
++    }
++    return (long) distance;
++  }
++
+   /** SQL {@code RTRIM} function applied to string. */
+   public static String rtrim(String s) {
+     return trim(false, true, " ", s);
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
+index 3b75d1a76..dcd894f3a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibrary.java
+@@ -73,7 +73,10 @@ public enum SqlLibrary {
+   POSTGRESQL("p", "postgresql"),
+   /** A collection of operators that are in Apache Spark but not in standard
+    * SQL. */
+-  SPARK("s", "spark");
++  SPARK("s", "spark"),
++  /** A collection of operators that are in Presto but not in standard
++   * SQL. */
++  PRESTO("pr", "presto");
+ 
+   /** Map from {@link Enum#name() name} and {@link #fun} to library. */
+   public static final Map<String, SqlLibrary> MAP;
+@@ -97,7 +100,7 @@ public enum SqlLibrary {
+     switch (this) {
+     case ALL:
+       return ImmutableList.of(BIG_QUERY, CALCITE, HIVE, MSSQL, MYSQL, ORACLE,
+-          POSTGRESQL, SPARK);
++          POSTGRESQL, SPARK, PRESTO);
+     default:
+       return ImmutableList.of();
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index dce8eb81d..c00fb3bc9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -64,6 +64,7 @@ import static org.apache.calcite.sql.fun.SqlLibrary.MSSQL;
+ import static org.apache.calcite.sql.fun.SqlLibrary.MYSQL;
+ import static org.apache.calcite.sql.fun.SqlLibrary.ORACLE;
+ import static org.apache.calcite.sql.fun.SqlLibrary.POSTGRESQL;
++import static org.apache.calcite.sql.fun.SqlLibrary.PRESTO;
+ import static org.apache.calcite.sql.fun.SqlLibrary.SPARK;
+ import static org.apache.calcite.util.Static.RESOURCE;
+ 
+@@ -1876,4 +1877,14 @@ public abstract class SqlLibraryOperators {
+           ReturnTypes.INTEGER_NULLABLE,
+           OperandTypes.or(OperandTypes.CHARACTER, OperandTypes.BINARY),
+           SqlFunctionCategory.NUMERIC);
++
++  /**
++   * The "HAMMING_DISTANCE(str1, str2)" function.
++   */
++  @LibraryOperator(libraries = {PRESTO})
++  public static final SqlFunction HAMMING_DISTANCE =
++      SqlBasicFunction.create("HAMMING_DISTANCE",
++          ReturnTypes.BIGINT_NULLABLE,
++          OperandTypes.STRING_STRING,
++          SqlFunctionCategory.NUMERIC);
+ }
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index e7bfbc0a1..2251475ee 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -432,6 +432,7 @@ public enum BuiltInMethod {
+   STRING_CONCAT_WITH_NULL(SqlFunctions.class, "concatWithNull", String.class,
+       String.class),
+   PARSE_URL(SqlFunctions.class, "parseUrl", String.class, String.class, String.class),
++  HAMMING_DISTANCE(SqlFunctions.class, "hammingDistance", String.class, String.class),
+   MULTI_STRING_CONCAT(SqlFunctions.class, "concatMulti", String[].class),
+   MULTI_STRING_CONCAT_WITH_NULL(SqlFunctions.class, "concatMultiWithNull",
+       String[].class),
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index ca9003edf..4be20380a 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -294,6 +294,7 @@ FunctionNotFound=Function ''{0}'' not found
+ DialectDoesNotSupportFeature=Dialect does not support feature: ''{0}''
+ IllegalNegativePadLength=Second argument for LPAD/RPAD must not be negative
+ IllegalEmptyPadPattern=Third argument (pad pattern) for LPAD/RPAD must not be empty
++IllegalArgumentsInHammingDistanceFunc=The input strings to hamming_distance function must have the same length
+ IllegalNegativeSubstringLength=Substring error: negative substring length not allowed
+ IllegalArgumentsInMapFromArraysFunc=Illegal arguments: The length of the keys array {0,number,#} is not equal to the length of the values array {1,number,#} in MAP_FROM_ARRAYS function
+ TrimError=Trim error: trim character must be exactly 1 character
+diff --git a/core/src/test/java/org/apache/calcite/util/UtilTest.java b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+index cd002ccb7..eb509346e 100644
+--- a/core/src/test/java/org/apache/calcite/util/UtilTest.java
++++ b/core/src/test/java/org/apache/calcite/util/UtilTest.java
+@@ -951,16 +951,16 @@ class UtilTest {
+ 
+     assertThat(SqlLibrary.expand(ImmutableList.of(a)),
+         hasToString("[ALL, BIG_QUERY, CALCITE, HIVE, MSSQL, MYSQL, ORACLE, "
+-            + "POSTGRESQL, SPARK]"));
++            + "POSTGRESQL, SPARK, PRESTO]"));
+     assertThat(SqlLibrary.expand(ImmutableList.of(a, c)),
+         hasToString("[ALL, BIG_QUERY, CALCITE, HIVE, MSSQL, MYSQL, ORACLE, "
+-            + "POSTGRESQL, SPARK]"));
++            + "POSTGRESQL, SPARK, PRESTO]"));
+     assertThat(SqlLibrary.expand(ImmutableList.of(c, a)),
+         hasToString("[CALCITE, ALL, BIG_QUERY, HIVE, MSSQL, MYSQL, ORACLE, "
+-            + "POSTGRESQL, SPARK]"));
++            + "POSTGRESQL, SPARK, PRESTO]"));
+     assertThat(SqlLibrary.expand(ImmutableList.of(c, o, a)),
+         hasToString("[CALCITE, ORACLE, ALL, BIG_QUERY, HIVE, MSSQL, MYSQL, "
+-            + "POSTGRESQL, SPARK]"));
++            + "POSTGRESQL, SPARK, PRESTO]"));
+     assertThat(SqlLibrary.expand(ImmutableList.of(o, c, o)),
+         hasToString("[ORACLE, CALCITE]"));
+ 
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 63c169a75..e4fc49278 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2729,6 +2729,7 @@ BigQuery's type system uses confusingly different names for types and functions:
+ | b | FORMAT_TIME(string, time)                      | Formats *time* according to the specified format *string*
+ | b | FORMAT_TIMESTAMP(string timestamp)             | Formats *timestamp* according to the specified format *string*
+ | b o | GREATEST(expr [, expr ]*)                    | Returns the greatest of the expressions
++| pr | HAMMING_DISTANCE(string1, string2)            | Returns the Hamming distance between *string1* and *string2*
+ | b h s | IF(condition, value1, value2)              | Returns *value1* if *condition* is TRUE, *value2* otherwise
+ | b | IFNULL(value1, value2)                         | Equivalent to `NVL(value1, value2)`
+ | b o | INSTR(string, substring [, from [, occurrence ] ]) | Returns the position of *substring* in *string*, searching starting at *from* (default 1), and until locating the nth *occurrence* (default 1) of *substring*
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 36e4068c4..c122c7441 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -4052,6 +4052,50 @@ public class SqlOperatorTest {
+     f0.forEachLibrary(list(SqlLibrary.HIVE, SqlLibrary.SPARK), consumer);
+   }
+ 
++  /**
++   * Tests for {@code HAMMING_DISTANCE} function for Presto.
++   */
++  @Test void testHammingDistance() {
++    final SqlOperatorFixture f = fixture().withLibrary(SqlLibrary.PRESTO);
++    f.setFor(SqlLibraryOperators.HAMMING_DISTANCE);
++    f.checkScalarExact("hamming_distance('', '')", "BIGINT NOT NULL", "0");
++    f.checkScalarExact("hamming_distance('a', 'a')", "BIGINT NOT NULL", "0");
++    f.checkScalarExact("hamming_distance('hello', 'hello')", "BIGINT NOT NULL", "0");
++    f.checkScalarExact("hamming_distance('like', 'hate')", "BIGINT NOT NULL", "3");
++    f.checkScalarExact("hamming_distance('hello', 'world')", "BIGINT NOT NULL", "4");
++
++    // Test for null
++    f.checkNull("hamming_distance(null, null)");
++    f.checkNull("hamming_distance(null, 'hello')");
++    f.checkNull("hamming_distance('hello', null)");
++
++    // Test for unicode
++    f.checkScalarExact("hamming_distance(_UTF8'hello na\u00EFve world', 'hello naive world')",
++        "BIGINT NOT NULL", "1");
++    f.checkScalarExact(
++        "hamming_distance(_UTF8'\u4FE1\u5FF5,\u7231,\u5E0C\u671B', _UTF8'\u4FE1\u4EF0,\u7231,\u5E0C\u671B')",
++        "BIGINT NOT NULL", "1");
++    f.checkScalarExact(
++        "hamming_distance(_UTF8'\u4F11\u5FF5,\u7231,\u5E0C\u671B', _UTF8'\u4FE1\u5FF5,\u7231,\u5E0C\u671B')",
++        "BIGINT NOT NULL", "1");
++
++    // Test for invalid arguments
++    f.checkFails("^hamming_distance('hello', 'world', 'extra')^",
++        "Invalid number of arguments to function "
++            + "'HAMMING_DISTANCE'\\. Was expecting 2 arguments", false);
++    f.checkFails("hamming_distance('hello', '')",
++        "The input strings to hamming_distance function must have the same length", true);
++    f.checkFails("hamming_distance('', 'hello')",
++        "The input strings to hamming_distance function must have the same length", true);
++    f.checkFails("hamming_distance('hello', 'o')",
++        "The input strings to hamming_distance function must have the same length", true);
++    f.checkFails("hamming_distance(_UTF8'hello na\u00EFve world', 'hello na:ive world')",
++        "The input strings to hamming_distance function must have the same length", true);
++    f.checkFails("hamming_distance("
++            + "_UTF8'\u4FE1\u5FF5,\u7231,\u5E0C\u671B', _UTF8'\u4FE1\u5FF5\u5E0C\u671B')",
++        "The input strings to hamming_distance function must have the same length", true);
++  }
++
+   @Test void testToBase64() {
+     final SqlOperatorFixture f = fixture().withLibrary(SqlLibrary.MYSQL);
+     f.setFor(SqlLibraryOperators.TO_BASE64);

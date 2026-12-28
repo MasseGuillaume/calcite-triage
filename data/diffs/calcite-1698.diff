@@ -1,0 +1,286 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/Sort.java b/core/src/main/java/org/apache/calcite/rel/core/Sort.java
+index 86112404b..354e31f6c 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/Sort.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/Sort.java
+@@ -28,6 +28,8 @@ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.SingleRel;
++import org.apache.calcite.rel.hint.Hintable;
++import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
+@@ -42,9 +44,10 @@ import java.util.List;
+  * Relational expression that imposes a particular sort order on its input
+  * without otherwise changing its content.
+  */
+-public abstract class Sort extends SingleRel {
++public abstract class Sort extends SingleRel implements Hintable {
+   //~ Instance fields --------------------------------------------------------
+ 
++  protected final ImmutableList<RelHint> hints;
+   public final RelCollation collation;
+   protected final ImmutableList<RexNode> fieldExps;
+   public final RexNode offset;
+@@ -63,9 +66,10 @@ public abstract class Sort extends SingleRel {
+   public Sort(
+       RelOptCluster cluster,
+       RelTraitSet traits,
++      List<RelHint> hints,
+       RelNode child,
+       RelCollation collation) {
+-    this(cluster, traits, child, collation, null, null);
++    this(cluster, traits, hints, child, collation, null, null);
+   }
+ 
+   /**
+@@ -73,6 +77,7 @@ public abstract class Sort extends SingleRel {
+    *
+    * @param cluster   Cluster this relational expression belongs to
+    * @param traits    Traits
++   * @param hints     Hints of a relation expression
+    * @param child     input relational expression
+    * @param collation array of sort specifications
+    * @param offset    Expression for number of rows to discard before returning
+@@ -82,6 +87,7 @@ public abstract class Sort extends SingleRel {
+   public Sort(
+       RelOptCluster cluster,
+       RelTraitSet traits,
++      List<RelHint> hints,
+       RelNode child,
+       RelCollation collation,
+       RexNode offset,
+@@ -90,7 +96,7 @@ public abstract class Sort extends SingleRel {
+     this.collation = collation;
+     this.offset = offset;
+     this.fetch = fetch;
+-
++    this.hints = ImmutableList.copyOf(hints);
+     assert traits.containsIfApplicable(collation)
+         : "traits=" + traits + ", collation=" + collation;
+     assert !(fetch == null
+@@ -105,6 +111,28 @@ public abstract class Sort extends SingleRel {
+     fieldExps = builder.build();
+   }
+ 
++  /**
++   * Creates a Sort.
++   *
++   * @param cluster   Cluster this relational expression belongs to
++   * @param traits    Traits
++   * @param child     input relational expression
++   * @param collation array of sort specifications
++   * @param offset    Expression for number of rows to discard before returning
++   *                  first row
++   * @param fetch     Expression for number of rows to fetch
++   */
++  protected Sort(
++      RelOptCluster cluster,
++      RelTraitSet traits,
++      RelNode child,
++      RelCollation collation,
++      RexNode offset,
++      RexNode fetch) {
++    this(cluster, traits, Collections.emptyList(),
++        child, collation, offset, fetch);
++  }
++
+   /**
+    * Creates a Sort by parsing serialized output.
+    */
+@@ -139,6 +167,10 @@ public abstract class Sort extends SingleRel {
+     return planner.getCostFactory().makeCost(rowCount, cpu, 0);
+   }
+ 
++  @Override public ImmutableList<RelHint> getHints() {
++    return hints;
++  }
++
+   @Override public List<RexNode> getChildExps() {
+     return fieldExps;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rel/hint/HintStrategies.java b/core/src/main/java/org/apache/calcite/rel/hint/HintStrategies.java
+index e44df6f2a..4dc225938 100644
+--- a/core/src/main/java/org/apache/calcite/rel/hint/HintStrategies.java
++++ b/core/src/main/java/org/apache/calcite/rel/hint/HintStrategies.java
+@@ -40,6 +40,11 @@ public abstract class HintStrategies {
+   public static final HintStrategy PROJECT =
+       new NodeTypeHintStrategy(NodeTypeHintStrategy.NodeType.PROJECT);
+ 
++  /** A hint strategy that indicates a hint can only be used to
++   * {@link org.apache.calcite.rel.core.Sort} nodes. */
++  public static final HintStrategy SORT =
++      new NodeTypeHintStrategy(NodeTypeHintStrategy.NodeType.SORT);
++
+   /** A hint strategy that indicates a hint can only be used to
+    * {@link org.apache.calcite.rel.core.Aggregate} nodes. */
+   public static final HintStrategy AGGREGATE =
+diff --git a/core/src/main/java/org/apache/calcite/rel/hint/NodeTypeHintStrategy.java b/core/src/main/java/org/apache/calcite/rel/hint/NodeTypeHintStrategy.java
+index e24d9ce85..daf95a72d 100644
+--- a/core/src/main/java/org/apache/calcite/rel/hint/NodeTypeHintStrategy.java
++++ b/core/src/main/java/org/apache/calcite/rel/hint/NodeTypeHintStrategy.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Aggregate;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.Project;
++import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.core.TableScan;
+ 
+ /**
+@@ -54,6 +55,11 @@ public class NodeTypeHintStrategy implements HintStrategy {
+      */
+     PROJECT(Project.class),
+ 
++    /**
++     * The hint would be propagated to the Sort nodes.
++     */
++    SORT(Sort.class),
++
+     /**
+      * The hint would be propagated to the Aggregate nodes.
+      */
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
+index a53a4605c..db61bec51 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
+@@ -25,16 +25,22 @@ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Sort;
++import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rex.RexNode;
+ 
++import java.util.Collections;
++import java.util.List;
++
+ /**
+  * Sub-class of {@link org.apache.calcite.rel.core.Sort} not
+  * targeted at any particular engine or calling convention.
+  */
+ public final class LogicalSort extends Sort {
++
+   private LogicalSort(RelOptCluster cluster, RelTraitSet traitSet,
+-      RelNode input, RelCollation collation, RexNode offset, RexNode fetch) {
+-    super(cluster, traitSet, input, collation, offset, fetch);
++      List<RelHint> hints, RelNode input, RelCollation collation,
++          RexNode offset, RexNode fetch) {
++    super(cluster, traitSet, hints, input, collation, offset, fetch);
+     assert traitSet.containsIfApplicable(Convention.NONE);
+   }
+ 
+@@ -63,15 +69,43 @@ public final class LogicalSort extends Sort {
+     return new LogicalSort(cluster, traitSet, input, collation, offset, fetch);
+   }
+ 
++
++  /**
++   * Creates a Sort.
++   *
++   * @param cluster   Cluster this relational expression belongs to
++   * @param traits    Traits
++   * @param child     input relational expression
++   * @param collation array of sort specifications
++   * @param offset    Expression for number of rows to discard before returning
++   *                  first row
++   * @param fetch     Expression for number of rows to fetch
++   */
++  public LogicalSort(
++      RelOptCluster cluster,
++      RelTraitSet traits,
++      RelNode child,
++      RelCollation collation,
++      RexNode offset,
++      RexNode fetch) {
++    this(cluster, traits, Collections.emptyList(),
++        child, collation, offset, fetch);
++  }
++
+   //~ Methods ----------------------------------------------------------------
+ 
+   @Override public Sort copy(RelTraitSet traitSet, RelNode newInput,
+       RelCollation newCollation, RexNode offset, RexNode fetch) {
+-    return new LogicalSort(getCluster(), traitSet, newInput, newCollation,
++    return new LogicalSort(getCluster(), traitSet, hints, newInput, newCollation,
+         offset, fetch);
+   }
+ 
+   @Override public RelNode accept(RelShuttle shuttle) {
+     return shuttle.visit(this);
+   }
++
++  @Override public RelNode withHints(List<RelHint> hintList) {
++    return new LogicalSort(getCluster(), traitSet, hintList,
++        input, collation, offset, fetch);
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
+index 28ada310b..21d4a7dee 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
+@@ -36,9 +36,11 @@ import org.apache.calcite.rel.RelVisitor;
+ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinInfo;
++import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.hint.HintStrategies;
+ import org.apache.calcite.rel.hint.HintStrategyTable;
++import org.apache.calcite.rel.hint.Hintable;
+ import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalJoin;
+@@ -68,6 +70,7 @@ import org.junit.jupiter.api.Test;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.function.UnaryOperator;
+@@ -125,6 +128,22 @@ public class SqlHintsConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  @Test public void testSortHints() {
++    final String sql = "select /*+ resource(mem='1024MB')*/"
++        + "ename, sal, deptno from emp order by deptno";
++    final RelNode rel = tester.convertSqlToRel(sql).rel;
++    final RelHint hint = RelHint.of(
++        Collections.emptyList(),
++        "RESOURCE",
++        new HashMap<String, String>() {{ put("MEM", "1024MB"); }});
++    HepProgram program = new HepProgramBuilder()
++        .build();
++    HepPlanner planner = new HepPlanner(program);
++    planner.setRoot(rel);
++    RelNode newRel = planner.findBestExp();
++    new ValidateHintVisitor(hint, Sort.class).go(newRel);
++  }
++
+   @Test public void testAggregateHints() {
+     final String sql = "select /*+ AGG_STRATEGY(TWO_PHASE), RESOURCE(mem='1024') */\n"
+         + "count(deptno), avg_sal from (\n"
+@@ -476,9 +495,9 @@ public class SqlHintsConverterTest extends SqlToRelTestBase {
+         int ordinal,
+         RelNode parent) {
+       if (clazz.isInstance(node)) {
+-        Join join = (Join) node;
+-        assertThat(join.getHints().size(), is(1));
+-        assertThat(join.getHints().get(0), is(expectedHint));
++        Hintable rel = (Hintable) node;
++        assertThat(rel.getHints().size(), is(1));
++        assertThat(rel.getHints().get(0), is(expectedHint));
+       }
+       super.visit(node, ordinal, parent);
+     }
+@@ -604,7 +623,8 @@ public class SqlHintsConverterTest extends SqlToRelTestBase {
+         .addHintStrategy("properties", HintStrategies.TABLE_SCAN)
+         .addHintStrategy(
+             "resource", HintStrategies.or(
+-            HintStrategies.PROJECT, HintStrategies.AGGREGATE))
++            HintStrategies.PROJECT, HintStrategies.AGGREGATE,
++                HintStrategies.SORT))
+         .addHintStrategy("AGG_STRATEGY", HintStrategies.AGGREGATE)
+         .addHintStrategy("use_hash_join",
+           HintStrategies.and(HintStrategies.JOIN,

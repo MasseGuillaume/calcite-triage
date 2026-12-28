@@ -1,0 +1,682 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
+index 0ca61be94..55375248e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdAllPredicates.java
+@@ -26,6 +26,7 @@ import org.apache.calcite.rel.core.Calc;
+ import org.apache.calcite.rel.core.Exchange;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.Join;
++import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.core.Sort;
+@@ -37,6 +38,7 @@ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
++import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexTableInputRef;
+ import org.apache.calcite.rex.RexTableInputRef.RelTableRef;
+ import org.apache.calcite.rex.RexUtil;
+@@ -52,6 +54,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import java.util.Collection;
+ import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+@@ -191,7 +194,8 @@ public class RelMdAllPredicates
+    * Add the Join condition to the list obtained from the input.
+    */
+   public @Nullable RelOptPredicateList getAllPredicates(Join join, RelMetadataQuery mq) {
+-    if (join.getJoinType().isOuterJoin()) {
++    final JoinRelType joinType = join.getJoinType();
++    if (joinType == JoinRelType.FULL) {
+       // We cannot map origin of this expression.
+       return null;
+     }
+@@ -200,7 +204,18 @@ public class RelMdAllPredicates
+     final RexNode pred = join.getCondition();
+ 
+     final Multimap<List<String>, RelTableRef> qualifiedNamesToRefs = HashMultimap.create();
+-    RelOptPredicateList newPreds = RelOptPredicateList.EMPTY;
++
++    // Left child's predicate.
++    RelOptPredicateList leftNewPreds = RelOptPredicateList.EMPTY;
++    // Right child's predicate.
++    RelOptPredicateList rightNewPreds = RelOptPredicateList.EMPTY;
++    // Join on's predicate.
++    RelOptPredicateList joinOnNewPreds = RelOptPredicateList.EMPTY;
++    // Left table's refs
++    final Set<RelTableRef> leftTableRefs = new HashSet<>();
++    // Right table's refs
++    final Set<RelTableRef> rightTableRefs = new HashSet<>();
++
+     for (RelNode input : join.getInputs()) {
+       final RelOptPredicateList inputPreds = mq.getAllPredicates(input);
+       if (inputPreds == null) {
+@@ -213,11 +228,12 @@ public class RelMdAllPredicates
+         return null;
+       }
+       if (input == join.getLeft()) {
++        leftTableRefs.addAll(tableRefs);
+         // Left input references remain unchanged
+         for (RelTableRef leftRef : tableRefs) {
+           qualifiedNamesToRefs.put(leftRef.getQualifiedName(), leftRef);
+         }
+-        newPreds = newPreds.union(rexBuilder, inputPreds);
++        leftNewPreds = leftNewPreds.union(rexBuilder, inputPreds);
+       } else {
+         // Right input references might need to be updated if there are table name
+         // clashes with left input
+@@ -229,15 +245,29 @@ public class RelMdAllPredicates
+           if (lRefs != null) {
+             shift = lRefs.size();
+           }
+-          currentTablesMapping.put(rightRef,
+-              RelTableRef.of(rightRef.getTable(), shift + rightRef.getEntityNumber()));
++          final RelTableRef newRightRef = RelTableRef.of(rightRef.getTable(),
++              shift + rightRef.getEntityNumber());
++          currentTablesMapping.put(rightRef, newRightRef);
++          rightTableRefs.add(newRightRef);
+         }
+-        final List<RexNode> updatedPreds =
++        final List<RexNode> updatedPullupPreds =
+             Util.transform(inputPreds.pulledUpPredicates,
+                 e -> RexUtil.swapTableReferences(rexBuilder, e,
+                     currentTablesMapping));
+-        newPreds = newPreds.union(rexBuilder,
+-            RelOptPredicateList.of(rexBuilder, updatedPreds));
++
++        final List<RexNode> updatedLeftPreds =
++            Util.transform(inputPreds.leftInferredPredicates,
++                e -> RexUtil.swapTableReferences(rexBuilder, e,
++                    currentTablesMapping));
++
++        final List<RexNode> updatedRightPreds =
++            Util.transform(inputPreds.rightInferredPredicates,
++                e -> RexUtil.swapTableReferences(rexBuilder, e,
++                    currentTablesMapping));
++
++        final RelOptPredicateList updateNewPreds = RelOptPredicateList.of(rexBuilder,
++            updatedPullupPreds, updatedLeftPreds, updatedRightPreds);
++        rightNewPreds = rightNewPreds.union(rexBuilder, updateNewPreds);
+       }
+     }
+ 
+@@ -272,7 +302,55 @@ public class RelMdAllPredicates
+     if (allExprs == null) {
+       return null;
+     }
+-    return newPreds.union(rexBuilder, RelOptPredicateList.of(rexBuilder, allExprs));
++
++    joinOnNewPreds = joinOnNewPreds.union(rexBuilder, RelOptPredicateList.of(rexBuilder, allExprs));
++    if (joinType == JoinRelType.LEFT) {
++      // Current join is left out join: left predicates could be pulled up, and right predicates
++      // and on predicates couldn't pull be pulled up.
++      ImmutableList<RexNode> joinOnPreds = wrapRefNullable(rexBuilder,
++          rightTableRefs, joinOnNewPreds.pulledUpPredicates);
++      ImmutableList<RexNode> rightAllPreds = ImmutableList.<RexNode>builder()
++          .addAll(joinOnPreds)
++          .addAll(rightNewPreds.pulledUpPredicates)
++          .build();
++      ImmutableList<RexNode> pullUpPreds = leftNewPreds.pulledUpPredicates;
++      return RelOptPredicateList.of(rexBuilder, pullUpPreds, ImmutableList.of(), rightAllPreds);
++    } else if (joinType == JoinRelType.RIGHT) {
++      // It's similar to left join.
++      // Current join is right out join: right predicates could be pulled up, and left predicates
++      // and on predicates couldn't pull be pulled up.
++      ImmutableList<RexNode> joinOnPreds = wrapRefNullable(rexBuilder,
++          leftTableRefs, joinOnNewPreds.pulledUpPredicates);
++      ImmutableList<RexNode> leftAllPreds = ImmutableList.<RexNode>builder()
++          .addAll(joinOnPreds)
++          .addAll(leftNewPreds.pulledUpPredicates)
++          .build();
++      ImmutableList<RexNode> pullUpPreds = rightNewPreds.pulledUpPredicates;
++      return RelOptPredicateList.of(rexBuilder, pullUpPreds, leftAllPreds, ImmutableList.of());
++    } else {
++      return RelOptPredicateList.EMPTY.union(rexBuilder, leftNewPreds)
++          .union(rexBuilder, rightNewPreds)
++          .union(rexBuilder, joinOnNewPreds);
++    }
++  }
++
++  /**
++   * Wrap input ref for nullable, which exists in nullable input of join.
++   */
++  private ImmutableList<RexNode> wrapRefNullable(RexBuilder rexBuilder,
++      Set<RelTableRef> nullableOriginTableRefs, List<RexNode> allExprs) {
++    final RexShuttle shuttle = new RexShuttle() {
++      @Override public RexNode visitTableInputRef(RexTableInputRef inputRef) {
++        final RelTableRef tableRef = inputRef.getTableRef();
++        if (nullableOriginTableRefs.contains(tableRef)) {
++          return RexTableInputRef.of(rexBuilder.getTypeFactory(),
++              tableRef, inputRef.getIndex(), inputRef.getType(), true);
++        } else {
++          return inputRef;
++        }
++      }
++    };
++    return ImmutableList.copyOf(shuttle.apply(allExprs));
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
+index e21fcb5f3..09ddd48fd 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdExpressionLineage.java
+@@ -31,6 +31,7 @@ import org.apache.calcite.rel.core.TableModify;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.core.Union;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexInputRef;
+@@ -185,6 +186,7 @@ public class RelMdExpressionLineage
+   public @Nullable Set<RexNode> getExpressionLineage(Join rel, RelMetadataQuery mq,
+       RexNode outputExpression) {
+     final RexBuilder rexBuilder = rel.getCluster().getRexBuilder();
++    final RelDataTypeFactory factory = rexBuilder.getTypeFactory();
+     final RelNode leftInput = rel.getLeft();
+     final RelNode rightInput = rel.getRight();
+     final int nLeftColumns = leftInput.getRowType().getFieldList().size();
+@@ -192,28 +194,17 @@ public class RelMdExpressionLineage
+     // Extract input fields referenced by expression
+     final ImmutableBitSet inputFieldsUsed = extractInputRefs(outputExpression);
+ 
+-    if (rel.getJoinType().isOuterJoin()) {
+-      // If we reference the inner side, we will bail out
+-      if (rel.getJoinType() == JoinRelType.LEFT) {
+-        ImmutableBitSet rightFields = ImmutableBitSet.range(
+-            nLeftColumns, rel.getRowType().getFieldCount());
+-        if (inputFieldsUsed.intersects(rightFields)) {
+-          // We cannot map origin of this expression.
+-          return null;
+-        }
+-      } else if (rel.getJoinType() == JoinRelType.RIGHT) {
+-        ImmutableBitSet leftFields = ImmutableBitSet.range(
+-            0, nLeftColumns);
+-        if (inputFieldsUsed.intersects(leftFields)) {
+-          // We cannot map origin of this expression.
+-          return null;
+-        }
+-      } else {
+-        // We cannot map origin of this expression.
++    final JoinRelType joinType = rel.getJoinType();
++    if (joinType.isOuterJoin()) {
++      if (joinType == JoinRelType.FULL) {
++        // We cannot map origin of this expression, if join's type is full join.
+         return null;
+       }
+     }
+ 
++    final boolean wrapLeftNullable = rel.getJoinType() == JoinRelType.RIGHT;
++    final boolean wrapRightNullable = rel.getJoinType() == JoinRelType.LEFT;
++
+     // Gather table references
+     final Set<RelTableRef> leftTableRefs = mq.getTableReferences(leftInput);
+     if (leftTableRefs == null) {
+@@ -251,8 +242,33 @@ public class RelMdExpressionLineage
+           // Bail out
+           return null;
+         }
++        final Set<RexNode> newExprs;
++        if (wrapLeftNullable) {
++          newExprs = new HashSet<>();
++          for (RexNode originalExpr : originalExprs) {
++            // Bail out
++            if (!(originalExpr instanceof RexTableInputRef)) {
++              return null;
++            }
++            // Rebuild a left's node for wrap_left_nullable
++            final RexTableInputRef expr = (RexTableInputRef) originalExpr;
++            newExprs.add(
++                RexTableInputRef.of(
++                    factory, RelTableRef.of(
++                    expr.getTableRef().getTable(), expr.getTableRef().getEntityNumber()),
++                expr.getIndex(), expr.getType(), true));
++          }
++        } else {
++          newExprs = originalExprs;
++        }
+         // Left input references remain unchanged
+-        mapping.put(RexInputRef.of(idx, rel.getRowType().getFieldList()), originalExprs);
++        final RexInputRef joinRef;
++        if (wrapLeftNullable) {
++          joinRef = RexTableInputRef.ofNullable(factory, idx, rel.getRowType());
++        } else {
++          joinRef = RexInputRef.of(idx, rel.getRowType());
++        }
++        mapping.put(joinRef, newExprs);
+       } else {
+         // Right input.
+         final RexInputRef inputRef = RexInputRef.of(idx - nLeftColumns,
+@@ -271,10 +287,22 @@ public class RelMdExpressionLineage
+             null,
+             ImmutableList.of());
+         final Set<RexNode> updatedExprs = ImmutableSet.copyOf(
+-            Util.transform(originalExprs, e ->
+-                RexUtil.swapTableReferences(rexBuilder, e,
+-                    currentTablesMapping)));
+-        mapping.put(RexInputRef.of(idx, fullRowType), updatedExprs);
++            Util.transform(originalExprs, e -> {
++              if (wrapRightNullable) {
++                return RexUtil.swapTableReferencesNullable(rexBuilder, e,
++                    currentTablesMapping);
++              } else {
++                return RexUtil.swapTableReferences(rexBuilder, e,
++                    currentTablesMapping);
++              }
++            }));
++        final RexInputRef joinRef;
++        if (wrapRightNullable) {
++          joinRef = RexTableInputRef.ofNullable(factory, idx, fullRowType);
++        } else {
++          joinRef = RexInputRef.of(idx, fullRowType);
++        }
++        mapping.put(joinRef, updatedExprs);
+       }
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexInputRef.java b/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
+index c67e82ee5..8aff46554 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexInputRef.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rex;
+ 
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.util.Pair;
+@@ -94,6 +95,15 @@ public class RexInputRef extends RexSlot {
+     return new RexInputRef(index, fields.get(index).getType());
+   }
+ 
++  /**
++   * It's same to {@link RexInputRef#of(int, RelDataType)}, but it makes nullable reference.
++   */
++  public static RexInputRef ofNullable(RelDataTypeFactory factory, int index, RelDataType rowType) {
++    final List<RelDataTypeField> fields = rowType.getFieldList();
++    final RelDataType type = fields.get(index).getType();
++    return new RexInputRef(index, factory.createTypeWithNullability(type, true));
++  }
++
+   /**
+    * Creates a reference to a given field in a list of fields.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexTableInputRef.java b/core/src/main/java/org/apache/calcite/rex/RexTableInputRef.java
+index a27c73273..9120a529b 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexTableInputRef.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexTableInputRef.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.rex;
+ 
+ import org.apache.calcite.plan.RelOptTable;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.sql.SqlKind;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -46,10 +47,22 @@ public class RexTableInputRef extends RexInputRef {
+ 
+   private final RelTableRef tableRef;
+ 
+-  private RexTableInputRef(RelTableRef tableRef, int index, RelDataType type) {
++  /**
++   * It's a tag, which ref is wrapped by out join. And it always emits nullable = true.
++   * Input ref will be true, if it exists in right's input of left-join
++   * or left's input of right-join are true
++   */
++  private final boolean forceNullable;
++
++  private RexTableInputRef(RelTableRef tableRef, int index, RelDataType type,
++      boolean forceNullable) {
+     super(index, type);
++    // Nullable of type should be true, because this input may emit nullable type,
++    // if this input ref is wrapped by left/right join.
++    assert !forceNullable || type.isNullable() : "Type should be nullable, if forced for nullable";
+     this.tableRef = tableRef;
+-    this.digest = tableRef.toString() + ".$" + index;
++    this.forceNullable = forceNullable;
++    this.digest = tableRef + ".$" + index + (forceNullable ? "(nullable)" : "");
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -58,7 +71,8 @@ public class RexTableInputRef extends RexInputRef {
+     return this == obj
+         || obj instanceof RexTableInputRef
+         && tableRef.equals(((RexTableInputRef) obj).tableRef)
+-        && index == ((RexTableInputRef) obj).index;
++        && index == ((RexTableInputRef) obj).index
++        && forceNullable == ((RexTableInputRef) obj).forceNullable;
+   }
+ 
+   @Override public int hashCode() {
+@@ -77,12 +91,28 @@ public class RexTableInputRef extends RexInputRef {
+     return tableRef.getEntityNumber();
+   }
+ 
++  public boolean getForceNullable() {
++    return forceNullable;
++  }
++
+   public static RexTableInputRef of(RelTableRef tableRef, int index, RelDataType type) {
+-    return new RexTableInputRef(tableRef, index, type);
++    return new RexTableInputRef(tableRef, index, type, false);
+   }
+ 
+   public static RexTableInputRef of(RelTableRef tableRef, RexInputRef ref) {
+-    return new RexTableInputRef(tableRef, ref.getIndex(), ref.getType());
++    return new RexTableInputRef(tableRef, ref.getIndex(), ref.getType(), false);
++  }
++
++  /**
++   * Make a {@link RexTableInputRef} with join's nullable, rebuild type's nullable info,
++   * if join's nullable is true.
++   */
++  public static RexTableInputRef of(RelDataTypeFactory factory, RelTableRef tableRef, int index,
++      RelDataType type, boolean forceNullable) {
++    if (forceNullable) {
++      type = factory.createTypeWithNullability(type, true);
++    }
++    return new RexTableInputRef(tableRef, index, type, forceNullable);
+   }
+ 
+   @Override public <R> R accept(RexVisitor<R> visitor) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index d5b4bc3cc..e06eec985 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -2251,6 +2251,17 @@ public class RexUtil {
+     return swapTableColumnReferences(rexBuilder, node, null, ec);
+   }
+ 
++  /**
++   * It's same to {@link RexUtil#swapTableReferences(RexBuilder, RexNode, Map)},
++   * but it works for nullable references.
++   * Given an expression, it will swap the table references contained in its
++   * {@link RexTableInputRef} using the contents in the map.
++   */
++  public static RexNode swapTableReferencesNullable(final RexBuilder rexBuilder,
++      final RexNode node, final Map<RelTableRef, RelTableRef> tableMapping) {
++    return swapTableColumnReferences(rexBuilder, node, tableMapping, null, true);
++  }
++
+   /**
+    * Given an expression, it will swap the table references contained in its
+    * {@link RexTableInputRef} using the contents in the first map, and then
+@@ -2260,16 +2271,24 @@ public class RexUtil {
+   public static RexNode swapTableColumnReferences(final RexBuilder rexBuilder,
+       final RexNode node, final @Nullable Map<RelTableRef, RelTableRef> tableMapping,
+       final @Nullable Map<RexTableInputRef, Set<RexTableInputRef>> ec) {
++    return swapTableColumnReferences(rexBuilder, node, tableMapping, ec, false);
++  }
++
++  public static RexNode swapTableColumnReferences(final RexBuilder rexBuilder,
++      final RexNode node, final @Nullable Map<RelTableRef, RelTableRef> tableMapping,
++      final @Nullable Map<RexTableInputRef, Set<RexTableInputRef>> ec, boolean forceNullable) {
++    RelDataTypeFactory factory = rexBuilder.getTypeFactory();
+     RexShuttle visitor =
+         new RexShuttle() {
+           @Override public RexNode visitTableInputRef(RexTableInputRef inputRef) {
+             if (tableMapping != null) {
+               RexTableInputRef inputRefFinal = inputRef;
+-              inputRef = RexTableInputRef.of(
++              inputRef = RexTableInputRef.of(factory,
+                   requireNonNull(tableMapping.get(inputRef.getTableRef()),
+                       () -> "tableMapping.get(...) for " + inputRefFinal.getTableRef()),
+                   inputRef.getIndex(),
+-                  inputRef.getType());
++                  inputRef.getType(),
++                  forceNullable || inputRef.getForceNullable());
+             }
+             if (ec != null) {
+               Set<RexTableInputRef> s = ec.get(inputRef);
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 247cf870c..3d576c27b 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -132,6 +132,7 @@ import static org.apache.calcite.test.Matchers.sortsAs;
+ import static org.apache.calcite.test.Matchers.within;
+ 
+ import static org.hamcrest.CoreMatchers.anyOf;
++import static org.hamcrest.CoreMatchers.containsString;
+ import static org.hamcrest.CoreMatchers.endsWith;
+ import static org.hamcrest.CoreMatchers.equalTo;
+ import static org.hamcrest.CoreMatchers.instanceOf;
+@@ -176,6 +177,9 @@ public class RelMetadataTest {
+   private static final List<String> EMP_QNAME =
+       ImmutableList.of("CATALOG", "SALES", "EMP");
+ 
++  private static final List<String> DEPT_QNAME =
++      ImmutableList.of("CATALOG", "SALES", "DEPT");
++
+   /** Ensures that tests that use a lot of memory do not run at the same
+    * time. */
+   private static final ReentrantLock LOCK = new ReentrantLock();
+@@ -2394,9 +2398,9 @@ public class RelMetadataTest {
+         not(((RexTableInputRef) r2.iterator().next()).getIdentifier()));
+   }
+ 
+-  @Test void testExpressionLineageOuterJoin() {
+-    // lineage cannot be determined
+-    final RelNode rel = sql("select name as dname from emp left outer join dept"
++  @Test void testExpressionLineageFullOuterJoin() {
++    // lineage of full join cannot be determined
++    final RelNode rel = sql("select name as dname from emp full outer join dept"
+         + " on emp.deptno = dept.deptno").toRel();
+     final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+ 
+@@ -2405,6 +2409,78 @@ public class RelMetadataTest {
+     assertNull(r);
+   }
+ 
++  @Test void testExpressionLineageLeftOuterJoin() {
++    // support to analyze for out join.
++    final RelNode rel = sql("select emp.sal as e_sal, dept.name as d_name\n"
++        + "from emp left outer join dept\n"
++        + "on emp.deptno = dept.deptno").toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelNode empTableRel = sql("select * from emp").toRel();
++    final RelNode depTableRel = sql("select * from dept").toRel();
++
++    // check left's input of left-join (emp's field)
++    final RexNode empRef = RexInputRef.of(0, rel.getRowType().getFieldList());
++    final Set<RexNode> empNode = mq.getExpressionLineage(rel, empRef);
++    assertThat(empNode.size(), is(1));
++    final RexNode empTargetNode = empNode.iterator().next();
++    assertThat(((RexTableInputRef) empTargetNode).getForceNullable(), is(false));
++    assertThat(empTargetNode.toString(), startsWith(EMP_QNAME.toString()));
++    assertThat(
++        empTargetNode.toString(),
++        endsWith(
++            RexInputRef.of(
++        5, empTableRel.getRowType()).toString()));
++
++    // check right's input of left-join (dept's field)
++    final RexNode deptRef = RexInputRef.of(1, rel.getRowType().getFieldList());
++    final Set<RexNode> deptNode = mq.getExpressionLineage(rel, deptRef);
++    assertThat(deptNode.size(), is(1));
++    final RexNode deptTargetNode = deptNode.iterator().next();
++    assertThat(((RexTableInputRef) deptTargetNode).getForceNullable(), is(true));
++    assertThat(deptTargetNode.toString(), startsWith(DEPT_QNAME.toString()));
++    assertThat(
++        deptTargetNode.toString(),
++        containsString(
++            RexInputRef.ofNullable(
++        rel.getCluster().getTypeFactory(), 1, depTableRel.getRowType()).toString()));
++  }
++
++  @Test void testExpressionLineageRightOuterJoin() {
++    // support to analyze for out join
++    final RelNode rel = sql("select dept.name as d_name, emp.sal as e_sal\n"
++        + "from dept right outer join emp\n"
++        + "on emp.deptno = dept.deptno").toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelNode empTableRel = sql("select * from emp").toRel();
++    final RelNode depTableRel = sql("select * from dept").toRel();
++
++    // check right's input of right-join (emp's field)
++    final RexNode empRef = RexInputRef.of(1, rel.getRowType().getFieldList());
++    final Set<RexNode> empNode = mq.getExpressionLineage(rel, empRef);
++    assertThat(empNode.size(), is(1));
++    final RexNode empTargetNode = empNode.iterator().next();
++    assertThat(((RexTableInputRef) empTargetNode).getForceNullable(), is(false));
++    assertThat(empTargetNode.toString(), startsWith(EMP_QNAME.toString()));
++    assertThat(
++        empTargetNode.toString(),
++        endsWith(
++            RexInputRef.of(
++        5, empTableRel.getRowType()).toString()));
++
++    // check left's input of right-join (dept's field)
++    final RexNode deptRef = RexInputRef.of(0, rel.getRowType().getFieldList());
++    final Set<RexNode> deptNode = mq.getExpressionLineage(rel, deptRef);
++    assertThat(deptNode.size(), is(1));
++    final RexNode deptTargetNode = deptNode.iterator().next();
++    assertThat(((RexTableInputRef) deptTargetNode).getForceNullable(), is(true));
++    assertThat(deptTargetNode.toString(), startsWith(DEPT_QNAME.toString()));
++    assertThat(
++        deptTargetNode.toString(),
++        containsString(
++            RexInputRef.ofNullable(
++        rel.getCluster().getTypeFactory(), 1, depTableRel.getRowType()).toString()));
++  }
++
+   @Test void testExpressionLineageFilter() {
+     // ename is column 1 in catalog.sales.emp
+     final RelNode rel = sql("select ename from emp where deptno = 10").toRel();
+@@ -2690,6 +2766,130 @@ public class RelMetadataTest {
+             + "[CATALOG, SALES, EMP].#2, [CATALOG, SALES, EMP].#3]"));
+   }
+ 
++  @Test void testAllPredicatesAndTablesLeftJoin() {
++    final String sql = "select empno, dept.deptno\n"
++        + "from (select deptno from dept where deptno > 1) dept\n"
++        + "left join (select * from emp where emp.deptno < 1001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 1002\n"
++        + "where empno > 2";
++    final RelNode rel = sql(sql).toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelOptPredicateList allPredicates = mq.getAllPredicates(rel);
++    assertThat(allPredicates.pulledUpPredicates,
++        sortsAs("[>([CATALOG, SALES, DEPT].#0.$0, 1), "
++            + ">([CATALOG, SALES, EMP].#0.$0(nullable), 2)]"));
++    assertThat(allPredicates.rightInferredPredicates,
++        sortsAs("[<([CATALOG, SALES, EMP].#0.$7, 1001), "
++            + "AND(=([CATALOG, SALES, EMP].#0.$7(nullable), [CATALOG, SALES, DEPT].#0.$0), "
++            + "<([CATALOG, SALES, EMP].#0.$7(nullable), 1002))]"));
++    final Set<RelTableRef> tableReferences =
++        Sets.newTreeSet(mq.getTableReferences(rel));
++    assertThat(tableReferences.toString(),
++        equalTo("[[CATALOG, SALES, DEPT].#0, [CATALOG, SALES, EMP].#0]"));
++  }
++
++  @Test void testAllPredicatesAndTablesMoreLeftJoin() {
++    final String sql = "select a.empno as empno_1, a.deptno as deptno_1, "
++        + "b.empno as empno_2, b.deptno as deptno_2\n"
++        + "from (\n"
++        + "select emp.empno as empno, emp.deptno as deptno\n"
++        + "from (select deptno from dept where deptno > 1) dept\n"
++        + "left join\n"
++        + "(select * from emp where emp.deptno < 1001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 1002\n"
++        + "where empno > 2\n"
++        + ") a\n"
++        + "left join\n"
++        + "(select emp.empno as empno, emp.deptno as deptno\n"
++        + "from (select deptno from dept where deptno > 11) dept\n"
++        + "left join\n"
++        + "(select * from emp where emp.deptno < 11001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 11002\n"
++        + "where empno > 22\n"
++        + ") b\n"
++        + "on a.empno = b.empno and a.empno > 1222\n"
++        + "where a.empno > 222";
++    final RelNode rel = sql(sql).toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelOptPredicateList allPredicates = mq.getAllPredicates(rel);
++    assertThat(allPredicates.pulledUpPredicates,
++        sortsAs("[>([CATALOG, SALES, DEPT].#0.$0, 1), "
++            + ">([CATALOG, SALES, EMP].#0.$0(nullable), 2), "
++            + ">([CATALOG, SALES, EMP].#0.$0(nullable), 222)]"));
++    assertThat(allPredicates.rightInferredPredicates,
++        sortsAs("[>([CATALOG, SALES, DEPT].#1.$0, 11), "
++            + ">([CATALOG, SALES, EMP].#1.$0(nullable), 22), "
++            + "AND(=([CATALOG, SALES, EMP].#0.$0(nullable), [CATALOG, SALES, EMP].#1.$0(nullable)), "
++            + ">([CATALOG, SALES, EMP].#0.$0(nullable), 1222))]"));
++    final Set<RelTableRef> tableReferences =
++        Sets.newTreeSet(mq.getTableReferences(rel));
++    assertThat(tableReferences.toString(),
++        equalTo("[[CATALOG, SALES, DEPT].#0, [CATALOG, SALES, DEPT].#1, "
++            + "[CATALOG, SALES, EMP].#0, [CATALOG, SALES, EMP].#1]"));
++  }
++
++  @Test void testAllPredicatesAndTablesLeftInnerJoin() {
++    final String sql = "select a.empno as empno_1, a.deptno as deptno_1, "
++        + "b.empno as empno_2, b.deptno as deptno_2\n"
++        + "from (\n"
++        + "select emp.empno as empno, emp.deptno as deptno\n"
++        + "from (select deptno from dept where deptno > 1) dept\n"
++        + "inner join\n"
++        + "(select * from emp where emp.deptno < 1001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 1002\n"
++        + "where empno > 2\n"
++        + ") a\n"
++        + "left join\n"
++        + "(select emp.empno as empno, emp.deptno as deptno\n"
++        + "from (select deptno from dept where deptno > 11) dept\n"
++        + "left join\n"
++        + "(select * from emp where emp.deptno < 11001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 11002\n"
++        + "where empno > 22\n"
++        + ") b\n"
++        + "on a.empno = b.empno and a.empno > 1222\n"
++        + "where a.empno > 222";
++    final RelNode rel = sql(sql).toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelOptPredicateList allPredicates = mq.getAllPredicates(rel);
++    assertThat(allPredicates.pulledUpPredicates,
++        sortsAs("[<([CATALOG, SALES, EMP].#0.$7, 1001), >([CATALOG, SALES, DEPT].#0.$0, 1), "
++            + ">([CATALOG, SALES, EMP].#0.$0, 2), >([CATALOG, SALES, EMP].#0.$0, 222), "
++            + "AND(=([CATALOG, SALES, EMP].#0.$7, [CATALOG, SALES, DEPT].#0.$0), "
++            + "<([CATALOG, SALES, EMP].#0.$7, 1002))]"));
++    assertThat(allPredicates.rightInferredPredicates,
++        sortsAs("[>([CATALOG, SALES, DEPT].#1.$0, 11), "
++            + ">([CATALOG, SALES, EMP].#1.$0(nullable), 22), "
++            + "AND(=([CATALOG, SALES, EMP].#0.$0, [CATALOG, SALES, EMP].#1.$0(nullable)), "
++            + ">([CATALOG, SALES, EMP].#0.$0, 1222))]"));
++    final Set<RelTableRef> tableReferences =
++        Sets.newTreeSet(mq.getTableReferences(rel));
++    assertThat(tableReferences.toString(),
++        equalTo("[[CATALOG, SALES, DEPT].#0, [CATALOG, SALES, DEPT].#1, "
++            + "[CATALOG, SALES, EMP].#0, [CATALOG, SALES, EMP].#1]"));
++  }
++
++  @Test void testAllPredicatesAndTablesRightJoin() {
++    final String sql = "select empno, dept.deptno as d_deptno, emp.deptno as e_deptno\n"
++        + "from (select deptno from dept where deptno > 1) dept\n"
++        + "right join (select * from emp where emp.deptno < 1001) emp\n"
++        + "on emp.deptno = dept.deptno and emp.deptno < 1002\n"
++        + "where empno > 2";
++    final RelNode rel = sql(sql).toRel();
++    final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
++    final RelOptPredicateList allPredicates = mq.getAllPredicates(rel);
++    assertThat(allPredicates.pulledUpPredicates,
++        sortsAs("[<([CATALOG, SALES, EMP].#0.$7, 1001), >([CATALOG, SALES, EMP].#0.$0, 2)]"));
++    assertThat(allPredicates.leftInferredPredicates,
++        sortsAs("[>([CATALOG, SALES, DEPT].#0.$0, 1), "
++            + "AND(=([CATALOG, SALES, EMP].#0.$7, [CATALOG, SALES, DEPT].#0.$0(nullable)), "
++            + "<([CATALOG, SALES, EMP].#0.$7, 1002))]"));
++    final Set<RelTableRef> tableReferences =
++        Sets.newTreeSet(mq.getTableReferences(rel));
++    assertThat(tableReferences.toString(),
++        equalTo("[[CATALOG, SALES, DEPT].#0, [CATALOG, SALES, EMP].#0]"));
++  }
++
+   @Test void testAllPredicatesAndTablesCalc() {
+     final String sql = "select empno as a, sal as b from emp where empno > 5";
+     final RelNode relNode = sql(sql).toRel();

@@ -1,0 +1,2517 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+index 4794b4a81..f7f27dfe2 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+@@ -188,6 +188,9 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
+    */
+   @Override public @Nullable Pair<RelTraitSet, List<RelTraitSet>> passThroughTraits(
+       final RelTraitSet required) {
++    if (!(required.getConvention() instanceof EnumerableConvention)) {
++      return null;
++    }
+     // Required collation keys can be subset or superset of merge join keys.
+     RelCollation collation = getCollation(required);
+     int leftInputFieldCount = left.getRowType().getFieldCount();
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+index d195c15f8..359d4d661 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+@@ -178,7 +178,11 @@ public enum CalciteConnectionProperty implements ConnectionProperty {
+   LENIENT_OPERATOR_LOOKUP("lenientOperatorLookup", Type.BOOLEAN, false, false),
+ 
+   /** Whether to enable top-down optimization in Volcano planner. */
+-  TOPDOWN_OPT("topDownOpt", Type.BOOLEAN, CalciteSystemProperty.TOPDOWN_OPT.value(), false);
++  TOPDOWN_OPT("topDownOpt", Type.BOOLEAN, CalciteSystemProperty.TOPDOWN_OPT.value(), false),
++
++  /** Whether to enable top-down optimization in Volcano planner. */
++  AGGRESSIVE_PRUNING("aggressivePruning",
++      Type.BOOLEAN, CalciteSystemProperty.AGGRESSIVE_PRUNING.value(), false);
+ 
+   private final String camelName;
+   private final Type type;
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+index fd7e90a1e..fcd12a7b1 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+@@ -132,6 +132,13 @@ public final class CalciteSystemProperty<T> {
+   public static final CalciteSystemProperty<Boolean> TOPDOWN_OPT =
+       booleanProperty("calcite.planner.topdown.opt", false);
+ 
++  /**
++   * Whether to enable aggresive logical pruning top-down optimization.
++   * This config can be overridden by {@link CalciteConnectionProperty#AGGRESSIVE_PRUNING}.
++   */
++  public static final CalciteSystemProperty<Boolean> AGGRESSIVE_PRUNING =
++      booleanProperty("calcite.planner.pruning.aggressively", true);
++
+   /**
+    * Whether to run integration tests.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleDriver.java b/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleDriver.java
+index ed6a379ff..ca74be326 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleDriver.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleDriver.java
+@@ -16,7 +16,6 @@
+  */
+ package org.apache.calcite.plan.volcano;
+ 
+-import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.util.trace.CalciteTrace;
+ 
+ import org.slf4j.Logger;
+@@ -72,10 +71,7 @@ class IterativeRuleDriver implements RuleDriver {
+ 
+   }
+ 
+-  @Override public void onProduce(RelNode rel, RelSubset subset) {
+-  }
+-
+-  @Override public void onSetMerged(RelSet set) {
++  @Override public void onSetMerged(RelSet dest, RelSet src) {
+   }
+ 
+   @Override public void clear() {
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleQueue.java
+index 1f4ee28eb..f4171ee23 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/IterativeRuleQueue.java
+@@ -62,13 +62,8 @@ class IterativeRuleQueue extends RuleQueue {
+   /**
+    * Clear internal data structure for this rule queue.
+    */
+-  @Override public boolean clear() {
+-    boolean empty = true;
+-    if (!matchList.queue.isEmpty() || !matchList.preQueue.isEmpty()) {
+-      empty = false;
+-    }
++  @Override public void clear() {
+     matchList.clear();
+-    return !empty;
+   }
+ 
+   /**
+@@ -100,7 +95,7 @@ class IterativeRuleQueue extends RuleQueue {
+    * obsolete set or has been pruned.
+    *
+    */
+-  public @Nullable VolcanoRuleMatch popMatch() {
++  @Override public @Nullable VolcanoRuleMatch popMatch() {
+     dumpPlannerState();
+ 
+     VolcanoRuleMatch match;
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java b/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
+index 7142a68d5..b56fd4f13 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RelSet.java
+@@ -77,11 +77,6 @@ class RelSet {
+   @MonotonicNonNull RelSet equivalentSet;
+   @MonotonicNonNull RelNode rel;
+ 
+-  /**
+-   * Exploring state of current RelSet.
+-   */
+-  @Nullable ExploringState exploringState;
+-
+   /**
+    * Records conversions / enforcements that have happened on the
+    * pair of derived and required traitset.
+@@ -462,22 +457,19 @@ class RelSet {
+     }
+   }
+ 
+-  //~ Inner Classes ----------------------------------------------------------
++  private int checkedOrdinal = 0;
++  boolean checkTransitive(VolcanoPlanner planner) {
++    if (checkedOrdinal < 0) {
++      return false;
++    }
+ 
+-  /**
+-   * An enum representing exploring state of current RelSet.
+-   */
+-  enum ExploringState {
+-    /**
+-     * The RelSet is exploring.
+-     * It means all possible rule matches are scheduled, but not fully applied.
+-     * This RelSet will refuse to explore again, but cannot provide a valid LB.
+-     */
+-    EXPLORING,
+-
+-    /**
+-     * The RelSet is fully explored and is able to provide a valid LB.
+-     */
+-    EXPLORED
++    for (; checkedOrdinal < rels.size(); ++ checkedOrdinal) {
++      RelNode node = rels.get(checkedOrdinal);
++      if (planner.nonRootOperandsContainsClass(node.getClass())) {
++        checkedOrdinal = -1;
++        return false;
++      }
++    }
++    return true;
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java b/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
+index 8e4a75e8e..cb06f9b33 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RelSubset.java
+@@ -489,7 +489,7 @@ public class RelSubset extends AbstractRelNode {
+   }
+ 
+   boolean resetTaskState() {
+-    boolean optimized = taskState != null;
++    boolean optimized = taskState == OptimizeState.COMPLETED;
+     taskState = null;
+     upperBound = bestCost;
+     return optimized;
+@@ -508,20 +508,11 @@ public class RelSubset extends AbstractRelNode {
+     return ((PhysicalNode) rel).passThrough(this.getTraitSet());
+   }
+ 
+-  boolean isExplored() {
+-    return set.exploringState == RelSet.ExploringState.EXPLORED;
+-  }
+-
+-  boolean explore() {
+-    if (set.exploringState != null) {
+-      return false;
++  public boolean derivedBy(PhysicalNode mExpr) {
++    if (passThroughCache == null) {
++      passThroughCache = Sets.newIdentityHashSet();
+     }
+-    set.exploringState = RelSet.ExploringState.EXPLORING;
+-    return true;
+-  }
+-
+-  void setExplored() {
+-    set.exploringState = RelSet.ExploringState.EXPLORED;
++    return passThroughCache.add(mExpr);
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleDriver.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleDriver.java
+index 48c8d256d..f0c0d62dc 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RuleDriver.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleDriver.java
+@@ -16,8 +16,6 @@
+  */
+ package org.apache.calcite.plan.volcano;
+ 
+-import org.apache.calcite.rel.RelNode;
+-
+ /**
+  * A rule driver applies rules with designed algorithms.
+  */
+@@ -33,20 +31,13 @@ interface RuleDriver {
+    */
+   void drive();
+ 
+-  /**
+-   * Callback when new RelNodes are added into RelSet.
+-   *
+-   * @param rel the new RelNode
+-   * @param subset subset to add
+-   */
+-  void onProduce(RelNode rel, RelSubset subset);
+-
+   /**
+    * Callback when RelSets are merged.
+    *
+-   * @param set the merged result set
++   * @param dest the merged result set
++   * @param src the merged source set
+    */
+-  void onSetMerged(RelSet set);
++  void onSetMerged(RelSet dest, RelSet src);
+ 
+   /**
+    * Clears this RuleDriver.
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+index c608e6966..c83dc20ee 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+@@ -20,6 +20,8 @@ import org.apache.calcite.plan.RelOptRuleOperand;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.util.Util;
+ 
++import org.checkerframework.checker.nullness.qual.Nullable;
++
+ import java.util.ArrayDeque;
+ import java.util.Deque;
+ 
+@@ -42,12 +44,22 @@ public abstract class RuleQueue {
+    */
+   public abstract void addMatch(VolcanoRuleMatch match);
+ 
++  /**
++   * Removes the rule match from the head of match list, and returns it.
++   *
++   * <p>Returns {@code null} if there are no more matches.</p>
++   *
++   * <p>Note that the VolcanoPlanner may still decide to reject rule matches
++   * which have become invalid, say if one of their operands belongs to an
++   * obsolete set or has been pruned.
++   */
++  public @Nullable abstract VolcanoRuleMatch popMatch();
++
+   /**
+    * clear this rule queue.
+    * The return value indicates whether the rule queue was empty before clear.
+-   * @return true if the rule queue was not empty
+    */
+-  public abstract boolean clear();
++  public abstract void clear();
+ 
+ 
+   /** Returns whether to skip a match. This happens if any of the
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
+index 35a1ca2f7..e67533bcb 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleDriver.java
+@@ -16,13 +16,14 @@
+  */
+ package org.apache.calcite.plan.volcano;
+ 
++import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.plan.DeriveMode;
++import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptCost;
++import org.apache.calcite.plan.RelOptRuleOperand;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.PhysicalNode;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.convert.ConverterRule;
+-import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.trace.CalciteTrace;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -34,7 +35,6 @@ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Set;
+ import java.util.Stack;
+-import java.util.function.Predicate;
+ 
+ import static java.util.Objects.requireNonNull;
+ 
+@@ -60,16 +60,9 @@ class TopDownRuleDriver implements RuleDriver {
+   private final TopDownRuleQueue ruleQueue;
+ 
+   /**
+-   * All tasks waiting for execution.
++   * A scheduler to schedule tasks.
+    */
+-  private final Stack<Task> tasks = new Stack<>(); // TODO: replace with Deque
+-
+-  /**
+-   * A task that is currently applying and may generate new RelNode.
+-   * It provides a callback to schedule tasks for new RelNodes that
+-   * are registered during task performing.
+-   */
+-  private @Nullable GeneratorTask applying = null;
++  private final TaskScheduler scheduler;
+ 
+   /**
+    * RelNodes that are generated by {@link org.apache.calcite.rel.PhysicalNode#passThrough}
+@@ -78,11 +71,19 @@ class TopDownRuleDriver implements RuleDriver {
+    */
+   private final Set<RelNode> passThroughCache = new HashSet<>();
+ 
++  /**
++   * Whether to apply logical pruning in an eager mode.
++   */
++  private final boolean aggressivePruning;
++
+   //~ Constructors -----------------------------------------------------------
+ 
+-  TopDownRuleDriver(VolcanoPlanner planner) {
++  TopDownRuleDriver(VolcanoPlanner planner, Boolean aggressivePruning) {
+     this.planner = planner;
+-    ruleQueue = new TopDownRuleQueue(planner);
++    this.aggressivePruning = aggressivePruning;
++
++    this.scheduler = new SimpleTaskScheduler();
++    this.ruleQueue = new TopDownRuleQueue(planner);
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -91,10 +92,9 @@ class TopDownRuleDriver implements RuleDriver {
+     TaskDescriptor description = new TaskDescriptor();
+ 
+     // Starting from the root's OptimizeGroup task.
+-    tasks.push(
++    scheduler.schedule(
+         new OptimizeGroup(
+-            requireNonNull(planner.root, "planner.root"),
+-            planner.infCost));
++        requireNonNull(planner.root, "planner.root"), planner.infCost));
+ 
+     // Ensure materialized view roots get explored.
+     // Note that implementation rules or enforcement rules are not applied
+@@ -102,12 +102,7 @@ class TopDownRuleDriver implements RuleDriver {
+     exploreMaterializationRoots();
+ 
+     try {
+-      // Iterates until the root is fully optimized.
+-      while (!tasks.isEmpty()) {
+-        Task task = tasks.pop();
+-        description.log(task);
+-        task.perform();
+-      }
++      scheduler.drive(description);
+     } catch (VolcanoTimeoutException ex) {
+       LOGGER.warn("Volcano planning times out, cancels the subsequent optimization.");
+     }
+@@ -120,11 +115,11 @@ class TopDownRuleDriver implements RuleDriver {
+       if (rootSet == root.set) {
+         continue;
+       }
+-      for (RelNode rel : extraRoot.set.rels) {
+-        if (planner.isLogical(rel)) {
+-          tasks.push(new OptimizeMExpr(rel, extraRoot, true));
+-        }
++      if (rootSet != extraRoot.set) {
++        extraRoot = requireNonNull(
++            rootSet.getSubset(extraRoot.getTraitSet()), "extraRoot");
+       }
++      scheduler.schedule(new ExploreGroupExpressions(extraRoot));
+     }
+   }
+ 
+@@ -134,119 +129,44 @@ class TopDownRuleDriver implements RuleDriver {
+ 
+   @Override public void clear() {
+     ruleQueue.clear();
+-    tasks.clear();
++    scheduler.clear();
+     passThroughCache.clear();
+-    applying = null;
+   }
+ 
+-  /** Procedure. */
+-  private interface Procedure {
+-    void exec();
+-  }
++  @Override public void onSetMerged(RelSet dest, RelSet src) {
++    ruleQueue.onSetMerged(dest, src);
+ 
+-  private void applyGenerator(@Nullable GeneratorTask task, Procedure proc) {
+-    GeneratorTask applying = this.applying;
+-    this.applying = task;
+-    try {
+-      proc.exec();
+-    } finally {
+-      this.applying = applying;
+-    }
+-  }
+-
+-  @Override public void onSetMerged(RelSet set) {
+     // When RelSets get merged, an optimized group may get extra opportunities.
+-    // Clear the OPTIMIZED state for the RelSubsets and all their ancestors,
++    // Clear the OPTIMIZED state for the RelSubsets and all theirs ancestors
+     // so that they will be optimized again.
+-    applyGenerator(null, () -> clearProcessed(set));
++    // This should be rare because set merging typically happened
++    // during exploration, when groups are usually not optimized.
++    clearProcessed(dest);
+   }
+ 
+   private void clearProcessed(RelSet set) {
+-    boolean explored = set.exploringState != null;
+-    set.exploringState = null;
+-
+     for (RelSubset subset : set.subsets) {
+-      if (subset.resetTaskState() || explored) {
++      if (subset.resetTaskState()) {
++        if (isDefaultTraits(subset)) {
++          ruleQueue.recover(set);
++        }
+         Collection<RelNode> parentRels = subset.getParentRels();
+         for (RelNode parentRel : parentRels) {
+           RelSet parentRelSet =
+               requireNonNull(planner.getSet(parentRel), () -> "no set found for " + parentRel);
+           clearProcessed(parentRelSet);
+         }
+-        if (subset == planner.root) {
+-          tasks.push(new OptimizeGroup(subset, planner.infCost));
+-        }
+       }
+     }
+   }
+ 
+-  // A callback invoked when a RelNode is going to be added into a RelSubset,
+-  // either by Register or Reregister. The task driver should schedule tasks
+-  // for the new nodes.
+-  @Override public void onProduce(RelNode node, RelSubset subset) {
+-
+-    // If the RelNode is added to another RelSubset, just ignore it.
+-    // It should be scheduled in the later OptimizeGroup task.
+-    if (applying == null || subset.set
+-        != VolcanoPlanner.equivRoot(applying.group().set)) {
+-      return;
+-    }
+-
+-    // Extra callback from each task.
+-    if (!requireNonNull(applying, "applying").onProduce(node)) {
+-      return;
+-    }
+-
+-    if (!planner.isLogical(node)) {
+-      // For a physical node, schedule tasks to optimize its inputs.
+-      // The upper bound depends on all optimizing RelSubsets that this RelNode belongs to.
+-      // If there are optimizing subsets that come from the same RelSet,
+-      // invoke the passThrough method to generate a candidate for that Subset.
+-      RelSubset optimizingGroup = null;
+-      boolean canPassThrough = node instanceof PhysicalNode
+-          && !passThroughCache.contains(node);
+-      if (!canPassThrough && subset.taskState != null) {
+-        optimizingGroup = subset;
+-      } else {
+-        RelOptCost upperBound = planner.zeroCost;
+-        RelSet set = subset.getSet();
+-        List<RelSubset> subsetsToPassThrough = new ArrayList<>();
+-        for (RelSubset otherSubset : set.subsets) {
+-          if (!otherSubset.isRequired() || otherSubset != planner.root
+-              && otherSubset.taskState != RelSubset.OptimizeState.OPTIMIZING) {
+-            continue;
+-          }
+-          if (node.getTraitSet().satisfies(otherSubset.getTraitSet())) {
+-            if (upperBound.isLt(otherSubset.upperBound)) {
+-              upperBound = otherSubset.upperBound;
+-              optimizingGroup = otherSubset;
+-            }
+-          } else if (canPassThrough) {
+-            subsetsToPassThrough.add(otherSubset);
+-          }
+-        }
+-        for (RelSubset otherSubset : subsetsToPassThrough) {
+-          Task task = getOptimizeInputTask(node, otherSubset);
+-          if (task != null) {
+-            tasks.push(task);
+-          }
+-        }
+-      }
+-      if (optimizingGroup == null) {
+-        return;
+-      }
+-      Task task = getOptimizeInputTask(node, optimizingGroup);
+-      if (task != null) {
+-        tasks.push(task);
+-      }
+-    } else {
+-      boolean optimizing = subset.set.subsets.stream()
+-          .anyMatch(s -> s.taskState == RelSubset.OptimizeState.OPTIMIZING);
+-      GeneratorTask applying = requireNonNull(this.applying, "this.applying");
+-      tasks.push(
+-          new OptimizeMExpr(node, applying.group(),
+-              applying.exploring() && !optimizing));
+-    }
++  /**
++   * Returns whether the input RelNode is has the default TraitSet
++   * except Convention. It assumes they have the same traitDefs order.
++   */
++  private boolean isDefaultTraits(RelNode rel) {
++    return rel.getCluster().traitSet()
++        .equalsSansConvention(rel.getTraitSet());
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+@@ -264,7 +184,7 @@ class TopDownRuleDriver implements RuleDriver {
+    */
+   private static class TaskDescriptor {
+     private boolean first = true;
+-    private StringBuilder builder = new StringBuilder();
++    private final StringBuilder builder = new StringBuilder();
+ 
+     void log(Task task) {
+       if (!LOGGER.isDebugEnabled()) {
+@@ -293,22 +213,15 @@ class TopDownRuleDriver implements RuleDriver {
+     }
+   }
+ 
+-  /** Task for generator. */
+-  private interface GeneratorTask extends Task {
+-    RelSubset group();
+-    boolean exploring();
+-    default boolean onProduce(RelNode node) {
+-      return true;
+-    }
+-  }
+-
+   /**
+-   * Optimizes a RelSubset.
+-   * It schedules optimization tasks for RelNodes in the RelSet.
++   * Optimize a RelSubset.
++   *
++   * This task is actually a wrapper of OptimizeGroupExpressions
++   * for validating and ensuring default subset is optimized first.
+    */
+   private class OptimizeGroup implements Task {
+     private final RelSubset group;
+-    private RelOptCost upperBound;
++    private final RelOptCost upperBound;
+ 
+     OptimizeGroup(RelSubset group, RelOptCost upperBound) {
+       this.group = group;
+@@ -316,663 +229,794 @@ class TopDownRuleDriver implements RuleDriver {
+     }
+ 
+     @Override public void perform() {
+-      RelOptCost winner = group.getWinnerCost();
+-      if (winner != null) {
+-        return;
+-      }
+-
+-      if (group.taskState != null && upperBound.isLe(group.upperBound)) {
+-        // Either this group failed to optimize before or it is a ring.
++      OptimizeGroupExpressions child = optimizeExpressions(group);
++      if (child == null) {
+         return;
+       }
++      scheduler.schedule(child);
+ 
+-      group.startOptimize(upperBound);
+-
+-      // Cannot decide an actual lower bound before MExpr are fully explored.
+-      // So delay the lower bound check.
+-
+-      // A gate keeper to update context.
+-      tasks.push(new GroupOptimized(group));
++      // If current physical properties is not for the default implementation
++      // We first optimize the default implementation in order to avoid duplicate
++      // exploring logical nodes and provide physical nodes for trait derivations
++      if (!isDefaultTraits(group)) {
++        RelOptCluster cluster = group.getCluster();
++        RelTraitSet dftTraits = cluster.traitSet();
+ 
+-      // Optimize mExprs in group.
+-      List<RelNode> physicals = new ArrayList<>();
+-      for (RelNode rel : group.set.rels) {
+-        if (planner.isLogical(rel)) {
+-          tasks.push(new OptimizeMExpr(rel, group, false));
+-        } else if (rel.isEnforcer()) {
+-          // Enforcers have lower priority than other physical nodes.
+-          physicals.add(0, rel);
++        Convention convention = group.getConvention();
++        if (convention != null) {
++          dftTraits = cluster.traitSet().replace(convention);
++        }
++        RelSubset defaultSubset;
++        if (planner.isLogical(group.set.rel)) {
++          defaultSubset = group.set.getOrCreateSubset(cluster, dftTraits, true);
+         } else {
+-          physicals.add(rel);
++          defaultSubset = group.set.getSubset(dftTraits);
++          if (defaultSubset == null) {
++            return;
++          }
+         }
+-      }
+-      // Always apply O_INPUTS first so as to get a valid upper bound.
+-      for (RelNode rel : physicals) {
+-        Task task = getOptimizeInputTask(rel, group);
+-        if (task != null) {
+-          tasks.add(task);
++        OptimizeGroupExpressions optDefault = optimizeExpressions(defaultSubset);
++        if (optDefault != null) {
++          scheduler.schedule(optDefault);
+         }
+       }
+     }
+ 
++    @Nullable private OptimizeGroupExpressions optimizeExpressions(RelSubset group) {
++      RelOptCost winner = group.getWinnerCost();
++      if (winner != null) {
++        return null;
++      }
++
++      if (group.taskState != null && upperBound.isLe(group.upperBound)) {
++        // Either this group failed to optimize before or there is a ring
++        return null;
++      }
++
++      group.startOptimize(upperBound);
++      return new OptimizeGroupExpressions(group);
++    }
++
+     @Override public void describe(TaskDescriptor desc) {
+       desc.item("group", group).item("upperBound", upperBound);
+     }
+   }
+ 
+   /**
+-   * Marks the RelSubset optimized.
+-   * When GroupOptimized returns, the group is either fully
+-   * optimized and has a winner or failed to be optimized.
++   * Schedule tasks to optimize the RelNodes inside the RelSet
++   * and computes the winner of a RelSubset.
++   *
++   * Physical nodes always get higher priorities in order to achieve
++   * tighter upper bounds as soon as possible.
++   *
++   * While handling logical nodes, it applies rule calls in the priorities
++   * that substitute rules > build rules > exploration rules. It is a
++   * simplified PROMISE mechanism in the cascades paper.
++   *
++   * Note that, when build rules are applied, it may produce new physical
++   * nodes, who have a higher priority to be optimized. And when exploration
++   * rules are invoked, it may produce some other logical nodes, whose build
++   * rules will have higher priories.
++   * It is difficult to model such priories with a simple stack scheduler.
++   * Here we use OptimizeGroupExpressions to take full control over them.
++   *
++   * Each rule call will be checked against the upper bound to see whether
++   * it is pruned.
+    */
+-  private static class GroupOptimized implements Task {
++  private class OptimizeGroupExpressions implements Task {
++
+     private final RelSubset group;
++    private final boolean isDefault;
++
++    @Nullable private TopDownRuleQueue.TopDownRuleMatchList matchList = null;
++    @Nullable private List<PhysicalNode> nodesToPassThrough = null;
++    @Nullable private List<PhysicalNode> nodesToDeriveTraits = null;
++    @Nullable private List<RelNode> enforcers = null;
++
++    // It relies on the fact that new rels added to a RelSubset must always
++    // append to the tail of the list.
++    private int processedExpr = 0;
+ 
+-    GroupOptimized(RelSubset group) {
++    OptimizeGroupExpressions(RelSubset group) {
+       this.group = group;
++      this.isDefault = isDefaultTraits(group);
+     }
+ 
+     @Override public void perform() {
++      RelSet equiv = this.group.set.equivalentSet;
++      if (equiv != null) {
++        while (equiv.equivalentSet != null) {
++          equiv = equiv.equivalentSet;
++        }
++        if (planner.root.set == equiv) {
++          // If roots are merged into another RelSet, we need to
++          // reschedule root for optimization
++          RelSubset newRoot = equiv.getSubset(group.getTraitSet());
++          if (newRoot != null && newRoot.taskState == null) {
++            scheduler.schedule(new OptimizeGroup(newRoot, group.upperBound));
++          }
++        }
++        return;
++      }
++
++      // Process RelNodes inside the RelSet
++      if (processMExprs() || exploreLogical()
++          || passThroughTraits() || processEnforcers() || deriveTraits()) {
++        return;
++      }
++
+       group.setOptimized();
+     }
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("group", group)
+-          .item("upperBound", group.upperBound);
++    private boolean deriveTraits() {
++      // Derive traits again.
++      if (nodesToDeriveTraits == null) {
++        return false;
++      }
++      scheduler.schedule(this);
++      for (PhysicalNode rel : nodesToDeriveTraits) {
++        scheduler.schedule(new DeriveTraits(rel, group));
++      }
++      nodesToDeriveTraits = null;
++      return true;
+     }
+-  }
+ 
+-  /**
+-   * Optimizes a logical node, including exploring its input and applying rules for it.
+-   */
+-  private class OptimizeMExpr implements Task {
+-    private final RelNode mExpr;
+-    private final RelSubset group;
++    private boolean processEnforcers() {
++      // Process enforcers to ensure their inputs are optimized.
++      if (enforcers == null) {
++        return false;
++      }
++      scheduler.schedule(this);
++      for (RelNode rel : enforcers) {
++        scheduler.schedule(new OptimizePhysicalMExpr(rel, group));
++      }
++      enforcers = null;
++      return true;
++    }
+ 
+-    // When true, only apply transformation rules for mExpr.
+-    private final boolean explore;
++    private boolean passThroughTraits() {
++      // Pass through traits for physical nodes
++      if (nodesToPassThrough == null) {
++        return false;
++      }
++      boolean modified = false;
++      for (PhysicalNode rel : nodesToPassThrough) {
++        RelNode ret = group.passThrough(rel);
++        if (ret != null) {
++          modified = true;
++          planner.register(ret, rel);
++        }
++      }
+ 
+-    OptimizeMExpr(RelNode mExpr,
+-        RelSubset group, boolean explore) {
+-      this.mExpr = mExpr;
+-      this.group = group;
+-      this.explore = explore;
+-    }
++      if (!modified) {
++        return false;
++      }
+ 
+-    @Override public void perform() {
+-      if (explore && group.isExplored()) {
+-        return;
++      // Mark new physical nodes with passThroughCache
++      List<RelNode> rels = group.set.rels;
++      for (int i = processedExpr; i < rels.size(); i++) {
++        RelNode newRel = rels.get(i);
++        if (newRel instanceof PhysicalNode) {
++          passThroughCache.add(newRel);
++        }
+       }
+-      // 1. explore input.
+-      // 2. apply other rules.
+-      tasks.push(new ApplyRules(mExpr, group, explore));
+-      for (int i = mExpr.getInputs().size() - 1; i >= 0; --i) {
+-        tasks.push(new ExploreInput(mExpr, i));
++
++      // In case new subsets are added as a new input,
++      // derive traits again.
++      if (nodesToDeriveTraits == null) {
++        nodesToDeriveTraits = nodesToPassThrough;
++      } else {
++        nodesToDeriveTraits.addAll(nodesToPassThrough);
+       }
+-    }
++      nodesToPassThrough = null;
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", mExpr).item("explore", explore);
++      // Go through the nodes again and optimize new physical nodes
++      scheduler.schedule(this);
++      return true;
+     }
+-  }
+ 
+-  /**
+-   * Ensures that ExploreInputs are working on the correct input group.
+-   * Currently, a RelNode's input may change since Calcite may merge RelSets.
+-   */
+-  private class EnsureGroupExplored implements Task {
++    private boolean exploreLogical() {
++      // Apply rules for logical nodes with the priorities
++      // that substitute rules > build rules > exploration rules
++      if (isDefault && matchList == null) {
++        matchList = ruleQueue.getMatchList(this.group.set);
++      }
++      if (matchList == null) {
++        return false;
++      }
+ 
+-    private final RelSubset input;
+-    private final RelNode parent;
+-    private final int inputOrdinal;
++      // Substitution rules.
++      List<VolcanoRuleMatch> substitute =
++          matchList.get(TopDownRuleQueue.Promise.SUBSTITUTION);
++      if (substitute != null && !substitute.isEmpty()) {
++        scheduler.schedule(this);
++        while (!substitute.isEmpty()) {
++          // Substitution rules are never pruned.
++          // So we just schedule all of them.
++          // Note here these tasks could execute in parallel.
++          VolcanoRuleMatch match = substitute.remove(0);
++          scheduler.schedule(new ApplyRule(match, group));
++        }
++        return true;
++      }
+ 
+-    EnsureGroupExplored(RelSubset input, RelNode parent, int inputOrdinal) {
+-      this.input = input;
+-      this.parent = parent;
+-      this.inputOrdinal = inputOrdinal;
+-    }
++      // Implementation rules.
++      List<VolcanoRuleMatch> impl =
++          matchList.get(TopDownRuleQueue.Promise.IMPLEMENTATION);
++      if (impl != null && !impl.isEmpty()) {
++        scheduler.schedule(this);
++        VolcanoRuleMatch match = impl.remove(impl.size() - 1);
++        scheduler.schedule(new ApplyRule(match, group));
++        // Only schedule one task at one time.
++        return true;
++      }
+ 
+-    @Override public void perform() {
+-      if (parent.getInput(inputOrdinal) != input) {
+-        tasks.push(new ExploreInput(parent, inputOrdinal));
+-        return;
++      List<VolcanoRuleMatch> explores =
++          matchList.get(TopDownRuleQueue.Promise.EXPLORATION);
++      if (explores != null && !explores.isEmpty()) {
++        VolcanoRuleMatch match = explores.remove(0);
++        scheduler.schedule(this);
++        scheduler.schedule(new ApplyRule(match, group));
++        // Only schedule one task at one time.
++        return true;
+       }
+-      input.setExplored();
+-      for (RelSubset subset : input.getSet().subsets) {
+-        // Clear the LB cache as exploring state has changed.
+-        input.getCluster().getMetadataQuery().clearCache(subset);
++      return false;
++    }
++
++    private boolean processMExprs() {
++      List<RelNode> rels = group.set.rels;
++      while (processedExpr < rels.size()) {
++        RelNode rel = rels.get(processedExpr++);
++        if (planner.isLogical(rel)) {
++          continue;
++        }
++        if (rel.getTraitSet().satisfies(group.getTraitSet())) {
++          if (rel.isEnforcer()) {
++            // Enforcers cannot be the best in default TraitSet.
++            if (!isDefault && !(rel instanceof AbstractConverter)) {
++              if (enforcers == null) {
++                enforcers = new ArrayList<>();
++              }
++              // Save for later processing.
++              enforcers.add(rel);
++            }
++            continue;
++          }
++
++          // If there are Physical nodes, it always gets higher priorities
++          // in order to get a tighter upper bound as soon as possible.
++          scheduler.schedule(this);
++          scheduler.schedule(new OptimizePhysicalMExpr(rel, group));
++          return true;
++        } else if (!passThroughCache.contains(rel) && !rel.isEnforcer()) {
++          if (rel instanceof PhysicalNode) {
++            if (nodesToPassThrough == null) {
++              nodesToPassThrough = new ArrayList<>();
++            }
++            nodesToPassThrough.add((PhysicalNode) rel);
++          } else if (ruleQueue.getMatchForPhysicalNode(rel) != null) {
++            // Happened only when a logical node is built to a relnode
++            // that does not belong to the default RelSubset, perhaps
++            // a different convention
++            scheduler.schedule(this);
++            scheduler.schedule(new ApplyRules(rel, group));
++            return true;
++          }
++        }
+       }
++      return false;
+     }
+ 
+     @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", parent).item("i", inputOrdinal);
++      desc.item("group", group)
++          .item("processedExpr", processedExpr);
+     }
+   }
+ 
+   /**
+-   * Explores an input for a RelNode.
++   * Task to apply a rule match.
++   *
++   * The rule match will be checked against the lower bound first.
++   *
++   * The lower bound is computed as the sum of all inputs' winner cost,
++   * assuming that transformed target should always share the same
++   * inputs with origin nodes.
++   *
++   * E.g. the rule matches
++   *   rel1 --- rel2 --- rel3
++   *      \____ rel4
++   * The lower bound would be rel3.input.winnerCost + rel4.input.winnerCost.
++   *
++   * Note that if rel3.input's winner is missing, we treat it as ZeroCost, rather
++   * than looking into rel3.input.input's winner recursively. That's because when
++   * rel3's input is not fully optimized, there could be unfinished explorations.
++   * So rel3.input.input's winnerCost is not necessary less than rel3.input's winnerCost.
++   * Luckily, exploration rule matches are not vulnerable to this. That's because
++   * build rules always have higher priorities, meaning that rel3.input should have
++   * already been fully optimized when exploring rel1.
+    */
+-  private class ExploreInput implements Task {
++  private class ApplyRule implements Task {
++
++    private final VolcanoRuleMatch match;
+     private final RelSubset group;
+-    private final RelNode parent;
+-    private final int inputOrdinal;
+ 
+-    ExploreInput(RelNode parent, int inputOrdinal) {
+-      this.group = (RelSubset) parent.getInput(inputOrdinal);
+-      this.parent = parent;
+-      this.inputOrdinal = inputOrdinal;
++    ApplyRule(VolcanoRuleMatch match, RelSubset group) {
++      this.match = match;
++      this.group = group;
+     }
+ 
+     @Override public void perform() {
+-      if (!group.explore()) {
++      if (ruleQueue.skipMatch(match)) {
+         return;
+       }
+-      tasks.push(new EnsureGroupExplored(group, parent, inputOrdinal));
+-      for (RelNode rel : group.set.rels) {
+-        if (planner.isLogical(rel)) {
+-          tasks.push(new OptimizeMExpr(rel, group, true));
+-        }
++      if (checkLowerBound(match)) {
++        match.onMatch();
++      } else {
++        ruleQueue.prune(group.set, match);
+       }
+     }
+ 
+     @Override public void describe(TaskDescriptor desc) {
+-      desc.item("group", group);
++      desc.item("match", match);
+     }
+-  }
+ 
+-  /**
+-   * Extracts rule matches from rule queue and adds them to task stack.
+-   */
+-  private class ApplyRules implements Task {
+-    private final RelNode mExpr;
+-    private final RelSubset group;
+-    private final boolean exploring;
++    private boolean checkLowerBound(VolcanoRuleMatch match) {
++      if (group.upperBound.isInfinite()) {
++        return true;
++      }
+ 
+-    ApplyRules(RelNode mExpr, RelSubset group, boolean exploring) {
+-      this.mExpr = mExpr;
+-      this.group = group;
+-      this.exploring = exploring;
++      if (planner.isSubstituteRule(match)) {
++        return true;
++      }
++
++      RelOptCost lb = getLowerBound(
++          match.getRule().getOperand(), match.rels);
++      if (lb == null) {
++        return true;
++      }
++      if (lb.isInfinite()) {
++        return false;
++      }
++      return lb.isLt(group.upperBound);
+     }
+ 
+-    @Override public void perform() {
+-      Pair<RelNode, Predicate<VolcanoRuleMatch>> category =
+-          exploring ? Pair.of(mExpr, planner::isTransformationRule)
+-              : Pair.of(mExpr, m -> true);
+-      VolcanoRuleMatch match = ruleQueue.popMatch(category);
+-      while (match != null) {
+-        tasks.push(new ApplyRule(match, group, exploring));
+-        match = ruleQueue.popMatch(category);
++    @Nullable private RelOptCost getLowerBound(RelOptRuleOperand op, RelNode[] rels) {
++      List<RelOptRuleOperand> children = op.getChildOperands();
++      if (children.isEmpty()) {
++        return getLowerBound(rels[op.ordinalInRule]);
+       }
++
++      RelOptCost sum = null;
++      for (RelOptRuleOperand child : children) {
++        RelOptCost lb = getLowerBound(child, rels);
++        if (lb != null) {
++          if (lb.isInfinite()) {
++            return lb;
++          }
++          sum = sum == null ? lb : sum.plus(lb);
++        }
++      }
++      return sum;
+     }
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", mExpr).item("exploring", exploring);
++    @Nullable private RelOptCost getLowerBound(RelNode rel) {
++      List<RelNode> inputs = rel.getInputs();
++      if (inputs.isEmpty()) {
++        return null;
++      }
++
++      RelOptCost sum = null;
++      for (RelNode input : inputs) {
++        if (!(input instanceof RelSubset)) {
++          continue;
++        }
++
++        RelSubset inputSubset = (RelSubset) input;
++        if (!aggressivePruning && !inputSubset.set.checkTransitive(planner)) {
++          // If there could be transitive exploration, treat it as zero cost
++          continue;
++        }
++        RelSubset defaultSubset = null;
++        for (RelSubset subset : inputSubset.set.subsets) {
++          if (subset.getConvention() == Convention.NONE) {
++            continue;
++          }
++          if (isDefaultTraits(subset)) {
++            defaultSubset = subset;
++            break;
++          }
++        }
++        if (defaultSubset == null
++            || defaultSubset.taskState != RelSubset.OptimizeState.COMPLETED) {
++          continue;
++        }
++        RelOptCost winner = defaultSubset.getWinnerCost();
++        if (winner == null) {
++          return planner.infCost;
++        }
++        sum = sum == null ? winner : sum.plus(winner);
++      }
++      return sum;
+     }
+   }
+ 
+   /**
+-   * Applies a rule match.
++   * Optimize a physical node, including optimizing input and
++   * derive traits from its optimized inputs. Traits are derived
++   * only after all inputs have been fully optimized.
+    */
+-  private class ApplyRule implements GeneratorTask {
+-    private final VolcanoRuleMatch match;
++  private class OptimizePhysicalMExpr implements Task {
++    private final RelNode mExpr;
+     private final RelSubset group;
+-    private final boolean exploring;
++    private final int inputCounts;
+ 
+-    ApplyRule(VolcanoRuleMatch match, RelSubset group, boolean exploring) {
+-      this.match = match;
++    OptimizePhysicalMExpr(RelNode mExpr, RelSubset group) {
++      this.mExpr = mExpr;
+       this.group = group;
+-      this.exploring = exploring;
+-    }
+-
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("match", match).item("exploring", exploring);
++      this.inputCounts = mExpr.getInputs().size();
+     }
+ 
++    private int optimizingInputOrdinal = -1;
++    @Nullable private RelSubset optimizingInput = null;
+     @Override public void perform() {
+-      applyGenerator(this, match::onMatch);
+-    }
+-
+-    @Override public RelSubset group() {
+-      return group;
+-    }
++      if (inputCounts == 0) {
++        return;
++      }
+ 
+-    @Override public boolean exploring() {
+-      return exploring;
+-    }
+-  }
++      if (optimizingInput != null && optimizingInputOrdinal >= 0
++          && mExpr.getInput(optimizingInputOrdinal) == optimizingInput
++          && optimizingInput.getWinnerCost() == null) {
++        // Failed to optimize the input group during last iteration
++        return;
++      }
+ 
+-  /**
+-   *  Decides how to optimize a physical node.
+-   */
+-  private @Nullable Task getOptimizeInputTask(RelNode rel, RelSubset group) {
+-    // If the physical does not in current optimizing RelSubset, it firstly tries to
+-    // convert the physical node either by converter rule or traits pass though.
+-    if (!rel.getTraitSet().satisfies(group.getTraitSet())) {
+-      RelNode passThroughRel = convert(rel, group);
+-      if (passThroughRel == null) {
+-        LOGGER.debug("Skip optimizing because of traits: {}", rel);
+-        return null;
++      // Note that multiple inputs could be optimized in parallel as ORCA
++      // does. But currently we do it in serial, taking better advantage of
++      // the lower bound.
++      optimizingInputOrdinal = -1;
++      optimizingInput = null;
++      List<RelNode> inputs = mExpr.getInputs();
++      for (int i = 0; i < inputs.size(); i++) {
++        RelSubset input = (RelSubset) inputs.get(i);
++        if (input.getWinnerCost() == null) {
++          optimizingInputOrdinal = i;
++          optimizingInput = input;
++          break;
++        }
+       }
+-      final RelNode finalPassThroughRel = passThroughRel;
+-      applyGenerator(null, () ->
+-          planner.register(finalPassThroughRel, group));
+-      rel = passThroughRel;
+-    }
+-    boolean unProcess = false;
+-    for (RelNode input : rel.getInputs()) {
+-      RelOptCost winner = ((RelSubset) input).getWinnerCost();
+-      if (winner == null) {
+-        unProcess = true;
+-        break;
++
++      if (optimizingInput == null) {
++        // In case some implementations use rules to convert between different
++        // physical conventions. Note that this is deprecated and will be removed
++        // in the future.
++        if (ruleQueue.getMatchForPhysicalNode(mExpr) != null) {
++          scheduler.schedule(new ApplyRules(mExpr, group));
++        }
++
++        // All inputs are optimized.
++        if (mExpr instanceof PhysicalNode && !mExpr.isEnforcer()) {
++          scheduler.schedule(new DeriveTraits((PhysicalNode) mExpr, group));
++        }
++        return;
+       }
+-    }
+-    // If the inputs are all processed, only DeriveTrait is required.
+-    if (!unProcess) {
+-      return new DeriveTrait(rel, group);
+-    }
+-    // If part of the inputs are not optimized, schedule for the node an OptimizeInput task,
+-    // which tried to optimize the inputs first and derive traits for further execution.
+-    if (rel.getInputs().size() == 1) {
+-      return new OptimizeInput1(rel, group);
+-    }
+-    return new OptimizeInputs(rel, group);
+-  }
+ 
+-  /**
+-   * Tries to convert the physical node to another trait sets, either by converter rule
+-   * or traits pass through.
+-   */
+-  private @Nullable RelNode convert(RelNode rel, RelSubset group) {
+-    if (!passThroughCache.contains(rel)) {
+-      if (checkLowerBound(rel, group)) {
+-        RelNode passThrough = group.passThrough(rel);
+-        if (passThrough != null) {
+-          assert passThrough.getConvention() == rel.getConvention();
+-          passThroughCache.add(passThrough);
+-          return passThrough;
++      RelOptCost upperBound = group.upperBound;
++      if (!upperBound.isInfinite()) {
++        RelOptCost lowerBound = null;
++        if (!isDefaultTraits(group)) {
++          lowerBound = group.getCluster()
++              .getMetadataQuery().getNonCumulativeCost(mExpr);
++        }
++        for (RelNode input : mExpr.getInputs()) {
++          RelOptCost winner = ((RelSubset) input).getWinnerCost();
++          if (winner != null) {
++            lowerBound = lowerBound == null ? winner : lowerBound.plus(winner);
++          }
++        }
++        if (lowerBound != null) {
++          if (upperBound.isLe(lowerBound)) {
++            return;
++          }
++          upperBound = upperBound.minus(lowerBound);
+         }
+-      } else {
+-        LOGGER.debug("Skip pass though because of lower bound. LB = {}, UP = {}",
+-            rel, group.upperBound);
+       }
++      scheduler.schedule(this);
++      scheduler.schedule(new OptimizeGroup(optimizingInput, upperBound));
+     }
+-    VolcanoRuleMatch match = ruleQueue.popMatch(
+-        Pair.of(rel,
+-            m -> m.getRule() instanceof ConverterRule
+-                && ((ConverterRule) m.getRule()).getOutTrait().satisfies(
+-                    requireNonNull(group.getTraitSet().getConvention(),
+-                        () -> "convention for " + group))));
+-    if (match != null) {
+-      tasks.add(new ApplyRule(match, group, false));
+-    }
+-    return null;
+-  }
+ 
+-  /**
+-   * Checks whether a node's lower bound is less than a RelSubset's upper bound.
+-   */
+-  private boolean checkLowerBound(RelNode rel, RelSubset group) {
+-    RelOptCost upperBound = group.upperBound;
+-    if (upperBound.isInfinite()) {
+-      return true;
++    @Override public void describe(TaskDescriptor desc) {
++      desc.item("mExpr", mExpr).item("group", group);
+     }
+-    RelOptCost lb = planner.getLowerBound(rel);
+-    return !upperBound.isLe(lb);
+   }
+ 
+   /**
+-   * A task that optimizes input for physical nodes who has only one input.
+-   * This task can be replaced by OptimizeInputs but simplifies lots of logic.
++   * A task to apply rules for a Node.
++   * Currently, it is only used in mv exploration and
++   * traits deriving with rule matches(deprecated).
+    */
+-  private class OptimizeInput1 implements Task {
++  private class ApplyRules implements Task {
+ 
+     private final RelNode mExpr;
+     private final RelSubset group;
+ 
+-    OptimizeInput1(RelNode mExpr, RelSubset group) {
++    ApplyRules(RelNode mExpr, RelSubset group) {
+       this.mExpr = mExpr;
+       this.group = group;
+     }
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", mExpr).item("upperBound", group.upperBound);
+-    }
+-
+     @Override public void perform() {
+-      RelOptCost upperBound = group.upperBound;
+-      RelOptCost upperForInput = planner.upperBoundForInputs(mExpr, upperBound);
+-      if (upperForInput.isLe(planner.zeroCost)) {
+-        LOGGER.debug(
+-            "Skip O_INPUT because of lower bound. UB4Inputs = {}, UB = {}",
+-            upperForInput, upperBound);
+-        return;
++      List<VolcanoRuleMatch> matches = ruleQueue.getMatchForPhysicalNode(mExpr);
++      if (matches != null && !matches.isEmpty()) {
++        VolcanoRuleMatch match = matches.remove(matches.size() - 1);
++        scheduler.schedule(this);
++        scheduler.schedule(new ApplyRule(match, group));
+       }
++    }
+ 
+-      RelSubset input = (RelSubset) mExpr.getInput(0);
+-
+-      // Apply enforcing rules.
+-      tasks.push(new DeriveTrait(mExpr, group));
+-
+-      tasks.push(new CheckInput(null, mExpr, input, 0, upperForInput));
+-      tasks.push(new OptimizeGroup(input, upperForInput));
++    @Override public void describe(TaskDescriptor desc) {
++      desc.item("mExpr", mExpr).item("group", group);
+     }
+   }
+ 
+   /**
+-   * Optimizes a physical node's inputs.
+-   * This task calculates a proper upper bound for the input and invokes
+-   * the OptimizeGroup task. Group pruning mainly happens here when
+-   * the upper bound for an input is less than the input's lower bound
++   * Derive traits according to PhysicalNode's derive mode.
++   * Note that when this method is invoked, all inputs of
++   * the physical node should have been optimized already.
+    */
+-  private class OptimizeInputs implements Task {
++  private class DeriveTraits implements Task {
+ 
+-    private final RelNode mExpr;
++    private final PhysicalNode mExpr;
+     private final RelSubset group;
+-    private final int childCount;
+-    private RelOptCost upperBound;
+-    private RelOptCost upperForInput;
+-    private int processingChild;
+-    private @Nullable List<RelOptCost> lowerBounds;
+-    private @Nullable RelOptCost lowerBoundSum;
+-
+-    OptimizeInputs(RelNode rel, RelSubset group) {
+-      this.mExpr = rel;
+-      this.group = group;
+-      this.upperBound = group.upperBound;
+-      this.upperForInput = planner.infCost;
+-      this.childCount = rel.getInputs().size();
+-      this.processingChild = 0;
+-    }
++    private final int exprCntBeforeDerive;
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", mExpr).item("upperBound", upperBound)
+-          .item("processingChild", processingChild);
++    DeriveTraits(PhysicalNode mExpr, RelSubset group) {
++      this.mExpr = mExpr;
++      this.group = group;
++      exprCntBeforeDerive = group.set.rels.size();
+     }
+ 
+     @Override public void perform() {
+-      RelOptCost bestCost = group.bestCost;
+-      if (!bestCost.isInfinite()) {
+-        // Calculate the upper bound for inputs.
+-        if (bestCost.isLt(upperBound)) {
+-          upperBound = bestCost;
+-          upperForInput = planner.upperBoundForInputs(mExpr, upperBound);
+-        }
+-
+-        if (lowerBoundSum == null) {
+-          if (upperForInput.isInfinite()) {
+-            upperForInput = planner.upperBoundForInputs(mExpr, upperBound);
+-          }
+-          List<RelOptCost> lowerBounds = this.lowerBounds = new ArrayList<>(childCount);
+-          for (RelNode input : mExpr.getInputs()) {
+-            RelOptCost lb = planner.getLowerBound(input);
+-            lowerBounds.add(lb);
+-            lowerBoundSum = lowerBoundSum == null ? lb : lowerBoundSum.plus(lb);
+-          }
+-        }
+-        if (upperForInput.isLt(requireNonNull(lowerBoundSum, "lowerBoundSum"))) {
+-          LOGGER.debug(
+-              "Skip O_INPUT because of lower bound. LB = {}, UP = {}",
+-              lowerBoundSum, upperForInput);
+-          // Group is pruned.
+-          return;
+-        }
++      DeriveMode deriveMode = mExpr.getDeriveMode();
++      if (deriveMode == DeriveMode.PROHIBITED) {
++        return;
+       }
+ 
+-      if (lowerBoundSum != null && lowerBoundSum.isInfinite()) {
+-        LOGGER.debug("Skip O_INPUT as one of the inputs fail to optimize");
++      if (passThroughCache.contains(mExpr)) {
+         return;
+       }
+ 
+-      if (processingChild == 0) {
+-        // Derive traits after all inputs are optimized successfully.
+-        tasks.push(new DeriveTrait(mExpr, group));
++      if (mExpr.getInputs().stream()
++          .anyMatch(i -> ((RelSubset) i).getWinnerCost() == null)) {
++        return;
+       }
+-
+-      while (processingChild < childCount) {
+-        RelSubset input =
+-            (RelSubset) mExpr.getInput(processingChild);
+-
+-        RelOptCost winner = input.getWinnerCost();
+-        if (winner != null) {
+-          ++ processingChild;
+-          continue;
++      RelOptCost ub = group.upperBound;
++      if (!ub.isInfinite()) {
++        RelOptCost cost = planner.getCost(
++            mExpr, mExpr.getCluster().getMetadataQuery());
++        if (cost == null || ub.isLt(cost)) {
++          return;
+         }
++      }
+ 
+-        RelOptCost upper = upperForInput;
+-        if (!upper.isInfinite()) {
+-          // UB(one input)
+-          //  = UB(current subset) - Parent's NonCumulativeCost - LB(other inputs)
+-          //  = UB(current subset) - Parent's NonCumulativeCost - LB(all inputs) + LB(current input)
+-          upper = upperForInput.minus(requireNonNull(lowerBoundSum, "lowerBoundSum"))
+-              .plus(requireNonNull(lowerBounds, "lowerBounds").get(processingChild));
+-        }
+-        if (input.taskState != null && upper.isLe(input.upperBound)) {
+-          LOGGER.debug("Failed to optimize because of upper bound. LB = {}, UP = {}",
+-              lowerBoundSum, upperForInput);
+-          return;
++      if (deriveMode == DeriveMode.OMAKASE) {
++        omakase();
++      } else {
++        List<RelNode> inputs = mExpr.getInputs();
++        int childrenCount = inputs.size();
++        for (int i = 0; i < childrenCount; i++) {
++          int childId = i;
++          if (deriveMode == DeriveMode.RIGHT_FIRST) {
++            childId = childrenCount - childId - 1;
++          }
++
++          RelNode input = inputs.get(childId);
++          List<RelSubset> toDerive = null;
++          for (RelSubset s : ((RelSubset) input).set.subsets) {
++            if (!needsToDerive(s) || !s.derivedBy(mExpr)) {
++              continue;
++            }
++            if (toDerive == null) {
++              toDerive = new ArrayList<>();
++            }
++            toDerive.add(s);
++          }
++          if (toDerive != null) {
++            for (RelSubset subset : toDerive) {
++              derive(mExpr, subset, childId);
++            }
++          }
++          if (deriveMode != DeriveMode.BOTH) {
++            break;
++          }
+         }
++      }
+ 
+-        if (processingChild != childCount - 1) {
+-          tasks.push(this);
++      // Cache the new nodes in passThroughCache. Those nodes will
++      // not take part in further passThrough or derive calls.
++      List<RelNode> rels = group.set.rels;
++      for (int i = exprCntBeforeDerive; i < rels.size(); i++) {
++        RelNode newNode = rels.get(i);
++        if (newNode instanceof PhysicalNode) {
++          passThroughCache.add(newNode);
+         }
+-        tasks.push(new CheckInput(this, mExpr, input, processingChild, upper));
+-        tasks.push(new OptimizeGroup(input, upper));
+-        ++ processingChild;
+-        break;
+       }
+     }
+-  }
+-
+-  /**
+-   * Ensures input is optimized correctly and modify context.
+-   */
+-  private class CheckInput implements Task {
+-
+-    private final @Nullable OptimizeInputs context;
+-    private final RelOptCost upper;
+-    private final RelNode parent;
+-    private RelSubset input;
+-    private final int i;
+ 
+-    @Override public void describe(TaskDescriptor desc) {
+-      desc.item("parent", parent).item("i", i);
+-    }
++    private void omakase() {
++      boolean empty = true;
++      List<List<RelTraitSet>> inputTraits = new ArrayList<>(mExpr.getInputs().size());
++      for (RelNode input : mExpr.getInputs()) {
++        List<RelTraitSet> traits = new ArrayList<>();
++        inputTraits.add(traits);
+ 
+-    CheckInput(@Nullable OptimizeInputs context,
+-        RelNode parent, RelSubset input, int i, RelOptCost upper) {
+-      this.context = context;
+-      this.parent = parent;
+-      this.input = input;
+-      this.i = i;
+-      this.upper = upper;
+-    }
++        RelSubset inputSubset = (RelSubset) input;
++        for (RelSubset subset : inputSubset.set.subsets) {
++          if (needsToDerive(subset) && subset.getWinnerCost() != null) {
++            traits.add(subset.getTraitSet());
++            empty = false;
++          }
++        }
++      }
+ 
+-    @Override public void perform() {
+-      if (input != parent.getInput(i)) {
+-        // The input has changed. So reschedule the optimize task.
+-        input = (RelSubset) parent.getInput(i);
+-        tasks.push(this);
+-        tasks.push(new OptimizeGroup(input, upper));
++      if (empty) {
+         return;
+       }
+ 
+-      // Optimizing input completed. Update the context for other inputs.
+-      if (context == null) {
+-        // If there is no other input, just return (no need to optimize other inputs).
+-        return;
++      List<RelNode> relList = mExpr.derive(inputTraits);
++      for (RelNode relNode : relList) {
++        if (!planner.isRegistered(relNode)) {
++          planner.register(relNode, mExpr);
++        }
+       }
++    }
+ 
+-      RelOptCost winner = input.getWinnerCost();
+-      if (winner == null) {
+-        // The input fails to optimize due to group pruning.
+-        // Then there's no need to optimize other inputs.
+-        context.lowerBoundSum = planner.infCost;
++    private void derive(PhysicalNode mExpr, RelSubset child, int childId) {
++      RelNode newRel = mExpr.derive(child.getTraitSet(), childId);
++      if (newRel == null || planner.isRegistered(newRel)) {
+         return;
+       }
++      RelNode newInput = newRel.getInput(childId);
++      assert newInput instanceof RelSubset;
++      if (newInput == child) {
++        // If the child subset is used to derive new traits for
++        // current relnode, the subset will be marked REQUIRED
++        // when registering the new derived relnode and later
++        // will add enforcers between other delivered subsets.
++        // e.g. a MergeJoin request both inputs hash distributed
++        // by [a,b] sorted by [a,b]. If the left input R1 happens to
++        // be distributed by [a], the MergeJoin can derive new
++        // traits from this input and request both input to be
++        // distributed by [a] sorted by [a,b]. In case there is an
++        // alternative R2 with ANY distribution in the left input's
++        // RelSet, we may end up with requesting hash distribution
++        // [a] on alternative R2, which is unnecessary and waste,
++        // because we request distribution by [a] because of R1 can
++        // deliver the exact same distribution, and we don't need to
++        // enforce properties on other subsets that can't satisfy
++        // the specific trait requirement.
++        // Here we add a constraint that {@code newInput == subset},
++        // because if the delivered child subset is HASH[a], but
++        // we require HASH[a].SORT[a,b], we still need to enable
++        // property enforcement on the required subset. Otherwise,
++        // we need to restrict enforcement between HASH[a].SORT[a,b]
++        // and HASH[a] only, which will make things a little more
++        // complicated. We might optimize it in the future.
++        child.disableEnforcing();
++      }
++      planner.register(newRel, mExpr);
++    }
++
++    boolean needsToDerive(RelSubset subset) {
++      // Ideally we should stop deriving new RelNodes when the
++      // subset's traitSet equals with input traitSet, but
++      // in case someone manually builds a physical relnode
++      // tree, which is highly discouraged, without specifying
++      // correct traitSet, e.g.
++      //   EnumerableFilter  [].ANY
++      //       -> EnumerableMergeJoin  [a].Hash[a]
++      // We should still be able to derive the correct traitSet
++      // for the dumb filter, even though the filter's traitSet
++      // should be derived from the MergeJoin when it is created.
++      // But if the subset's traitSet equals with the default
++      // empty traitSet sans convention (the default traitSet
++      // from cluster may have logical convention, NONE, which
++      // is not interesting), we are safe to ignore it, because
++      // a physical filter with non default traitSet, but has an
++      // input with default empty traitSet, e.g.
++      //   EnumerableFilter  [a].Hash[a]
++      //       -> EnumerableProject  [].ANY
++      // is definitely wrong, we should fail fast.
++      return subset.isDelivered() && !isDefaultTraits(subset);
++    }
+ 
+-      // Update the context.
+-      RelOptCost lowerBoundSum = context.lowerBoundSum;
+-      if (lowerBoundSum != null && lowerBoundSum != planner.infCost) {
+-        List<RelOptCost> lowerBounds = requireNonNull(context.lowerBounds, "context.lowerBounds");
+-        lowerBoundSum = lowerBoundSum.minus(lowerBounds.get(i));
+-        lowerBoundSum = lowerBoundSum.plus(winner);
+-        context.lowerBoundSum = lowerBoundSum;
+-        lowerBounds.set(i, winner);
+-      }
++    @Override public void describe(TaskDescriptor desc) {
++      desc.item("mExpr", mExpr).item("group", group);
+     }
+   }
+ 
+   /**
+-   * Derives traits for already optimized physical nodes.
++   * A task used for exploring root of materialized views.
+    */
+-  private class DeriveTrait implements GeneratorTask {
+-
+-    private final RelNode mExpr;
++  private class ExploreGroupExpressions implements Task {
+     private final RelSubset group;
+ 
+-    DeriveTrait(RelNode mExpr, RelSubset group) {
+-      this.mExpr = mExpr;
++    private int processingExpr = 0;
++    ExploreGroupExpressions(RelSubset group) {
+       this.group = group;
+     }
+ 
+     @Override public void perform() {
+-      List<RelNode> inputs = mExpr.getInputs();
+-      for (RelNode input : inputs) {
+-        if (((RelSubset) input).getWinnerCost() == null) {
+-          // Fail to optimize input, then no need to deliver traits.
+-          return;
+-        }
+-      }
+-
+-      // In case some implementations use rules to convert between different physical conventions.
+-      // Note that this is deprecated and will be removed in the future.
+-      tasks.push(new ApplyRules(mExpr, group, false));
+-
+-      // Derive traits from inputs.
+-      if (!passThroughCache.contains(mExpr)) {
+-        applyGenerator(this, this::derive);
+-      }
+-    }
+-
+-    private void derive() {
+-      if (!(mExpr instanceof PhysicalNode)
+-          || ((PhysicalNode) mExpr).getDeriveMode() == DeriveMode.PROHIBITED) {
++      if (group.taskState != null) {
+         return;
+       }
++      group.startOptimize(planner.infCost);
+ 
+-      PhysicalNode rel = (PhysicalNode) mExpr;
+-      DeriveMode mode = rel.getDeriveMode();
+-      int arity = rel.getInputs().size();
+-      // For OMAKASE.
+-      List<List<RelTraitSet>> inputTraits = new ArrayList<>(arity);
+-
+-      for (int i = 0; i < arity; i++) {
+-        int childId = i;
+-        if (mode == DeriveMode.RIGHT_FIRST) {
+-          childId = arity - i - 1;
+-        }
+-
+-        RelSubset input = (RelSubset) rel.getInput(childId);
+-        List<RelTraitSet> traits = new ArrayList<>();
+-        inputTraits.add(traits);
+-
+-        final int numSubset = input.set.subsets.size();
+-        for (int j = 0; j < numSubset; j++) {
+-          RelSubset subset = input.set.subsets.get(j);
+-          if (!subset.isDelivered() || subset.getTraitSet()
+-              .equalsSansConvention(rel.getCluster().traitSet())) {
+-            // Ideally we should stop deriving new relnodes when the
+-            // subset's traitSet equals with input traitSet, but
+-            // in case someone manually builds a physical relnode
+-            // tree, which is highly discouraged, without specifying
+-            // correct traitSet, e.g.
+-            //   EnumerableFilter  [].ANY
+-            //       -> EnumerableMergeJoin  [a].Hash[a]
+-            // We should still be able to derive the correct traitSet
+-            // for the dumb filter, even though the filter's traitSet
+-            // should be derived from the MergeJoin when it is created.
+-            // But if the subset's traitSet equals with the default
+-            // empty traitSet sans convention (the default traitSet
+-            // from cluster may have logical convention, NONE, which
+-            // is not interesting), we are safe to ignore it, because
+-            // a physical filter with non default traitSet, but has a
+-            // input with default empty traitSet, e.g.
+-            //   EnumerableFilter  [a].Hash[a]
+-            //       -> EnumerableProject  [].ANY
+-            // is definitely wrong, we should fail fast.
+-            continue;
+-          }
+-
+-          if (mode == DeriveMode.OMAKASE) {
+-            traits.add(subset.getTraitSet());
+-          } else {
+-            RelNode newRel = rel.derive(subset.getTraitSet(), childId);
+-            if (newRel != null && !planner.isRegistered(newRel)) {
+-              RelNode newInput = newRel.getInput(childId);
+-              assert newInput instanceof RelSubset;
+-              if (newInput == subset) {
+-                // If the child subset is used to derive new traits for
+-                // current relnode, the subset will be marked REQUIRED
+-                // when registering the new derived relnode and later
+-                // will add enforcers between other delivered subsets.
+-                // e.g. a MergeJoin request both inputs hash distributed
+-                // by [a,b] sorted by [a,b]. If the left input R1 happens to
+-                // be distributed by [a], the MergeJoin can derive new
+-                // traits from this input and request both input to be
+-                // distributed by [a] sorted by [a,b]. In case there is a
+-                // alternative R2 with ANY distribution in the left input's
+-                // RelSet, we may end up with requesting hash distribution
+-                // [a] on alternative R2, which is unnecessary and waste,
+-                // because we request distribution by [a] because of R1 can
+-                // deliver the exact same distribution and we don't need to
+-                // enforce properties on other subsets that can't satisfy
+-                // the specific trait requirement.
+-                // Here we add a constraint that {@code newInput == subset},
+-                // because if the delivered child subset is HASH[a], but
+-                // we require HASH[a].SORT[a,b], we still need to enable
+-                // property enforcement on the required subset. Otherwise,
+-                // we need to restrict enforcement between HASH[a].SORT[a,b]
+-                // and HASH[a] only, which will make things a little bit
+-                // complicated. We might optimize it in the future.
+-                subset.disableEnforcing();
+-              }
+-              RelSubset relSubset = planner.register(newRel, rel);
+-              assert relSubset.set == planner.getSubsetNonNull(rel).set;
+-            }
+-          }
++      List<RelNode> rels = group.set.rels;
++      while (processingExpr < rels.size()) {
++        RelNode rel = rels.get(processingExpr++);
++        if (!planner.isLogical(rel)) {
++          continue;
+         }
+-
+-        if (mode == DeriveMode.LEFT_FIRST
+-            || mode == DeriveMode.RIGHT_FIRST) {
+-          break;
++        scheduler.schedule(this);
++        for (RelNode input : rel.getInputs()) {
++          scheduler.schedule(new ExploreGroupExpressions((RelSubset) input));
+         }
+       }
+-
+-      if (mode == DeriveMode.OMAKASE) {
+-        List<RelNode> relList = rel.derive(inputTraits);
+-        for (RelNode relNode : relList) {
+-          if (!planner.isRegistered(relNode)) {
+-            planner.register(relNode, rel);
+-          }
++      TopDownRuleQueue.TopDownRuleMatchList matches = ruleQueue.getMatchList(group.set);
++      List<VolcanoRuleMatch> substitutes = matches.get(TopDownRuleQueue.Promise.SUBSTITUTION);
++      if (substitutes != null && !substitutes.isEmpty()) {
++        scheduler.schedule(this);
++        while (!substitutes.isEmpty()) {
++          VolcanoRuleMatch match = substitutes.remove(0);
++          scheduler.schedule(new ApplyRule(match, group));
+         }
++        return;
++      }
++      List<VolcanoRuleMatch> explores = matches.get(TopDownRuleQueue.Promise.EXPLORATION);
++      if (explores != null && !explores.isEmpty()) {
++        scheduler.schedule(this);
++        scheduler.schedule(new ApplyRule(explores.remove(0), group));
++        return;
+       }
++
++      // If RelSets get merged, the optimized flag would be cleared
++      group.setOptimized();
+     }
+ 
+     @Override public void describe(TaskDescriptor desc) {
+-      desc.item("mExpr", mExpr).item("group", group);
++      desc.item("group", group);
+     }
++  }
+ 
+-    @Override public RelSubset group() {
+-      return group;
++  /**
++   * Interface for task scheduler.
++   */
++  interface TaskScheduler {
++    void schedule(Task task);
++    void drive(TaskDescriptor descriptor);
++    void clear();
++  }
++
++  /**
++   * A simple implementation of task scheduler, using a stack to manage tasks.
++   */
++  private static class SimpleTaskScheduler implements TaskScheduler {
++    private final Stack<Task> tasks = new Stack<>();
++
++    @Override public void schedule(Task task) {
++      tasks.push(task);
+     }
+ 
+-    @Override public boolean exploring() {
+-      return false;
++    @Override public void clear() {
++      tasks.clear();
+     }
+ 
+-    @Override public boolean onProduce(RelNode node) {
+-      passThroughCache.add(node);
+-      return true;
++    @Override public void drive(TaskDescriptor descriptor) {
++      while (!tasks.isEmpty()) {
++        Task task = tasks.pop();
++        descriptor.log(task);
++        task.perform();
++      }
+     }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleQueue.java
+index 4b92b381a..e38daa823 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/TopDownRuleQueue.java
+@@ -17,25 +17,34 @@
+ package org.apache.calcite.plan.volcano;
+ 
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.util.Pair;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+-import java.util.ArrayDeque;
+-import java.util.Deque;
++import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.HashSet;
+-import java.util.Iterator;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+-import java.util.function.Predicate;
+ 
+ /**
+  * A rule queue that manages rule matches for cascades planner.
+  */
+ class TopDownRuleQueue extends RuleQueue {
+ 
+-  private final Map<RelNode, Deque<VolcanoRuleMatch>> matches = new HashMap<>();
++  /**
++   * A simplified way to simulate the promise mechanism.
++   */
++  enum Promise {
++    PRUNED,
++    EXPLORATION,
++    IMPLEMENTATION,
++    SUBSTITUTION
++  }
++
++  private final Map<RelSet, TopDownRuleMatchList> logicalMatches = new HashMap<>();
++
++  private final Map<RelNode, List<VolcanoRuleMatch>> physicalMatches = new HashMap<>();
+ 
+   private final Set<String> names = new HashSet<>();
+ 
+@@ -43,55 +52,170 @@ class TopDownRuleQueue extends RuleQueue {
+     super(planner);
+   }
+ 
+-  @Override public void addMatch(VolcanoRuleMatch match) {
+-    RelNode rel = match.rel(0);
+-    Deque<VolcanoRuleMatch> queue = matches.
+-        computeIfAbsent(rel, id -> new ArrayDeque<>());
+-    addMatch(match, queue);
+-  }
+-
+-  private void addMatch(VolcanoRuleMatch match, Deque<VolcanoRuleMatch> queue) {
++  public void addMatch(VolcanoRuleMatch match) {
+     if (!names.add(match.toString())) {
+       return;
+     }
+ 
+-    // The substitution rule would be applied first though it is added at the end of the queue.
+-    // The process looks like:
+-    //   1) put the non-substitution rule at the front and substitution rule at the end of the queue
+-    //   2) get each rule from the queue in order from first to last and generate an ApplyRule task
+-    //   3) push each ApplyRule task into the task stack
+-    // As a result, substitution rule is executed first since the ApplyRule(substitution) task is
+-    // popped earlier than the ApplyRule(non-substitution) task from the stack.
+-    if (!planner.isSubstituteRule(match)) {
+-      queue.addFirst(match);
++    RelNode rel = match.rel(0);
++    if (planner.isLogical(rel)) {
++      logicalMatches.computeIfAbsent(
++          planner.getSet(rel), r -> new TopDownRuleMatchList()).add(match);
+     } else {
+-      queue.addLast(match);
++      physicalMatches.computeIfAbsent(rel, r -> new ArrayList<>()).add(match);
+     }
+   }
+ 
+-  public @Nullable VolcanoRuleMatch popMatch(Pair<RelNode, Predicate<VolcanoRuleMatch>> category) {
+-    Deque<VolcanoRuleMatch> queue = matches.get(category.left);
+-    if (queue == null) {
+-      return null;
+-    }
+-    Iterator<VolcanoRuleMatch> iterator = queue.iterator();
+-    while (iterator.hasNext()) {
+-      VolcanoRuleMatch next = iterator.next();
+-      if (category.right != null && !category.right.test(next)) {
+-        continue;
++  @Override public @Nullable VolcanoRuleMatch popMatch() {
++    for (TopDownRuleMatchList value : logicalMatches.values()) {
++      if (value != null) {
++        for (List<VolcanoRuleMatch> matches : value.ruleMatchLists) {
++          if (matches != null && !matches.isEmpty()) {
++            return matches.remove(matches.size() - 1);
++          }
++        }
+       }
+-      iterator.remove();
+-      if (!skipMatch(next)) {
+-        return next;
++    }
++    for (List<VolcanoRuleMatch> matches : physicalMatches.values()) {
++      if (matches != null && matches.size() > 0) {
++        return matches.remove(matches.size() - 1);
+       }
+     }
+     return null;
+   }
+ 
+-  @Override public boolean clear() {
+-    boolean empty = matches.isEmpty();
+-    matches.clear();
++  /**
++   * Gets the TopDownRuleMatchList associated with the corresponding RelSet.
++   * This call is somewhat coupled with the rule driver in order to reduce
++   * some overhead as it is frequently called.
++   */
++  TopDownRuleMatchList getMatchList(RelSet set) {
++    return logicalMatches.get(set);
++  }
++
++  @Nullable List<VolcanoRuleMatch> getMatchForPhysicalNode(RelNode node) {
++    List<VolcanoRuleMatch> matches = physicalMatches.get(node);
++    if (matches != null && matches.isEmpty()) {
++      physicalMatches.remove(node);
++      return null;
++    }
++    return matches;
++  }
++
++  /**
++   * Prune a rule match according to cost bounds.
++   * Pruned matches are not dumped so that it could be recovered
++   * in some corner cases.
++   */
++  public void prune(RelSet set, VolcanoRuleMatch match) {
++    TopDownRuleMatchList matches = logicalMatches.get(set);
++    if (matches != null) {
++      matches.pruned(match);
++    }
++  }
++
++  /**
++   * Recover pruned matches for a RelSet.
++   */
++  public void recover(RelSet set) {
++    TopDownRuleMatchList matches = logicalMatches.get(set);
++    if (matches != null) {
++      matches.restorePruned();
++    }
++  }
++
++  @Override public void clear() {
++    logicalMatches.clear();
++    physicalMatches.clear();
+     names.clear();
+-    return !empty;
++  }
++
++  /**
++   * Merge their rule queues when two RelSet are merged.
++   */
++  public void onSetMerged(RelSet dest, RelSet src) {
++    TopDownRuleMatchList other = logicalMatches.get(src);
++    if (other != null) {
++      TopDownRuleMatchList current = logicalMatches.get(dest);
++      if (current == null) {
++        logicalMatches.put(dest, other);
++      } else {
++        current.mergeWith(other);
++      }
++    }
++  }
++
++  @Nullable Promise promise(VolcanoRuleMatch match) {
++    if (skipMatch(match)) {
++      return null;
++    }
++    if (planner.isSubstituteRule(match)) {
++      return Promise.SUBSTITUTION;
++    }
++    if (planner.isTransformationRule(match)) {
++      return Promise.EXPLORATION;
++    }
++    return Promise.IMPLEMENTATION;
++  }
++
++  /**
++   * A simplified priority queue for rule matches, with priorities
++   * Substitution rule > Implementation rule > Exploration rule.
++   */
++  class TopDownRuleMatchList {
++    private final List<List<VolcanoRuleMatch>> ruleMatchLists;
++
++    TopDownRuleMatchList() {
++      ruleMatchLists = new ArrayList<>();
++      for (Promise ignored : Promise.values()) {
++        ruleMatchLists.add(null);
++      }
++    }
++
++    @Nullable List<VolcanoRuleMatch> get(Promise promise) {
++      return ruleMatchLists.get(promise.ordinal());
++    }
++
++    private void add(VolcanoRuleMatch match) {
++      Promise p = promise(match);
++      if (p != null) {
++        add(p, match);
++      }
++    }
++
++    private void add(Promise p, VolcanoRuleMatch match) {
++      List<VolcanoRuleMatch> matches = ruleMatchLists.get(p.ordinal());
++      if (matches == null) {
++        matches = new ArrayList<>();
++        ruleMatchLists.set(p.ordinal(), matches);
++      }
++      matches.add(match);
++    }
++
++    private void mergeWith(TopDownRuleMatchList other) {
++      for (int i = 0; i < ruleMatchLists.size(); i++) {
++        List<VolcanoRuleMatch> otherList = other.ruleMatchLists.get(i);
++        if (otherList != null) {
++          List<VolcanoRuleMatch> thisList = ruleMatchLists.get(i);
++          if (thisList == null) {
++            ruleMatchLists.set(i, otherList);
++          } else {
++            thisList.addAll(otherList);
++          }
++        }
++      }
++    }
++
++    private void pruned(VolcanoRuleMatch match) {
++      add(Promise.PRUNED, match);
++    }
++
++    private void restorePruned() {
++      List<VolcanoRuleMatch> pruned = ruleMatchLists.get(0);
++      if (pruned != null) {
++        ruleMatchLists.set(0, null);
++        pruned.forEach(this::add);
++      }
++    }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index c40a980ab..b3342aa55 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -198,6 +198,11 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+    */
+   boolean topDownOpt = CalciteSystemProperty.TOPDOWN_OPT.value();
+ 
++  /**
++   * Whether to apply logical pruning aggresively.
++   */
++  boolean aggressivePruning = CalciteSystemProperty.AGGRESSIVE_PRUNING.value();
++
+   /**
+    * Extra roots for explorations.
+    */
+@@ -242,7 +247,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+   @EnsuresNonNull("ruleDriver")
+   private void initRuleQueue() {
+     if (topDownOpt) {
+-      ruleDriver = new TopDownRuleDriver(this);
++      ruleDriver = new TopDownRuleDriver(this, aggressivePruning);
+     } else {
+       ruleDriver = new IterativeRuleDriver(this);
+     }
+@@ -408,6 +413,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     this.materializations.clear();
+     this.latticeByName.clear();
+     this.provenanceMap.clear();
++    this.nonRootOperandClass = null;
+   }
+ 
+   @Override public boolean addRule(RelOptRule rule) {
+@@ -1178,9 +1184,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+       ensureRootConverters();
+     }
+ 
+-    if (ruleDriver != null) {
+-      ruleDriver.onSetMerged(set1);
+-    }
++    ruleDriver.onSetMerged(set1, set2);
+     return set1;
+   }
+ 
+@@ -1410,10 +1414,6 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+       // ignore
+     }
+ 
+-    if (ruleDriver != null) {
+-      ruleDriver.onProduce(rel, subset);
+-    }
+-
+     return subset;
+   }
+ 
+@@ -1519,8 +1519,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+    */
+   @API(since = "1.24", status = API.Status.EXPERIMENTAL)
+   public boolean isLogical(RelNode rel) {
+-    return !(rel instanceof PhysicalNode)
+-        && rel.getConvention() != rootConvention;
++    return rel.getConvention() == Convention.NONE;
+   }
+ 
+   /**
+@@ -1545,39 +1544,21 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     return match.getRule() instanceof TransformationRule;
+   }
+ 
+-
+-  /**
+-   * Gets the lower bound cost of a relational operator.
+-   *
+-   * @param rel The rel node
+-   * @return The lower bound cost of the given rel. The value is ensured NOT NULL.
+-   */
+-  @API(since = "1.24", status = API.Status.EXPERIMENTAL)
+-  protected RelOptCost getLowerBound(RelNode rel) {
+-    RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+-    RelOptCost lowerBound = mq.getLowerBoundCost(rel, this);
+-    if (lowerBound == null) {
+-      return zeroCost;
+-    }
+-    return lowerBound;
+-  }
+-
+-  /**
+-   * Gets the upper bound of its inputs.
+-   * Allow users to overwrite this method as some implementations may have
+-   * different cost model on some RelNodes, like Spool.
+-   */
+-  @API(since = "1.24", status = API.Status.EXPERIMENTAL)
+-  protected RelOptCost upperBoundForInputs(
+-      RelNode mExpr, RelOptCost upperBound) {
+-    if (!upperBound.isInfinite()) {
+-      RelOptCost rootCost = mExpr.getCluster()
+-          .getMetadataQuery().getNonCumulativeCost(mExpr);
+-      if (rootCost != null && !rootCost.isInfinite()) {
+-        return upperBound.minus(rootCost);
++  @Nullable private Set<Class<? extends RelNode>> nonRootOperandClass = null;
++  @API(status = API.Status.EXPERIMENTAL)
++  public boolean nonRootOperandsContainsClass(Class<? extends RelNode> clz) {
++    if (nonRootOperandClass == null) {
++      nonRootOperandClass = new HashSet<>();
++      for (RelOptRule rule : getRules()) {
++        for (RelOptRuleOperand op : rule.getOperands()) {
++          if (op.ordinalInRule == 0) {
++            continue;
++          }
++          nonRootOperandClass.add(op.getMatchedClass());
++        }
+       }
+     }
+-    return upperBound;
++    return nonRootOperandClass.contains(clz);
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/BuiltInMetadata.java b/core/src/main/java/org/apache/calcite/rel/metadata/BuiltInMetadata.java
+index 614cc1550..52b0e3568 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/BuiltInMetadata.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/BuiltInMetadata.java
+@@ -19,7 +19,6 @@ package org.apache.calcite.rel.metadata;
+ import org.apache.calcite.plan.RelOptCost;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptPredicateList;
+-import org.apache.calcite.plan.volcano.VolcanoPlanner;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelDistribution;
+ import org.apache.calcite.rel.RelNode;
+@@ -625,21 +624,6 @@ public abstract class BuiltInMetadata {
+     }
+   }
+ 
+-  /** Metadata to get the lower bound cost of a RelNode. */
+-  public interface LowerBoundCost extends Metadata {
+-    MetadataDef<LowerBoundCost> DEF = MetadataDef.of(LowerBoundCost.class,
+-        LowerBoundCost.Handler.class, BuiltInMethod.LOWER_BOUND_COST.method);
+-
+-    /** Returns the lower bound cost of a RelNode. */
+-    RelOptCost getLowerBoundCost(VolcanoPlanner planner);
+-
+-    /** Handler API. */
+-    interface Handler extends MetadataHandler<LowerBoundCost> {
+-      RelOptCost getLowerBoundCost(
+-          RelNode r, RelMetadataQuery mq, VolcanoPlanner planner);
+-    }
+-  }
+-
+   /** Metadata about the memory use of an operator. */
+   public interface Memory extends Metadata {
+     MetadataDef<Memory> DEF = MetadataDef.of(Memory.class,
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/DefaultRelMetadataProvider.java b/core/src/main/java/org/apache/calcite/rel/metadata/DefaultRelMetadataProvider.java
+index 2729ab2b9..4631092a8 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/DefaultRelMetadataProvider.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/DefaultRelMetadataProvider.java
+@@ -55,7 +55,6 @@ public class DefaultRelMetadataProvider extends ChainedRelMetadataProvider {
+             RelMdSize.SOURCE,
+             RelMdParallelism.SOURCE,
+             RelMdDistribution.SOURCE,
+-            RelMdLowerBoundCost.SOURCE,
+             RelMdMemory.SOURCE,
+             RelMdDistinctRowCount.SOURCE,
+             RelMdSelectivity.SOURCE,
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdLowerBoundCost.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdLowerBoundCost.java
+deleted file mode 100644
+index b54f2d070..000000000
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdLowerBoundCost.java
++++ /dev/null
+@@ -1,78 +0,0 @@
+-/*
+- * Licensed to the Apache Software Foundation (ASF) under one or more
+- * contributor license agreements.  See the NOTICE file distributed with
+- * this work for additional information regarding copyright ownership.
+- * The ASF licenses this file to you under the Apache License, Version 2.0
+- * (the "License"); you may not use this file except in compliance with
+- * the License.  You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-package org.apache.calcite.rel.metadata;
+-
+-import org.apache.calcite.plan.RelOptCost;
+-import org.apache.calcite.plan.volcano.RelSubset;
+-import org.apache.calcite.plan.volcano.VolcanoPlanner;
+-import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.metadata.BuiltInMetadata.LowerBoundCost;
+-
+-import org.checkerframework.checker.nullness.qual.Nullable;
+-
+-/**
+- * Default implementations of the
+- * {@link BuiltInMetadata.LowerBoundCost}
+- * metadata provider for the standard algebra.
+- */
+-public class RelMdLowerBoundCost implements MetadataHandler<LowerBoundCost> {
+-
+-  public static final RelMetadataProvider SOURCE =
+-      ReflectiveRelMetadataProvider.reflectiveSource(
+-          new RelMdLowerBoundCost(), LowerBoundCost.Handler.class);
+-
+-  //~ Constructors -----------------------------------------------------------
+-
+-  protected RelMdLowerBoundCost() {}
+-
+-  //~ Methods ----------------------------------------------------------------
+-
+-  @Override public MetadataDef<LowerBoundCost> getDef() {
+-    return BuiltInMetadata.LowerBoundCost.DEF;
+-  }
+-
+-  public @Nullable RelOptCost getLowerBoundCost(RelSubset subset,
+-      RelMetadataQuery mq, VolcanoPlanner planner) {
+-
+-    if (planner.isLogical(subset)) {
+-      // currently only support physical, will improve in the future
+-      return null;
+-    }
+-
+-    return subset.getWinnerCost();
+-  }
+-
+-  public @Nullable RelOptCost getLowerBoundCost(RelNode node,
+-      RelMetadataQuery mq, VolcanoPlanner planner) {
+-    if (planner.isLogical(node)) {
+-      // currently only support physical, will improve in the future
+-      return null;
+-    }
+-
+-    RelOptCost selfCost = mq.getNonCumulativeCost(node);
+-    if (selfCost != null && selfCost.isInfinite()) {
+-      selfCost = null;
+-    }
+-    for (RelNode input : node.getInputs()) {
+-      RelOptCost lb = mq.getLowerBoundCost(input, planner);
+-      if (lb != null) {
+-        selfCost = selfCost == null ? lb : selfCost.plus(lb);
+-      }
+-    }
+-    return selfCost;
+-  }
+-}
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMetadataQuery.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMetadataQuery.java
+index d05e70140..d719372cc 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMetadataQuery.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMetadataQuery.java
+@@ -19,7 +19,6 @@ package org.apache.calcite.rel.metadata;
+ import org.apache.calcite.plan.RelOptCost;
+ import org.apache.calcite.plan.RelOptPredicateList;
+ import org.apache.calcite.plan.RelOptTable;
+-import org.apache.calcite.plan.volcano.VolcanoPlanner;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelDistribution;
+ import org.apache.calcite.rel.RelDistributions;
+@@ -104,7 +103,6 @@ public class RelMetadataQuery extends RelMetadataQueryBase {
+   private BuiltInMetadata.Selectivity.Handler selectivityHandler;
+   private BuiltInMetadata.Size.Handler sizeHandler;
+   private BuiltInMetadata.UniqueKeys.Handler uniqueKeysHandler;
+-  private BuiltInMetadata.LowerBoundCost.Handler lowerBoundCostHandler;
+ 
+   /**
+    * Creates the instance with {@link JaninoRelMetadataProvider} instance
+@@ -142,7 +140,6 @@ public class RelMetadataQuery extends RelMetadataQueryBase {
+     this.selectivityHandler = initialHandler(BuiltInMetadata.Selectivity.Handler.class);
+     this.sizeHandler = initialHandler(BuiltInMetadata.Size.Handler.class);
+     this.uniqueKeysHandler = initialHandler(BuiltInMetadata.UniqueKeys.Handler.class);
+-    this.lowerBoundCostHandler = initialHandler(BuiltInMetadata.LowerBoundCost.Handler.class);
+   }
+ 
+   private RelMetadataQuery(JaninoRelMetadataProvider metadataProvider,
+@@ -171,7 +168,6 @@ public class RelMetadataQuery extends RelMetadataQueryBase {
+     this.selectivityHandler = prototype.selectivityHandler;
+     this.sizeHandler = prototype.sizeHandler;
+     this.uniqueKeysHandler = prototype.uniqueKeysHandler;
+-    this.lowerBoundCostHandler = prototype.lowerBoundCostHandler;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -878,18 +874,4 @@ public class RelMetadataQuery extends RelMetadataQueryBase {
+       }
+     }
+   }
+-
+-  /**
+-   * Returns the lower bound cost of a RelNode.
+-   */
+-  public @Nullable RelOptCost getLowerBoundCost(RelNode rel, VolcanoPlanner planner) {
+-    for (;;) {
+-      try {
+-        return lowerBoundCostHandler.getLowerBoundCost(rel, this, planner);
+-      } catch (JaninoRelMetadataProvider.NoHandler e) {
+-        lowerBoundCostHandler =
+-            revise(BuiltInMetadata.LowerBoundCost.Handler.class);
+-      }
+-    }
+-  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 510baf173..41e155ed9 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -52,7 +52,6 @@ import org.apache.calcite.linq4j.function.Predicate2;
+ import org.apache.calcite.linq4j.tree.FunctionExpression;
+ import org.apache.calcite.linq4j.tree.Primitive;
+ import org.apache.calcite.linq4j.tree.Types;
+-import org.apache.calcite.plan.volcano.VolcanoPlanner;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.AllPredicates;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.Collation;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.ColumnOrigin;
+@@ -62,7 +61,6 @@ import org.apache.calcite.rel.metadata.BuiltInMetadata.DistinctRowCount;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.Distribution;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.ExplainVisibility;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.ExpressionLineage;
+-import org.apache.calcite.rel.metadata.BuiltInMetadata.LowerBoundCost;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.MaxRowCount;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.Memory;
+ import org.apache.calcite.rel.metadata.BuiltInMetadata.MinRowCount;
+@@ -576,8 +574,6 @@ public enum BuiltInMethod {
+   AVERAGE_COLUMN_SIZES(Size.class, "averageColumnSizes"),
+   IS_PHASE_TRANSITION(Parallelism.class, "isPhaseTransition"),
+   SPLIT_COUNT(Parallelism.class, "splitCount"),
+-  LOWER_BOUND_COST(LowerBoundCost.class, "getLowerBoundCost",
+-      VolcanoPlanner.class),
+   MEMORY(Memory.class, "memory"),
+   CUMULATIVE_MEMORY_WITHIN_PHASE(Memory.class, "cumulativeMemoryWithinPhase"),
+   CUMULATIVE_MEMORY_WITHIN_PHASE_SPLIT(Memory.class,
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+index ec61039f8..50131d62a 100644
+--- a/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/VolcanoPlannerTest.java
+@@ -40,7 +40,6 @@ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.rules.CoreRules;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.tools.RelBuilder;
+-import org.apache.calcite.util.Pair;
+ 
+ import org.apache.commons.lang.exception.ExceptionUtils;
+ 
+@@ -585,12 +584,7 @@ class VolcanoPlannerTest {
+     // as the related node has been pruned
+     RuleQueue ruleQueue = planner.ruleDriver.getRuleQueue();
+     while (true) {
+-      VolcanoRuleMatch ruleMatch;
+-      if (ruleQueue instanceof IterativeRuleQueue) {
+-        ruleMatch = ((IterativeRuleQueue) ruleQueue).popMatch();
+-      } else {
+-        ruleMatch = ((TopDownRuleQueue) ruleQueue).popMatch(Pair.of(leafRel, null));
+-      }
++      VolcanoRuleMatch ruleMatch = ruleQueue.popMatch();
+       if (ruleMatch == null) {
+         break;
+       }
+diff --git a/core/src/test/java/org/apache/calcite/rel/metadata/janino/RelMetadataHandlerGeneratorUtilTest.java b/core/src/test/java/org/apache/calcite/rel/metadata/janino/RelMetadataHandlerGeneratorUtilTest.java
+index 7998ccb27..eaf075ba1 100644
+--- a/core/src/test/java/org/apache/calcite/rel/metadata/janino/RelMetadataHandlerGeneratorUtilTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/metadata/janino/RelMetadataHandlerGeneratorUtilTest.java
+@@ -78,10 +78,6 @@ class RelMetadataHandlerGeneratorUtilTest {
+     testGenerateHandler(BuiltInMetadata.ExpressionLineage.Handler.class);
+   }
+ 
+-  @Test void testLowerBoundCostGenerateHandler() {
+-    testGenerateHandler(BuiltInMetadata.LowerBoundCost.Handler.class);
+-  }
+-
+   @Test void testMaxRowCountGenerateHandler() {
+     testGenerateHandler(BuiltInMetadata.MaxRowCount.Handler.class);
+   }
+diff --git a/core/src/test/resources/org/apache/calcite/test/TopDownOptTest.xml b/core/src/test/resources/org/apache/calcite/test/TopDownOptTest.xml
+index a2eba172f..5d566956a 100644
+--- a/core/src/test/resources/org/apache/calcite/test/TopDownOptTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/TopDownOptTest.xml
+@@ -94,11 +94,11 @@ LogicalSort(sort0=[$1], dir0=[ASC])
+     </Resource>
+     <Resource name="planAfter">
+       <![CDATA[
+-EnumerableCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{7}])
+-  EnumerableSort(sort0=[$1], dir0=[ASC])
++EnumerableSort(sort0=[$1], dir0=[ASC])
++  EnumerableCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{7}])
+     EnumerableTableScan(table=[[CATALOG, SALES, EMP]])
+-  EnumerableFilter(condition=[=($cor0.DEPTNO, $0)])
+-    EnumerableTableScan(table=[[CATALOG, SALES, DEPT]])
++    EnumerableFilter(condition=[=($cor0.DEPTNO, $0)])
++      EnumerableTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -144,11 +144,11 @@ LogicalSort(sort0=[$1], dir0=[ASC])
+     </Resource>
+     <Resource name="planAfter">
+       <![CDATA[
+-EnumerableCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])
+-  EnumerableSort(sort0=[$1], dir0=[ASC])
++EnumerableSort(sort0=[$1], dir0=[ASC])
++  EnumerableCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])
+     EnumerableTableScan(table=[[CATALOG, SALES, EMP]])
+-  EnumerableFilter(condition=[=($cor0.DEPTNO, $0)])
+-    EnumerableTableScan(table=[[CATALOG, SALES, DEPT]])
++    EnumerableFilter(condition=[=($cor0.DEPTNO, $0)])
++      EnumerableTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -197,12 +197,12 @@ LogicalSort(sort0=[$1], dir0=[ASC])
+     </Resource>
+     <Resource name="planAfter">
+       <![CDATA[
+-EnumerableCorrelate(correlation=[$cor2], joinType=[semi], requiredColumns=[{0}])
+-  EnumerableSort(sort0=[$1], dir0=[ASC])
++EnumerableSort(sort0=[$1], dir0=[ASC])
++  EnumerableCorrelate(correlation=[$cor2], joinType=[semi], requiredColumns=[{0}])
+     EnumerableTableScan(table=[[CATALOG, SALES, DEPT]])
+-  EnumerableFilter(condition=[=($cor2.DEPTNO, $0)])
+-    EnumerableProject(DEPTNO=[$7], $f0=[true])
+-      EnumerableTableScan(table=[[CATALOG, SALES, EMP]])
++    EnumerableFilter(condition=[=($cor2.DEPTNO, $0)])
++      EnumerableProject(DEPTNO=[$7], $f0=[true])
++        EnumerableTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

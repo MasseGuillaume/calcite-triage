@@ -1,0 +1,135 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+index 92d0889ba..351c3be7f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+@@ -133,4 +133,7 @@ public abstract class SqlAbstractConformance implements SqlConformance {
+     return SqlConformanceEnum.DEFAULT.semantics();
+   }
+ 
++  @Override public boolean varcharStringLiterals() {
++    return SqlConformanceEnum.DEFAULT.varcharStringLiterals();
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+index 15902fb0e..5879f0604 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+@@ -529,4 +529,12 @@ public interface SqlConformance {
+    * </ul>
+    */
+   SqlLibrary semantics();
++
++  /**
++   * Controls the type of string literals.  By default they are CHAR, however, this
++   * is not case most commercial database.
++   *
++   * <p>Postgres as well as {@link SqlConformanceEnum#MYSQL_5} has this behavior.
++   */
++  boolean varcharStringLiterals();
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+index aaeda4807..81e45af92 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+@@ -407,4 +407,12 @@ public enum SqlConformanceEnum implements SqlConformance {
+     }
+   }
+ 
++  @Override public boolean varcharStringLiterals() {
++    switch (this) {
++    case MYSQL_5:
++      return true;
++    default:
++      return false;
++    }
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 2812ae58b..4ab1adc47 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -45,6 +45,7 @@ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlBasicCall;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlCallBinding;
++import org.apache.calcite.sql.SqlCharStringLiteral;
+ import org.apache.calcite.sql.SqlDataTypeSpec;
+ import org.apache.calcite.sql.SqlDelete;
+ import org.apache.calcite.sql.SqlDynamicParam;
+@@ -6249,7 +6250,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+ 
+     @Override public RelDataType visit(SqlLiteral literal) {
+-      return literal.createSqlType(typeFactory);
++      RelDataType relDataType = literal.createSqlType(typeFactory);
++      if (literal instanceof SqlCharStringLiteral
++          && config.sqlConformance().varcharStringLiterals()) {
++        return typeFactory.createSqlType(SqlTypeName.VARCHAR,
++            relDataType.getPrecision());
++      }
++      return relDataType;
+     }
+ 
+     @Override public RelDataType visit(SqlCall call) {
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
+index 0c3297416..ffd1359f2 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlNodeToRexConverterImpl.java
+@@ -109,7 +109,14 @@ public class SqlNodeToRexConverterImpl implements SqlNodeToRexConverter {
+       return rexBuilder.makeApproxLiteral(literal.getValueAs(BigDecimal.class));
+ 
+     case CHAR:
+-      return rexBuilder.makeCharLiteral(literal.getValueAs(NlsString.class));
++      NlsString string = literal.getValueAs(NlsString.class);
++      RexLiteral rexliteral = rexBuilder.makeCharLiteral(string);
++      if (cx.getValidator().config().sqlConformance().varcharStringLiterals()) {
++        RelDataType varCharType =
++            typeFactory.createSqlType(SqlTypeName.VARCHAR, string.getValue().length());
++        return rexBuilder.makeCast(varCharType, rexliteral);
++      }
++      return rexliteral;
+     case BOOLEAN:
+       return rexBuilder.makeLiteral(literal.getValueAs(Boolean.class));
+     case BINARY:
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index a6c2e6a02..48e25a9c6 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -4183,6 +4183,14 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).trim(true).ok();
+   }
+ 
++  @Test public void testMysqlStringLiteralType() {
++    final String sql = ""
++        + "select 'foo ' = 'foo', 'foo ' = CAST('foo' AS CHAR(3)), CAST('foo ' AS VARCHAR(4))";
++    sql(sql)
++        .conformance(SqlConformanceEnum.MYSQL_5)
++        .ok();
++  }
++
+   /**
+    * Visitor that checks that every {@link RelNode} in a tree is valid.
+    *
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 6eed6e8fd..ba11acd0e 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -7419,6 +7419,18 @@ from dept]]>
+             <![CDATA[
+ LogicalProject(EXPR$0=[COMPOSITE($0)])
+   LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testMysqlStringLiteralType">
++        <Resource name="sql">
++            <![CDATA[
++select 'foo ' = 'foo', 'foo ' = CAST('foo' AS CHAR(3)), CAST('foo ' AS VARCHAR(4))
++]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalValues(tuples=[[{ false, false, 'foo ' }]])
+ ]]>
+         </Resource>
+     </TestCase>

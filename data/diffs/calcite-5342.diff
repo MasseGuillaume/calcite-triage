@@ -1,0 +1,205 @@
+diff --git a/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraLimit.java b/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraLimit.java
+index ee5f6aa77..e3f091d0a 100644
+--- a/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraLimit.java
++++ b/cassandra/src/main/java/org/apache/calcite/adapter/cassandra/CassandraLimit.java
+@@ -59,10 +59,10 @@ public class CassandraLimit extends SingleRel implements CassandraRel {
+   @Override public void implement(Implementor implementor) {
+     implementor.visitChild(0, getInput());
+     if (offset != null) {
+-      implementor.offset = RexLiteral.intValue(offset);
++      implementor.offset = RexLiteral.bigDecimalValue(offset).intValueExact();
+     }
+     if (fetch != null) {
+-      implementor.fetch = RexLiteral.intValue(fetch);
++      implementor.fetch = RexLiteral.bigDecimalValue(fetch).intValueExact();
+     }
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java b/core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java
+index 9a3940dff..5ed51f7ca 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/DateRangeRules.java
+@@ -525,8 +525,14 @@ public abstract class DateRangeRules {
+       }
+       final RangeSet<Calendar> s2 = TreeRangeSet.create();
+       final int rangeCountMark = rangeExpansionLimiter.mark();
++      final long longV = RexLiteral.longValue(literal);
++      if (longV > Integer.MAX_VALUE || longV < Integer.MIN_VALUE) {
++        // EXTRACT returns a BIGINT, so the literal may be outside the range
++        // of int; leave the predicate unchanged instead of throwing
++        return originalCall;
++      }
+       // Calendar.MONTH is 0-based
+-      final int v = RexLiteral.intValue(literal)
++      final int v = (int) longV
+           - (timeUnit == TimeUnitRange.MONTH ? 1 : 0);
+ 
+       if (!isValid(v, timeUnit)) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+index a51480691..dd9765e78 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexLiteral.java
+@@ -1291,7 +1291,18 @@ public class RexLiteral extends RexNode {
+   }
+ 
+   /** Returns the value of a literal, cast, or unary minus, as an int;
+-   * never null. */
++   * never null.
++   *
++   * @deprecated Narrowing the value to an {@code int} is error-prone: this
++   *     method throws if the value does not fit in an {@code int}, and
++   *     silently drops fractional digits. Use {@link #longValue},
++   *     {@link #bigDecimalValue} or {@link #numberValue} instead, and narrow
++   *     explicitly (for example, via {@link BigDecimal#intValueExact()}) if
++   *     an {@code int} is required. See
++   *     <a href="https://issues.apache.org/jira/browse/CALCITE-4531">
++   *     [CALCITE-4531]</a>.
++   */
++  @Deprecated // to be removed before 2.0
+   public static int intValue(RexNode node) {
+     final Number number = numberValue(node);
+     long longValue = number.longValue();
+diff --git a/core/src/test/java/org/apache/calcite/rel/rules/DateRangeRulesTest.java b/core/src/test/java/org/apache/calcite/rel/rules/DateRangeRulesTest.java
+index 3928c40a8..196013b48 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rules/DateRangeRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rules/DateRangeRulesTest.java
+@@ -32,6 +32,7 @@ import com.google.common.collect.ImmutableSet;
+ import org.hamcrest.Matcher;
+ import org.junit.jupiter.api.Test;
+ 
++import java.math.BigDecimal;
+ import java.util.Calendar;
+ import java.util.Set;
+ 
+@@ -358,6 +359,24 @@ class DateRangeRulesTest {
+             + " AND(>=($9, 2010-02-01 00:00:00), <($9, 2010-03-01 00:00:00)), false)"));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4531">[CALCITE-4531]
++   * Deprecate RexLiteral#intValue since it performs silent truncation</a>.
++   *
++   * <p>EXTRACT returns a BIGINT, so a comparison may involve a value that does
++   * not fit in an {@code int}. The comparison is left unchanged rather than
++   * failing with an overflow.
++   */
++  @Test void testExtractRewriteForHugeValueComparison() {
++    final Fixture2 f = new Fixture2();
++    final RexNode huge =
++        f.rexBuilder.makeBigintLiteral(BigDecimal.valueOf(3_000_000_000L));
++    checkDateRange(f, f.eq(f.exYearD, huge),
++        is("=(EXTRACT(FLAG(YEAR), $8), 3000000000)"));
++    checkDateRange(f, f.lt(f.exYearTs, huge),
++        is("<(EXTRACT(FLAG(YEAR), $9), 3000000000)"));
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-7762">[CALCITE-7762]
+    * DateRangeRules may produce incorrect ranges, hang, or excessively expand
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index d975c5a56..6c478e2b8 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -3920,6 +3920,42 @@ public class JdbcTest {
+             + "empid=200; deptno=20; name=Eric; salary=8000.0; commission=500\n");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4531">[CALCITE-4531]
++   * Deprecate RexLiteral#intValue since it performs silent truncation</a>.
++   *
++   * <p>LIMIT greater than the maximum int value used to be silently
++   * truncated, so "limit 2^40" became "limit 0" and the query silently
++   * returned no rows. */
++  @Test void testLimitExceedsMaxInt() {
++    CalciteAssert.hr()
++        .query("select * from \"hr\".\"emps\"\n"
++            + "limit " + (1L << 40))
++        .returns(""
++            + "empid=100; deptno=10; name=Bill; salary=10000.0; commission=1000\n"
++            + "empid=200; deptno=20; name=Eric; salary=8000.0; commission=500\n"
++            + "empid=150; deptno=10; name=Sebastian; salary=7000.0; commission=null\n"
++            + "empid=110; deptno=10; name=Theodore; salary=11500.0; commission=250\n");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4531">[CALCITE-4531]
++   * Deprecate RexLiteral#intValue since it performs silent truncation</a>.
++   *
++   * <p>LIMIT of the maximum BIGINT value used to fail with
++   * "AssertionError" as the row count calculation truncated the value
++   * to a negative int. */
++  @Test void testLimitMaxLong() {
++    CalciteAssert.hr()
++        .query("select * from \"hr\".\"emps\"\n"
++            + "limit " + Long.MAX_VALUE)
++        .returns(""
++            + "empid=100; deptno=10; name=Bill; salary=10000.0; commission=1000\n"
++            + "empid=200; deptno=20; name=Eric; salary=8000.0; commission=500\n"
++            + "empid=150; deptno=10; name=Sebastian; salary=7000.0; commission=null\n"
++            + "empid=110; deptno=10; name=Theodore; salary=11500.0; commission=250\n");
++  }
++
+   /** Limit implemented using {@link Queryable#take}. Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-96">[CALCITE-96]
+    * LIMIT against a table in a clone schema causes
+diff --git a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidQuery.java b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidQuery.java
+index e6aa27b6b..f4cfdd405 100644
+--- a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidQuery.java
++++ b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidQuery.java
+@@ -502,7 +502,8 @@ public class DruidQuery extends AbstractRelNode implements BindableRel {
+         }
+         if (r instanceof Sort) {
+           final Sort sort = (Sort) r;
+-          if (sort.offset != null && RexLiteral.intValue(sort.offset) != 0) {
++          if (sort.offset != null
++              && RexLiteral.bigDecimalValue(sort.offset).signum() != 0) {
+             return litmus.fail("offset not supported");
+           }
+         }
+@@ -712,7 +713,8 @@ public class DruidQuery extends AbstractRelNode implements BindableRel {
+           numericCollationBitSetBuilder.set(fCol.getFieldIndex());
+         }
+       }
+-      fetch = sort.fetch != null ? RexLiteral.intValue(sort.fetch) : null;
++      fetch = sort.fetch != null
++          ? RexLiteral.bigDecimalValue(sort.fetch).intValueExact() : null;
+     }
+ 
+     if (i != rels.size()) {
+diff --git a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidRules.java b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidRules.java
+index ff64d44ed..6c19e4fd2 100644
+--- a/druid/src/main/java/org/apache/calcite/adapter/druid/DruidRules.java
++++ b/druid/src/main/java/org/apache/calcite/adapter/druid/DruidRules.java
+@@ -856,7 +856,8 @@ public class DruidRules {
+       // Either it is:
+       // - a pure limit above a query of type scan
+       // - a sort and limit on a dimension/metric part of the druid group by query
+-      if (sort.offset != null && RexLiteral.intValue(sort.offset) != 0) {
++      if (sort.offset != null
++          && RexLiteral.bigDecimalValue(sort.offset).signum() != 0) {
+         // offset not supported by Druid
+         return;
+       }
+diff --git a/druid/src/main/java/org/apache/calcite/adapter/druid/SubstringOperatorConversion.java b/druid/src/main/java/org/apache/calcite/adapter/druid/SubstringOperatorConversion.java
+index 1675bddd7..bd07ac76d 100644
+--- a/druid/src/main/java/org/apache/calcite/adapter/druid/SubstringOperatorConversion.java
++++ b/druid/src/main/java/org/apache/calcite/adapter/druid/SubstringOperatorConversion.java
+@@ -59,7 +59,7 @@ public class SubstringOperatorConversion implements DruidSqlOperatorConverter {
+     } else {
+       startIndex =
+           DruidExpressions.numberLiteral(
+-              RexLiteral.intValue(call.getOperands().get(1)) - 1);
++              RexLiteral.longValue(call.getOperands().get(1)) - 1);
+     }
+ 
+     if (call.getOperands().size() > 2) {
+@@ -76,7 +76,7 @@ public class SubstringOperatorConversion implements DruidSqlOperatorConverter {
+         // case length is a constant
+         length =
+             DruidExpressions.numberLiteral(
+-                RexLiteral.intValue(call.getOperands().get(2)));
++                RexLiteral.longValue(call.getOperands().get(2)));
+       }
+ 
+     } else {

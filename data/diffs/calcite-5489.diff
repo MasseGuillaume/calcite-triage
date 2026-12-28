@@ -1,0 +1,896 @@
+diff --git a/.github/workflows/labelled.yml b/.github/workflows/labelled.yml
+index f24a398be..ea186b46a 100644
+--- a/.github/workflows/labelled.yml
++++ b/.github/workflows/labelled.yml
+@@ -48,13 +48,25 @@ jobs:
+         with:
+           fetch-depth: 50
+       - name: 'Set up JDK 8'
++        id: test-jdk
+         uses: actions/setup-java@v6
+         with:
+           java-version: 8
+           distribution: 'zulu'
++      - name: 'Set up JDK 21 for Gradle'
++        uses: actions/setup-java@v6
++        with:
++          java-version: 21
++          distribution: 'zulu'
+       - uses: burrunan/gradle-cache-action@v3
+         name: Test
++        env:
++          TEST_JAVA_HOME: ${{ steps.test-jdk.outputs.path }}
+         with:
+           job-id: jdk8
+           remote-build-cache-proxy-enabled: false
+           arguments: --scan --no-parallel --no-daemon testSlow
++          properties: |
++            jdkTestVersion=8
++            jdkTestVendor=zulu
++            org.gradle.java.installations.fromEnv=TEST_JAVA_HOME
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index f4b8a9fc2..72980c079 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -100,8 +100,8 @@ jobs:
+           distribution: 'zulu'
+           # https://github.com/actions/setup-java/issues/559
+           architecture: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x64' }}
+-      # The last JDK set up becomes JAVA_HOME, which runs Gradle and the tests
+       - name: 'Set up JDK ${{ matrix.java_version }} (${{ matrix.java_distribution }}) for tests'
++        id: test-jdk
+         uses: actions/setup-java@v6
+         with:
+           java-version: ${{ matrix.java_version }}
+@@ -133,20 +133,34 @@ jobs:
+           # testExtraJvmArgs is unquoted on purpose: each argument is a separate word
+           "$JAVA_HOME/bin/java" $ORG_GRADLE_PROJECT_testExtraJvmArgs -XshowSettings:properties -version 2>&1 \
+             | grep -E '^ *(java\.version|java\.vendor|java\.vm\.name|user\.language|user\.country|user\.timezone|file\.encoding|os\.name|os\.arch) ='
++      - name: 'Set up JDK 21 for Gradle'
++        if: matrix.java_version != '21'
++        uses: actions/setup-java@v6
++        with:
++          java-version: 21
++          distribution: 'zulu'
+       - uses: burrunan/gradle-cache-action@v3
+         name: Test
++        env:
++          TEST_JAVA_HOME: ${{ steps.test-jdk.outputs.path }}
+         with:
+           job-id: jdk${{ matrix.java_version }}
+           remote-build-cache-proxy-enabled: false
+-          arguments: --scan --no-parallel --no-daemon -Pguava.version=${{ matrix.guava }} ${{ matrix.avatica == 'main' && '-Pcalcite.avatica.version=1.0.0-dev-main-SNAPSHOT -PenableMavenLocal' || '' }} tasks build ${{ matrix.javadoc && 'javadoc' || '' }}
++          arguments: --scan --no-parallel --no-daemon -Pguava.version=${{ matrix.guava }} ${{ matrix.avatica == 'main' && '-Pcalcite.avatica.version=1.0.0-dev-main-SNAPSHOT -PenableMavenLocal' || '' }} tasks build buildSqllineClasspath ${{ matrix.javadoc && 'javadoc' || '' }}
+           properties: |
++            jdkTestVersion=${{ matrix.java_version }}
++            jdkTestVendor=${{ matrix.java_distribution }}
++            org.gradle.java.installations.fromEnv=TEST_JAVA_HOME
+             org.gradle.java.installations.auto-download=false
+       - name: 'sqlline and sqlsh'
+         if: ${{ runner.os == 'Windows' }}
+         env:
++          CACHE_SQLLINE_CLASSPATH: 'Y'
+           JAVA_OPTS: "-Dcalcite.model.classes.allowed=org.apache."
++          TEST_JAVA_HOME: ${{ steps.test-jdk.outputs.path }}
+         shell: cmd
+         run: |
++          set "PATH=%TEST_JAVA_HOME%\bin;%PATH%"
+           call sqlline.bat -e '!quit'
+           echo.
+           echo Sqlline example/csv
+@@ -157,8 +171,11 @@ jobs:
+       - name: 'sqlline and sqlsh'
+         if: ${{ runner.os != 'Windows' }}
+         env:
++          CACHE_SQLLINE_CLASSPATH: 'Y'
+           JAVA_OPTS: "-Dcalcite.model.classes.allowed=org.apache."
++          TEST_JAVA_HOME: ${{ steps.test-jdk.outputs.path }}
+         run: |
++          export PATH="$TEST_JAVA_HOME/bin:$PATH"
+           ./sqlline -e '!quit'
+           echo
+           echo Sqlline example/csv
+@@ -176,7 +193,7 @@ jobs:
+       - uses: actions/checkout@v7
+         with:
+           fetch-depth: 50
+-      # Gradle 8.14 does not run on JDK 25, so Gradle runs on JDK 21 and javac comes from JDK 25
++      # Keep the Gradle daemon on a JDK supported by the bundled Kotlin formatter.
+       - name: 'Set up JDK 25 for compilation and JDK 21 for Gradle'
+         uses: actions/setup-java@v6
+         with:
+diff --git a/.github/workflows/matrix.mjs b/.github/workflows/matrix.mjs
+index b23d89ea2..57b3ff664 100644
+--- a/.github/workflows/matrix.mjs
++++ b/.github/workflows/matrix.mjs
+@@ -27,8 +27,7 @@ import { createGitHubMatrixBuilder, setGitHubOutput } from '@vlsi/github-actions
+ const { matrix } = createGitHubMatrixBuilder();
+ matrix.failOnUnsatisfiableFilters(true);
+ 
+-// The tests run on the JDK that runs Gradle. Gradle 8.14 runs on JDK 24 at
+-// most, so JDK 25 compiles the code but does not run the tests yet.
++// Gradle runs on JDK 21. The matrix selects the test toolchain.
+ matrix.addAxis({
+   name: 'java_version',
+   title: x => 'JDK ' + x,
+@@ -37,9 +36,8 @@ matrix.addAxis({
+ 
+ matrix.addAxis({
+   name: 'java_distribution',
+-  // Oracle is missing: Oracle publishes current builds only for JDK 25, which
+-  // cannot run Gradle 8.14. setup-java takes older Oracle JDKs from the archive,
+-  // which holds only the first GA build of each.
++  // setup-java takes older Oracle JDKs from the archive, which holds only the
++  // first GA build of each.
+   values: ['zulu', 'temurin', 'corretto', 'liberica', 'microsoft'],
+ });
+ 
+@@ -116,13 +114,8 @@ const include = matrix.generateRows(Number(process.env.MATRIX_JOBS || 6), {
+   require: [
+     {os: {value: 'windows-latest'}},
+     {os: {value: 'macos-15'}},
+-    // Javadoc options depend on the JDK. JDK 24 is missing: its javadoc
+-    // reports "reference not found" in RelBuilder, SqlFunctions, and
+-    // SqlValidatorScope.
+-    {
+-      filter: {java_version: '8'},
+-      tag: row => { row.javadoc = true; },
+-    },
++    {java_version: '8'},
++    // Javadoc uses the build toolchain, so one matrix row generates the docs.
+     {
+       filter: {java_version: '21'},
+       tag: row => { row.javadoc = true; },
+diff --git a/.gitignore b/.gitignore
+index dde46a4f2..1d22ad201 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -18,6 +18,7 @@
+ .gradle
+ /**/target
+ /**/build
++/build-logic/.kotlin/
+ /site/.jekyll-cache
+ 
+ # VSCode and plugins
+diff --git a/build-logic/build.gradle.kts b/build-logic/build.gradle.kts
+new file mode 100644
+index 000000000..1abb1fd61
+--- /dev/null
++++ b/build-logic/build.gradle.kts
+@@ -0,0 +1,35 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++import org.jetbrains.kotlin.gradle.dsl.JvmTarget
++
++plugins {
++    `kotlin-dsl`
++}
++
++repositories {
++    mavenCentral()
++    gradlePluginPortal()
++}
++
++java {
++    sourceCompatibility = JavaVersion.VERSION_1_8
++    targetCompatibility = JavaVersion.VERSION_1_8
++}
++
++kotlin {
++    compilerOptions.jvmTarget.set(JvmTarget.JVM_1_8)
++}
+diff --git a/build-logic/settings.gradle.kts b/build-logic/settings.gradle.kts
+new file mode 100644
+index 000000000..4b37aec2c
+--- /dev/null
++++ b/build-logic/settings.gradle.kts
+@@ -0,0 +1,17 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++rootProject.name = "calcite-conventions"
+diff --git a/build-logic/src/main/kotlin/calcite.java-toolchains.gradle.kts b/build-logic/src/main/kotlin/calcite.java-toolchains.gradle.kts
+new file mode 100644
+index 000000000..7c52a63e3
+--- /dev/null
++++ b/build-logic/src/main/kotlin/calcite.java-toolchains.gradle.kts
+@@ -0,0 +1,42 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++import org.apache.calcite.buildlogic.CalciteJavaToolchains
++
++plugins {
++    `java-base`
++}
++
++val jdkBuildVersion = providers.gradleProperty("jdkBuildVersion").orNull?.toIntOrNull() ?: 25
++val toolchains = CalciteJavaToolchains(the<JavaToolchainService>(), providers, jdkBuildVersion)
++extensions.add("calciteJavaToolchains", toolchains)
++
++allprojects {
++    plugins.withType<JavaPlugin> {
++        tasks.withType<JavaCompile>().configureEach {
++            javaCompiler.set(toolchains.compiler)
++            options.release.set(8)
++        }
++        if (toolchains.hasTestSelection) {
++            tasks.withType<Test>().configureEach {
++                javaLauncher.set(toolchains.testLauncher)
++            }
++        }
++    }
++    tasks.withType<Javadoc>().configureEach {
++        javadocTool.set(toolchains.javadocTool)
++    }
++}
+diff --git a/build-logic/src/main/kotlin/org/apache/calcite/buildlogic/CalciteJavaToolchains.kt b/build-logic/src/main/kotlin/org/apache/calcite/buildlogic/CalciteJavaToolchains.kt
+new file mode 100644
+index 000000000..964299156
+--- /dev/null
++++ b/build-logic/src/main/kotlin/org/apache/calcite/buildlogic/CalciteJavaToolchains.kt
+@@ -0,0 +1,78 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.calcite.buildlogic
++
++import org.gradle.api.JavaVersion
++import org.gradle.api.provider.ProviderFactory
++import org.gradle.jvm.toolchain.JavaLanguageVersion
++import org.gradle.jvm.toolchain.JavaToolchainService
++import org.gradle.jvm.toolchain.JavaToolchainSpec
++import org.gradle.jvm.toolchain.JvmVendorSpec
++
++class CalciteJavaToolchains(
++    service: JavaToolchainService,
++    providers: ProviderFactory,
++    val buildJavaVersion: Int
++) {
++    private val buildLanguageVersion = JavaLanguageVersion.of(buildJavaVersion)
++    private val testVersion = providers.gradleProperty("jdkTestVersion")
++    private val testVendor = providers.gradleProperty("jdkTestVendor")
++
++    val hasTestSelection = testVersion.isPresent || testVendor.isPresent
++    val testJavaVersion = testVersion.map(String::toInt).getOrElse(JavaVersion.current().majorVersion.toInt())
++
++    val compiler = service.compilerFor {
++        languageVersion.set(buildLanguageVersion)
++    }
++
++    val testLauncher = service.launcherFor {
++        selectTestJdk()
++    }.map { launcher ->
++        requireSupportedRuntime(launcher.metadata.javaRuntimeVersion)
++        launcher
++    }
++
++    val javadocTool = service.javadocToolFor {
++        languageVersion.set(buildLanguageVersion)
++    }
++
++    private fun JavaToolchainSpec.selectTestJdk() {
++        languageVersion.set(JavaLanguageVersion.of(testJavaVersion))
++        testVendor.orNull?.let { vendor.set(vendorSpec(it)) }
++    }
++
++    private fun vendorSpec(name: String): JvmVendorSpec =
++        when (name.lowercase()) {
++            "adoptium", "eclipse", "temurin" -> JvmVendorSpec.ADOPTIUM
++            "amazon", "corretto" -> JvmVendorSpec.AMAZON
++            "azul", "zulu" -> JvmVendorSpec.AZUL
++            "bellsoft", "liberica" -> JvmVendorSpec.BELLSOFT
++            "microsoft" -> JvmVendorSpec.MICROSOFT
++            else -> JvmVendorSpec.matching(name)
++        }
++}
++
++private fun requireSupportedRuntime(version: String) {
++    val update = version.takeIf { it.startsWith("1.8.0_") }
++        ?.removePrefix("1.8.0_")
++        ?.takeWhile(Char::isDigit)
++        ?.toIntOrNull()
++    require(update == null || update >= 202) {
++        "Apache Calcite requires Java 1.8.0u202 or later. The current Java version is $version"
++    }
++}
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 90844bd38..3e1c649db 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -30,6 +30,7 @@ import java.util.zip.ZipFile
+ import java.util.zip.ZipInputStream
+ import java.util.zip.ZipOutputStream
+ import net.ltgt.gradle.errorprone.errorprone
++import org.apache.calcite.buildlogic.CalciteJavaToolchains
+ import org.apache.calcite.buildtools.asmchecker.AsmCheckerTask
+ import org.apache.calcite.buildtools.buildext.dsl.ParenthesisBalancer
+ import org.gradle.api.artifacts.transform.CacheableTransform
+@@ -55,6 +56,7 @@ plugins {
+     checkstyle
+     id("calcite.asmchecker")
+     calcite.buildext
++    id("calcite.java-toolchains")
+     jacoco
+     id("jacoco-report-aggregation")
+     id("com.github.autostyle")
+@@ -174,8 +176,7 @@ val skipJavadoc by props()
+ val enableMavenLocal by props()
+ val enableGradleMetadata by props()
+ val werror by props(true) // treat javac warnings as errors
+-// JDK that compiles the code; the bytecode still targets Java 8 via --release 8
+-val jdkBuildVersion = props.int("jdkBuildVersion", 25)
++val calciteToolchains = the<CalciteJavaToolchains>()
+ // Inherited from stage-vote-release-plugin: skipSign, useGpgCmd
+ // Inherited from gradle-extensions-plugin: slowSuiteLogThreshold=0L, slowTestLogThreshold=2000L
+ 
+@@ -201,20 +202,6 @@ val hepLargePlanModeTestIncludes = mapOf(
+     )
+ )
+ 
+-// Java versions prior to 1.8.0u202 have known issues that cause invalid bytecode in certain patterns
+-// of annotation usage.
+-// So we require at least 1.8.0u202
+-System.getProperty("java.version").let { version ->
+-    version.takeIf { it.startsWith("1.8.0_") }
+-        ?.removePrefix("1.8.0_")
+-        ?.toIntOrNull()
+-        ?.let {
+-            require(it >= 202) {
+-                "Apache Calcite requires Java 1.8.0u202 or later. The current Java version is $version"
+-            }
+-        }
+-}
+-
+ ide {
+     copyrightToAsf()
+     ideaInstructionsUri =
+@@ -430,7 +417,7 @@ val sqllineClasspath by configurations.creating {
+     attributes {
+         attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+         attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.CLASSES_AND_RESOURCES))
+-        attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, JavaVersion.current().majorVersion.toInt())
++        attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, calciteToolchains.testJavaVersion)
+         attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+     }
+ }
+@@ -595,6 +582,7 @@ allprojects {
+         apply(plugin = "com.github.autostyle")
+         configure<com.github.autostyle.gradle.AutostyleExtension> {
+             kotlinGradle {
++                filter.exclude("build-logic/.gradle/**", "build-logic/build/**")
+                 license()
+                 ktlint()
+             }
+@@ -605,7 +593,7 @@ allprojects {
+                     include("**/*.xsd", "**/*.xsl", "**/*.xml")
+                     include("**/*.fmpp", "**/*.ftl", "**/*.jj")
+                     // Autostyle does not support gitignore yet https://github.com/autostyle/autostyle/issues/13
+-                    exclude("bin/**", "out/**", "target/**", "gradlew*")
++                    exclude("**/.gradle/**", "**/build/**", "bin/**", "out/**", "target/**", "gradlew*")
+                     exclude(rootDir.resolve(".ratignore").readLines())
+                 }
+                 license()
+@@ -620,6 +608,11 @@ allprojects {
+                 endWithNewline()
+             }
+             if (project == rootProject) {
++                kotlin {
++                    filter.include("build-logic/src/main/kotlin/**/*.kt")
++                    license()
++                    ktlint()
++                }
+                 // Spotless does not exclude subprojects when using target(...)
+                 // So **/*.md is enough to scan all the md files in the codebase
+                 // See https://github.com/diffplug/spotless/issues/468
+@@ -726,7 +719,7 @@ allprojects {
+                 header = "<b>Apache Calcite</b>"
+                 bottom =
+                     "Copyright &copy; 2012-$lastEditYear Apache Software Foundation. All Rights Reserved."
+-                if (JavaVersion.current() >= JavaVersion.VERSION_1_9) {
++                if (calciteToolchains.buildJavaVersion >= 9) {
+                     addBooleanOption("html5", true)
+                     links("https://docs.oracle.com/en/java/javase/17/docs/api/")
+                 } else {
+@@ -1086,12 +1079,6 @@ allprojects {
+             }
+ 
+             configureEach<JavaCompile> {
+-                javaCompiler.set(
+-                    project.the<JavaToolchainService>().compilerFor {
+-                        languageVersion.set(JavaLanguageVersion.of(jdkBuildVersion))
+-                    }
+-                )
+-                options.release.set(8)
+                 options.encoding = "UTF-8"
+                 options.compilerArgs.add("-Xlint:deprecation")
+                 // JDK 1.8 is deprecated https://bugs.openjdk.org/browse/JDK-8173605
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 8fcdade82..79716d744 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -3754,7 +3754,7 @@ public class SqlFunctions {
+   }
+ 
+   /**
+-   * Bitwise function <code>BITAND</code> applied to {@link org.joou.ULong} and {@link long}
++   * Bitwise function <code>BITAND</code> applied to {@link org.joou.ULong} and {@code long}
+    * values. Returns {@code null} if any operand is null.
+    */
+   public static long bitAnd(ULong b0, long b1) {
+@@ -3762,7 +3762,7 @@ public class SqlFunctions {
+   }
+ 
+   /**
+-   * Bitwise function <code>BITAND</code> applied to {@link long} and {@link org.joou.UInteger}
++   * Bitwise function <code>BITAND</code> applied to {@code long} and {@link org.joou.ULong}
+    * values. Returns {@code null} if any operand is null.
+    */
+   public static long bitAnd(long b1, ULong b2) {
+@@ -3770,7 +3770,7 @@ public class SqlFunctions {
+   }
+ 
+   /**
+-   * Bitwise function <code>BITAND</code> applied to {@link long} and {@link org.joou.UInteger}
++   * Bitwise function <code>BITAND</code> applied to {@code long} and {@link org.joou.UInteger}
+    * values. Returns {@code null} if any operand is null.
+    */
+   public static long bitAnd(long b1, UInteger b2) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
+index 39f3e6856..e165e0df4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
+@@ -209,10 +209,9 @@ public interface SqlValidatorScope {
+   @Nullable SqlValidatorNamespace getTableNamespace(List<String> names);
+ 
+   /**
+-   * Looks up a table in this scope from its name. If found, calls
+-   * {@link Resolved#resolve(List, SqlNameMatcher, boolean, Resolved)}.
+-   * {@link TableNamespace} that wraps it. If the "table" is defined in a
+-   * {@code WITH} clause it may be a query, not a table after all.
++   * Looks up a table by name in this scope and reports matches through
++   * {@link Resolved#found}. A name defined in a {@code WITH} clause
++   * may refer to a query.
+    *
+    * <p>The name matcher is not null, and one typically uses
+    * {@link SqlValidatorCatalogReader#nameMatcher()}.
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 42f757120..9acf2879c 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -1505,7 +1505,7 @@ public class RelBuilder {
+    * <p>To add other operands, apply
+    * {@link AggCall#distinct()},
+    * {@link AggCall#approximate(boolean)},
+-   * {@link AggCall#filter(RexNode...)},
++   * {@link AggCall#filter(RexNode)},
+    * {@link AggCall#sort},
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlAggFunction aggFunction,
+@@ -1520,7 +1520,7 @@ public class RelBuilder {
+    * <p>To add other operands, apply
+    * {@link AggCall#distinct()},
+    * {@link AggCall#approximate(boolean)},
+-   * {@link AggCall#filter(RexNode...)},
++   * {@link AggCall#filter(RexNode)},
+    * {@link AggCall#sort},
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlParserPos pos, SqlAggFunction aggFunction,
+@@ -1535,7 +1535,7 @@ public class RelBuilder {
+    * <p>To add other operands, apply
+    * {@link AggCall#distinct()},
+    * {@link AggCall#approximate(boolean)},
+-   * {@link AggCall#filter(RexNode...)},
++   * {@link AggCall#filter(RexNode)},
+    * {@link AggCall#sort},
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlParserPos pos, SqlAggFunction aggFunction,
+@@ -1550,7 +1550,7 @@ public class RelBuilder {
+    * <p>To add other operands, apply
+    * {@link AggCall#distinct()},
+    * {@link AggCall#approximate(boolean)},
+-   * {@link AggCall#filter(RexNode...)},
++   * {@link AggCall#filter(RexNode)},
+    * {@link AggCall#sort},
+    * {@link AggCall#as} to the result. */
+   public AggCall aggregateCall(SqlAggFunction aggFunction,
+diff --git a/gradle/wrapper/gradle-wrapper.jar b/gradle/wrapper/gradle-wrapper.jar
+index 02f06ab2a..51cbd2a6f 100644
+Binary files a/gradle/wrapper/gradle-wrapper.jar and b/gradle/wrapper/gradle-wrapper.jar differ
+diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wrapper.properties
+index 0149826a0..fe98a2bee 100644
+--- a/gradle/wrapper/gradle-wrapper.properties
++++ b/gradle/wrapper/gradle-wrapper.properties
+@@ -16,9 +16,11 @@
+ #
+ distributionBase=GRADLE_USER_HOME
+ distributionPath=wrapper/dists
+-distributionSha256Sum=94da89692fc3ca6d2d0ce6bb48548762ea0f1897ba444286f5c7f3759c7af651
+-distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.8-bin.zip
++distributionSha256Sum=4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b
++distributionUrl=https\://services.gradle.org/distributions/gradle-9.9.3-bin.zip
+ networkTimeout=10000
++retries=0
++retryBackOffMs=500
+ validateDistributionUrl=true
+ zipStoreBase=GRADLE_USER_HOME
+ zipStorePath=wrapper/dists
+diff --git a/gradlew b/gradlew
+index 23d15a936..249efbb03 100755
+--- a/gradlew
++++ b/gradlew
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+ 
+ #
+-# Copyright © 2015-2021 the original authors.
++# Copyright © 2015 the original authors.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -20,7 +20,7 @@
+ 
+ ##############################################################################
+ #
+-#   Gradle start up script for POSIX generated by Gradle.
++#   gradlew start up script for POSIX generated by Gradle.
+ #
+ #   Important for running:
+ #
+@@ -29,7 +29,7 @@
+ #       bash, then to run this script, type that shell name before the whole
+ #       command line, like:
+ #
+-#           ksh Gradle
++#           ksh gradlew
+ #
+ #       Busybox and similar reduced shells will NOT work, because this script
+ #       requires all of these POSIX shell features:
+@@ -57,7 +57,7 @@
+ #       Darwin, MinGW, and NonStop.
+ #
+ #   (3) This script is generated from the Groovy template
+-#       https://github.com/gradle/gradle/blob/HEAD/platforms/jvm/plugins-application/src/main/resources/org/gradle/api/internal/plugins/unixStartScript.txt
++#       https://github.com/gradle/gradle/blob/3d91ce3b8caaf77ad09f381f43615b715b53f72c/platforms/jvm/plugins-application/src/main/resources/org/gradle/api/internal/plugins/unixStartScript.txt
+ #       within the Gradle project.
+ #
+ #       You can find Gradle at https://github.com/gradle/gradle/.
+@@ -114,7 +114,6 @@ case "$( uname )" in                #(
+   NONSTOP* )        nonstop=true ;;
+ esac
+ 
+-CLASSPATH="\\\"\\\""
+ 
+ 
+ # Determine the Java command to use to start the JVM.
+@@ -172,7 +171,6 @@ fi
+ # For Cygwin or MSYS, switch paths to Windows format before running java
+ if "$cygwin" || "$msys" ; then
+     APP_HOME=$( cygpath --path --mixed "$APP_HOME" )
+-    CLASSPATH=$( cygpath --path --mixed "$CLASSPATH" )
+ 
+     JAVACMD=$( cygpath --unix "$JAVACMD" )
+ 
+@@ -212,7 +210,6 @@ DEFAULT_JVM_OPTS='"-Xmx64m" "-Xms64m"'
+ 
+ set -- \
+         "-Dorg.gradle.appname=$APP_BASE_NAME" \
+-        -classpath "$CLASSPATH" \
+         -jar "$APP_HOME/gradle/wrapper/gradle-wrapper.jar" \
+         "$@"
+ 
+diff --git a/gradlew.bat b/gradlew.bat
+index db3a6ac20..3185a43f7 100644
+--- a/gradlew.bat
++++ b/gradlew.bat
+@@ -19,12 +19,39 @@
+ @if "%DEBUG%"=="" @echo off
+ @rem ##########################################################################
+ @rem
+-@rem  Gradle startup script for Windows
++@rem  gradlew startup script for Windows
+ @rem
+ @rem ##########################################################################
+ 
+-@rem Set local scope for the variables with windows NT shell
+-if "%OS%"=="Windows_NT" setlocal
++@rem Set local scope for the variables, and ensure extensions are enabled
++setlocal EnableExtensions
++
++@rem Catch executions from older scripts and ensure they exit cleanly.
++@rem This can be removed once we can be reasonably confident that few people
++@rem will be migrating directly to this new wrapper.
++goto afterSafetyNet
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
++goto exitWithErrorLevel
++:afterSafetyNet
+ 
+ set DIRNAME=%~dp0
+ if "%DIRNAME%"=="" set DIRNAME=.
+@@ -45,13 +72,14 @@ set JAVA_EXE=java.exe
+ %JAVA_EXE% -version >NUL 2>&1
+ if %ERRORLEVEL% equ 0 goto execute
+ 
+-echo. 1>&2
+-echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH. 1>&2
+-echo. 1>&2
+-echo Please set the JAVA_HOME variable in your environment to match the 1>&2
+-echo location of your Java installation. 1>&2
++1>&2 echo.
++1>&2 echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.
++1>&2 echo.
++1>&2 echo Please set the JAVA_HOME variable in your environment to match the
++1>&2 echo location of your Java installation.
+ 
+-goto fail
++"%COMSPEC%" /c exit 1
++goto exitWithErrorLevel
+ 
+ :findJavaFromJavaHome
+ set JAVA_HOME=%JAVA_HOME:"=%
+@@ -59,36 +87,26 @@ set JAVA_EXE=%JAVA_HOME%/bin/java.exe
+ 
+ if exist "%JAVA_EXE%" goto execute
+ 
+-echo. 1>&2
+-echo ERROR: JAVA_HOME is set to an invalid directory: %JAVA_HOME% 1>&2
+-echo. 1>&2
+-echo Please set the JAVA_HOME variable in your environment to match the 1>&2
+-echo location of your Java installation. 1>&2
++1>&2 echo.
++1>&2 echo ERROR: JAVA_HOME is set to an invalid directory: %JAVA_HOME%
++1>&2 echo.
++1>&2 echo Please set the JAVA_HOME variable in your environment to match the
++1>&2 echo location of your Java installation.
+ 
+-goto fail
++"%COMSPEC%" /c exit 1
++goto exitWithErrorLevel
+ 
+ :execute
+ @rem Setup the command line
+ 
+-set CLASSPATH=
+ 
+ 
+-@rem Execute Gradle
+-"%JAVA_EXE%" %DEFAULT_JVM_OPTS% %JAVA_OPTS% %GRADLE_OPTS% "-Dorg.gradle.appname=%APP_BASE_NAME%" -classpath "%CLASSPATH%" -jar "%APP_HOME%\gradle\wrapper\gradle-wrapper.jar" %*
++@rem Execute gradlew
++@rem endlocal doesn't take effect until after the line is parsed and variables are expanded
++@rem which allows us to clear the local environment before executing the java command
++endlocal & "%JAVA_EXE%" %DEFAULT_JVM_OPTS% %JAVA_OPTS% %GRADLE_OPTS% "-Dorg.gradle.appname=%APP_BASE_NAME%" -jar "%APP_HOME%\gradle\wrapper\gradle-wrapper.jar" %* & call :exitWithErrorLevel & goto exitWithErrorLevel
+ 
+-:end
+-@rem End local scope for the variables with windows NT shell
+-if %ERRORLEVEL% equ 0 goto mainEnd
+-
+-:fail
+-rem Set variable GRADLE_EXIT_CONSOLE if you need the _script_ return code instead of
+-rem the _cmd.exe /c_ return code!
+-set EXIT_CODE=%ERRORLEVEL%
+-if %EXIT_CODE% equ 0 set EXIT_CODE=1
+-if not ""=="%GRADLE_EXIT_CONSOLE%" exit %EXIT_CODE%
+-exit /b %EXIT_CODE%
+-
+-:mainEnd
+-if "%OS%"=="Windows_NT" endlocal
+-
+-:omega
++@rem This label must not be changed. We rely on old scripts being able to jump to this point.
++:exitWithErrorLevel
++@rem Use "%COMSPEC%" /c exit to allow operators to work properly in scripts
++"%COMSPEC%" /c exit %ERRORLEVEL%
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 251a3c387..1a8a30106 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -63,6 +63,10 @@ plugins {
+ // Note: it cannot be inferred from the directory name as developer might clone Calcite to calcite_tmp folder
+ rootProject.name = "calcite"
+ 
++includeBuild("build-logic") {
++    name = "calcite-conventions"
++}
++
+ include(
+     "bom",
+     "release",
+diff --git a/site/_docs/howto.md b/site/_docs/howto.md
+index 95587959e..a6820d3e7 100644
+--- a/site/_docs/howto.md
++++ b/site/_docs/howto.md
+@@ -31,10 +31,9 @@ adapters.
+ 
+ ## Building from a source distribution
+ 
+-Prerequisite is Java (JDK 8, 11, 17, 21 or 24)
+-and Gradle (version 8.14.8) on your path.
+-The build compiles the code with JDK 25;
+-see [the JDK that compiles Calcite](#the-jdk-that-compiles-calcite).
++Use Gradle 9.9.3 and JDK 21 on your path.
++Gradle requires JDK 17 or later to run, and Calcite uses JDK 25 for compilation
++and Javadoc. See [the JDK that compiles Calcite](#the-jdk-that-compiles-calcite).
+ 
+ Unpack the source distribution `.tar.gz` file,
+ `cd` to the root directory of the unpacked source,
+@@ -52,10 +51,9 @@ tests  (but you should use the `gradle` command rather than
+ 
+ ## Building from Git
+ 
+-Prerequisites are git
+-and Java (JDK 8, 11, 17, 21 or 24) on your path.
+-The build compiles the code with JDK 25;
+-see [the JDK that compiles Calcite](#the-jdk-that-compiles-calcite).
++Install Git and JDK 21. Gradle requires JDK 17 or later to run,
++and Calcite uses JDK 25 for compilation and Javadoc.
++See [the JDK that compiles Calcite](#the-jdk-that-compiles-calcite).
+ 
+ Create a local copy of the GitHub repository,
+ `cd` to its root directory,
+@@ -82,27 +80,26 @@ tests.
+ 
+ ## The JDK that compiles Calcite
+ 
+-Gradle compiles Calcite with JDK 25 (the `jdkBuildVersion` property selects it)
+-and passes `--release 8` to `javac`,
++Gradle uses the build toolchain for compilation and Javadoc.
++The default toolchain is JDK 25. Gradle passes `--release 8` to `javac`,
+ so the classes run on Java 8 and use only the Java 8 API.
+-Tests, javadoc, and other tasks that run Java use the JDK that runs Gradle,
+-so `JAVA_HOME` selects the JDK the tests run on.
++Use JDK 21 to run Gradle for a full build. The bundled Kotlin formatter
++fails on JDK 25. By default, tests use the JDK that runs Gradle.
+ 
+ Gradle finds JDK 25 when it is installed in a standard location,
+ or in a directory listed in `org.gradle.java.installations.paths`
+-(see [toolchain auto-detection](https://docs.gradle.org/8.14.8/userguide/toolchains.html#sec:auto_detection)).
+-Otherwise, Gradle downloads it.
+-The download works only when Gradle runs on Java 11 or later,
+-so if you run Gradle on Java 8, install JDK 25 yourself.
+-Without it, compilation fails with:
++(see [toolchain auto-detection](https://docs.gradle.org/current/userguide/toolchains.html#sec:auto_detection)).
++Gradle can download a matching toolchain when auto-provisioning is enabled.
+ 
+-{% highlight text %}
+-Cannot find a Java installation on your machine (...) matching: {languageVersion=25, vendor=any vendor, implementation=vendor-specific, nativeImageCapable=false}. Some toolchain resolvers had internal failures: foojay (Requesting vendor list failed: error code: 1010
+-{% endhighlight %}
+-
+-* `-PjdkBuildVersion=N` (integer, default `25`) selects the major version of
+-  the JDK that compiles the code.
++* `-PjdkBuildVersion=N` (integer, default `25`) selects the JDK version for
++  compilation and Javadoc.
+   CI runs Error Prone and NullAway (`-PenableErrorprone`) with the default, `25`.
++* `-PjdkTestVersion=N` selects the major version of the test toolchain.
++  For Java 8, use update 202 or later.
++* `-PjdkTestVendor=vendor` selects a vendor for the test toolchain.
++  If you specify only a vendor, Gradle uses its own JDK's major version.
++  For example, use `./gradlew test -PjdkTestVersion=8 -PjdkTestVendor=zulu`
++  to run tests on Azul Zulu JDK 8.
+ * `-Porg.gradle.java.installations.auto-download=false`, also accepted in
+   `gradle.properties`, makes the build fail instead of downloading a JDK.
+   The error then ends with `Toolchain auto-provisioning is not enabled.`
+@@ -122,7 +119,7 @@ For more information about Gradle, check the following links:
+ 
+ ## Upgrade Gradle and the Gradle Wrapper
+ 
+-Gradle's [documentation](https://docs.gradle.org/current/userguide/upgrading_version_8.html)
++Gradle's [documentation](https://docs.gradle.org/current/userguide/upgrading_major_version_9.html)
+ provides detailed information about how to upgrade Gradle. Here is a list of steps:
+ 
+ 1. Run `./gradlew help --warning-mode=all` to find out whether you are
+diff --git a/site/develop/index.md b/site/develop/index.md
+index 3b1a76563..5d6ce85f3 100644
+--- a/site/develop/index.md
++++ b/site/develop/index.md
+@@ -40,9 +40,8 @@ user-friendly.
+ 
+ ## Download source, build, and run tests
+ 
+-Prerequisites are Git,
+-and Java (JDK 8, 11, 17, 21 or 24) on your path.
+-The build compiles the code with JDK 25; see
++Install Git and JDK 21. Gradle requires JDK 17 or later to run,
++and Calcite uses JDK 25 for compilation and Javadoc. See
+ [the JDK that compiles Calcite]({{ site.baseurl }}/docs/howto.html#the-jdk-that-compiles-calcite).
+ 
+ Create a local copy of the Git repository, `cd` to its root directory,
+diff --git a/site/docker-compose.yml b/site/docker-compose.yml
+index 2f6d5732f..91d306ebe 100644
+--- a/site/docker-compose.yml
++++ b/site/docker-compose.yml
+@@ -28,7 +28,7 @@ services:
+     volumes:
+       - .:/srv/jekyll
+   generate-javadoc:
+-    image: eclipse-temurin:19
++    image: eclipse-temurin:25
+     working_dir: /usr/src/calcite
+     command: sh -c "./gradlew javadocAggregate; rm -rf site/target/javadocAggregate; mkdir -p site/target; mv build/docs/javadocAggregate site/target"
+     volumes:
+diff --git a/spark/build.gradle.kts b/spark/build.gradle.kts
+index c4b97378a..b816269ff 100644
+--- a/spark/build.gradle.kts
++++ b/spark/build.gradle.kts
+@@ -50,7 +50,7 @@ dependencies {
+         // CalciteSystemProperty.ENABLE_SPARK_ENGINE); these tests exercise
+         // the engine deliberately
+         systemProperty("calcite.enable.spark", "true")
+-        if (JavaVersion.current() >= JavaVersion.VERSION_17) {
++        if (javaVersion.isCompatibleWith(JavaVersion.VERSION_17)) {
+             jvmArgs("--add-exports=java.base/sun.nio.ch=ALL-UNNAMED")
+         }
+     }

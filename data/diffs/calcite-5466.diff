@@ -1,0 +1,213 @@
+diff --git a/.github/workflows/labelled.yml b/.github/workflows/labelled.yml
+index a9bcc20ec..014a97815 100644
+--- a/.github/workflows/labelled.yml
++++ b/.github/workflows/labelled.yml
+@@ -43,6 +43,9 @@ jobs:
+     if: github.ref == 'refs/heads/main' || contains(github.event.pull_request.labels.*.name, 'slow-tests-needed')
+     name: 'Linux (JDK 8) Slow Tests'
+     runs-on: ubuntu-latest
++    env:
++      # Error Prone and NullAway run in the ErrorProne job of main.yml only
++      ORG_GRADLE_PROJECT_enableErrorprone: false
+     steps:
+       - uses: actions/checkout@v7
+         with:
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index fc67be664..ccad5caed 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -89,6 +89,9 @@ jobs:
+     env:
+       TZ: ${{ matrix.tz }}
+       ORG_GRADLE_PROJECT_testExtraJvmArgs: ${{ matrix.testExtraJvmArgs }}
++      # Error Prone and NullAway run in the ErrorProne job only, so their findings do not fail this job.
++      # The variable reaches every Gradle run of the job, including the one sqlline starts
++      ORG_GRADLE_PROJECT_enableErrorprone: false
+     steps:
+       - uses: actions/checkout@v7
+         with:
+@@ -197,6 +200,9 @@ jobs:
+   linux-druid:
+     name: 'Druid Tests'
+     runs-on: ubuntu-latest
++    env:
++      # Error Prone and NullAway run in the ErrorProne job only
++      ORG_GRADLE_PROJECT_enableErrorprone: false
+     steps:
+     - name: 'Set up JDK 25 for compilation and JDK 17 for tests'
+       uses: actions/setup-java@v6
+diff --git a/Jenkinsfile b/Jenkinsfile
+index 3fcf065fe..37508a3f2 100644
+--- a/Jenkinsfile
++++ b/Jenkinsfile
+@@ -44,9 +44,9 @@ node('ubuntu') {
+       withEnv(["Path+JDK=$JAVA_JDK_17/bin","JAVA_HOME=$JAVA_JDK_17"]) {
+         withCredentials([string(credentialsId: 'SONARCLOUD_TOKEN', variable: 'SONAR_TOKEN')]) {
+           if ( env.BRANCH_NAME.startsWith("PR-") ) {
+-            sh './gradlew build --no-parallel --no-daemon jacocoAggregateTestReport sonar -PenableJacoco -Porg.sonarqube.version=6.3.1.5724 -Dsonar.pullrequest.branch=${CHANGE_BRANCH} -Dsonar.pullrequest.base=${CHANGE_TARGET} -Dsonar.pullrequest.key=${CHANGE_ID} -Dsonar.token=${SONAR_TOKEN}'
++            sh './gradlew build --no-parallel --no-daemon jacocoAggregateTestReport sonar -PenableJacoco -PenableErrorprone=false -Porg.sonarqube.version=6.3.1.5724 -Dsonar.pullrequest.branch=${CHANGE_BRANCH} -Dsonar.pullrequest.base=${CHANGE_TARGET} -Dsonar.pullrequest.key=${CHANGE_ID} -Dsonar.token=${SONAR_TOKEN}'
+           } else {
+-            sh './gradlew build --no-parallel --no-daemon jacocoAggregateTestReport sonar -PenableJacoco -Porg.sonarqube.version=6.3.1.5724 -Dsonar.branch.name=${BRANCH_NAME} -Dsonar.token=${SONAR_TOKEN}'
++            sh './gradlew build --no-parallel --no-daemon jacocoAggregateTestReport sonar -PenableJacoco -PenableErrorprone=false -Porg.sonarqube.version=6.3.1.5724 -Dsonar.branch.name=${BRANCH_NAME} -Dsonar.token=${SONAR_TOKEN}'
+               }
+         }
+       }
+diff --git a/build.gradle.kts b/build.gradle.kts
+index 8f73b4f72..8ee5f5b53 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -31,6 +31,7 @@ import java.util.zip.ZipInputStream
+ import java.util.zip.ZipOutputStream
+ import net.ltgt.gradle.errorprone.errorprone
+ import org.apache.calcite.buildtools.asmchecker.AsmCheckerTask
++import org.apache.calcite.buildtools.buildext.ImmutablesIncrementalArgument
+ import org.apache.calcite.buildtools.buildext.dsl.ParenthesisBalancer
+ import org.gradle.api.artifacts.transform.CacheableTransform
+ import org.gradle.api.artifacts.transform.InputArtifact
+@@ -150,7 +151,6 @@ val lastEditYear by extra(lastEditYear())
+ 
+ // Do not enable spotbugs by default. Execute it only when -Pspotbugs is present
+ val enableSpotBugs = props.bool("spotbugs")
+-val enableErrorprone by props()
+ val enableDependencyAnalysis by props()
+ val enableJacoco by props()
+ val skipJandex by props()
+@@ -162,6 +162,8 @@ val enableGradleMetadata by props()
+ val werror by props(true) // treat javac warnings as errors
+ // JDK that compiles the code; the bytecode still targets Java 8 via --release 8
+ val jdkBuildVersion = props.int("jdkBuildVersion", 25)
++// Error Prone runs only on JDK 21 or later
++val enableErrorprone = props.bool("enableErrorprone", default = jdkBuildVersion >= 21)
+ // Inherited from stage-vote-release-plugin: skipSign, useGpgCmd
+ // Inherited from gradle-extensions-plugin: slowSuiteLogThreshold=0L, slowTestLogThreshold=2000L
+ 
+@@ -929,7 +931,11 @@ allprojects {
+                         "UnusedMethod",
+                         "UnusedVariable"
+                     )
+-                    if (mainCode) {
++                    if (!mainCode) {
++                        // Error Prone checks production code only, so compiling tests takes no
++                        // longer than in a build without it
++                        enabled.set(false)
++                    } else {
+                         // Nullness errors must fail the build, so the annotations stay trustworthy
+                         error("NullAway")
+                         // OnlyNullMarked skips a package that forgets @NullMarked rather than
+@@ -971,10 +977,6 @@ allprojects {
+                             "NullAway:CustomGeneratedCodeAnnotations",
+                             "org.immutables.value.Generated"
+                         )
+-                    } else {
+-                        // Nullness is verified in a dedicated CI job only, so a nullness problem
+-                        // fails that job alone and leaves the test jobs reporting test failures
+-                        disable("NullAway")
+                     }
+                 }
+             }
+@@ -1018,6 +1020,7 @@ allprojects {
+                 // JDK 1.8 is deprecated https://bugs.openjdk.org/browse/JDK-8173605
+                 // and now it requires -Xlint:-options to mute warnings about its deprecation
+                 options.compilerArgs.add("-Xlint:-options")
++                options.compilerArgumentProviders.add(ImmutablesIncrementalArgument(options))
+                 if (werror) {
+                     options.compilerArgs.add("-Werror")
+                 }
+diff --git a/buildSrc/subprojects/buildext/src/main/kotlin/org/apache/calcite/buildtools/buildext/ImmutablesIncrementalArgument.kt b/buildSrc/subprojects/buildext/src/main/kotlin/org/apache/calcite/buildtools/buildext/ImmutablesIncrementalArgument.kt
+new file mode 100644
+index 000000000..101cdc829
+--- /dev/null
++++ b/buildSrc/subprojects/buildext/src/main/kotlin/org/apache/calcite/buildtools/buildext/ImmutablesIncrementalArgument.kt
+@@ -0,0 +1,43 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ */
++
++package org.apache.calcite.buildtools.buildext
++
++import org.gradle.api.tasks.Input
++import org.gradle.api.tasks.compile.CompileOptions
++import org.gradle.process.CommandLineArgumentProvider
++
++/**
++ * Passes `-Aimmutables.gradle.incremental` to a compilation whose processor path holds the
++ * Immutables processor, which then declares itself isolating, so Gradle compiles incrementally.
++ * A compilation that runs other processors does not get the option: javac warns about an option
++ * that no processor claims, and `-Werror` makes the warning an error.
++ */
++class ImmutablesIncrementalArgument(private val options: CompileOptions) : CommandLineArgumentProvider {
++    @get:Input
++    val immutablesOnProcessorPath: Boolean
++        get() = options.annotationProcessorPath?.any { IMMUTABLES_PROCESSOR_JAR.matches(it.name) } == true
++
++    override fun asArguments(): Iterable<String> =
++        if (immutablesOnProcessorPath) listOf("-Aimmutables.gradle.incremental") else listOf()
++
++    private companion object {
++        // Matches value-2.8.8.jar and not value-annotations-2.8.8.jar
++        val IMMUTABLES_PROCESSOR_JAR = Regex("""value-\d.*\.jar""")
++    }
++}
+diff --git a/site/_docs/howto.md b/site/_docs/howto.md
+index 7cd1c07c1..0be646713 100644
+--- a/site/_docs/howto.md
++++ b/site/_docs/howto.md
+@@ -102,7 +102,7 @@ Cannot find a Java installation on your machine (...) matching: {languageVersion
+ 
+ * `-PjdkBuildVersion=N` (integer, default `25`) selects the major version of
+   the JDK that compiles the code.
+-  CI runs Error Prone and NullAway (`-PenableErrorprone`) with the default, `25`.
++  CI runs Error Prone and NullAway with the default, `25`.
+ * `-Porg.gradle.java.installations.auto-download=false`, also accepted in
+   `gradle.properties`, makes the build fail instead of downloading a JDK.
+   The error then ends with `Toolchain auto-provisioning is not enabled.`
+@@ -156,11 +156,17 @@ $ ./gradlew check # verify code style, execute tests
+ $ ./gradlew test # execute tests
+ $ ./gradlew style # update code formatting (for auto-correctable cases) and verify style
+ $ ./gradlew autostyleCheck checkstyleAll # report code style violations
+-$ ./gradlew -PenableErrorprone classes jmhClasses # verify Java code with Error Prone and NullAway
++$ ./gradlew -PenableErrorprone=false test # compile without Error Prone and NullAway, execute tests
+ {% endhighlight %}
+ 
+ You can use `./gradlew assemble` to build the artifacts and skip all tests and verifications.
+ 
++Error Prone and NullAway check the main and `jmh` sources whenever Gradle compiles them,
++and a nullness error fails the build. They do not check test sources.
++`-PenableErrorprone=false` turns both off.
++They are off by default when `jdkBuildVersion` is below 21, because Error Prone needs JDK 21 or later.
++Switching the property recompiles every module once, because it changes the `javac` arguments.
++
+ There are other options that control which tests are run, and in what
+ environment, as follows.
+ 
+diff --git a/site/develop/index.md b/site/develop/index.md
+index 3b1a76563..61817c9a7 100644
+--- a/site/develop/index.md
++++ b/site/develop/index.md
+@@ -247,9 +247,10 @@ the build when a class in a verified module is neither `@NullMarked` nor `@NullU
+ A new module needs no build change to be verified, but `RequireExplicitNullMarking` fails its build
+ until each of its packages declares `@NullMarked`.
+ 
+-To execute NullAway locally, run the same command as CI:
++NullAway runs whenever Gradle compiles main sources with `jdkBuildVersion` 21 or later, which
++includes the default build. To check only the main and `jmh` sources, run the same command as CI:
+ 
+-    ./gradlew -PenableErrorprone classes jmhClasses
++    ./gradlew classes jmhClasses
+ 
+ Here's a small introduction to null-safe programming:
+ 

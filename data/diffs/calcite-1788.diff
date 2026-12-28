@@ -1,0 +1,385 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+index 28184e6d9..abccfad5c 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+@@ -36,6 +36,7 @@ import org.apache.calcite.rel.metadata.RelMdCollation;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.util.BuiltInMethod;
+ import org.apache.calcite.util.ImmutableIntList;
+ import org.apache.calcite.util.Pair;
+@@ -150,6 +151,15 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
+           EnumUtils.convert(
+               rightResult.physType.fieldReference(right_, pair.right), keyClass));
+     }
++    Expression predicate = Expressions.constant(null);
++    if (!joinInfo.nonEquiConditions.isEmpty()) {
++      final RexNode nonEquiCondition = RexUtil.composeConjunction(
++          getCluster().getRexBuilder(), joinInfo.nonEquiConditions, true);
++      if (nonEquiCondition != null) {
++        predicate = EnumUtils.generatePredicate(implementor, getCluster().getRexBuilder(),
++            left, right, leftResult.physType, rightResult.physType, nonEquiCondition);
++      }
++    }
+     final PhysType leftKeyPhysType =
+         leftResult.physType.project(joinInfo.leftKeys, JavaRowFormat.LIST);
+     final PhysType rightKeyPhysType =
+@@ -166,6 +176,7 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
+                         leftKeyPhysType.record(leftExpressions), left_),
+                     Expressions.lambda(
+                         rightKeyPhysType.record(rightExpressions), right_),
++                    predicate,
+                     EnumUtils.joinSelector(joinType,
+                         physType,
+                         ImmutableList.of(
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoinRule.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoinRule.java
+index 5c54a0c93..e40ceabea 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoinRule.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoinRule.java
+@@ -28,10 +28,12 @@ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.core.JoinInfo;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.logical.LogicalJoin;
++import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexUtil;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.List;
+ 
+ /** Planner rule that converts a
+@@ -53,7 +55,6 @@ class EnumerableMergeJoinRule extends ConverterRule {
+     final JoinInfo info = join.analyzeCondition();
+     if (join.getJoinType() != JoinRelType.INNER) {
+       // EnumerableMergeJoin only supports inner join.
+-      // (It supports non-equi join, using a post-filter; see below.)
+       return null;
+     }
+     if (info.pairs().size() == 0) {
+@@ -90,19 +91,25 @@ class EnumerableMergeJoinRule extends ConverterRule {
+     if (!collations.isEmpty()) {
+       traitSet = traitSet.replace(collations);
+     }
++    // Re-arrange condition: first the equi-join elements, then the non-equi-join ones (if any);
++    // this is not strictly necessary but it will be useful to avoid spurious errors in the
++    // unit tests when verifying the plan.
++    final RexBuilder rexBuilder = join.getCluster().getRexBuilder();
++    final RexNode equi = info.getEquiCondition(left, right, rexBuilder);
++    final RexNode condition;
++    if (info.isEqui()) {
++      condition = equi;
++    } else {
++      final RexNode nonEqui = RexUtil.composeConjunction(rexBuilder, info.nonEquiConditions);
++      condition = RexUtil.composeConjunction(rexBuilder, Arrays.asList(equi, nonEqui));
++    }
+     newRel = new EnumerableMergeJoin(cluster,
+         traitSet,
+         left,
+         right,
+-        info.getEquiCondition(left, right, cluster.getRexBuilder()),
++        condition,
+         join.getVariablesSet(),
+         join.getJoinType());
+-    if (!info.isEqui()) {
+-      RexNode nonEqui = RexUtil.composeConjunction(cluster.getRexBuilder(),
+-          info.nonEquiConditions);
+-      newRel = new EnumerableFilter(cluster, newRel.getTraitSet(),
+-          newRel, nonEqui);
+-    }
+     return newRel;
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index a33932316..8054b7013 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -187,7 +187,7 @@ public enum BuiltInMethod {
+   EMITTER_EMIT(Enumerables.Emitter.class, "emit", List.class, List.class,
+       List.class, int.class, Consumer.class),
+   MERGE_JOIN(EnumerableDefaults.class, "mergeJoin", Enumerable.class,
+-      Enumerable.class, Function1.class, Function1.class, Function2.class,
++      Enumerable.class, Function1.class, Function1.class, Predicate2.class, Function2.class,
+       boolean.class, boolean.class),
+   SLICE0(Enumerables.class, "slice0", Enumerable.class),
+   SEMI_JOIN(EnumerableDefaults.class, "semiJoin", Enumerable.class,
+diff --git a/core/src/test/java/org/apache/calcite/runtime/EnumerablesTest.java b/core/src/test/java/org/apache/calcite/runtime/EnumerablesTest.java
+index 173165335..c35063801 100644
+--- a/core/src/test/java/org/apache/calcite/runtime/EnumerablesTest.java
++++ b/core/src/test/java/org/apache/calcite/runtime/EnumerablesTest.java
+@@ -220,6 +220,83 @@ public class EnumerablesTest {
+         matcher);
+   }
+ 
++  @Test public void testMergeJoinWithPredicate() {
++    final List<Emp> listEmp1 = Arrays.asList(
++        new Emp(1, "Fred"),
++        new Emp(2, "Fred"),
++        new Emp(3, "Joe"),
++        new Emp(4, "Joe"),
++        new Emp(5, "Peter"));
++    final List<Emp> listEmp2 = Arrays.asList(
++        new Emp(2, "Fred"),
++        new Emp(3, "Fred"),
++        new Emp(3, "Joe"),
++        new Emp(5, "Joe"),
++        new Emp(6, "Peter"));
++
++    assertThat(
++        EnumerableDefaults.mergeJoin(
++            Linq4j.asEnumerable(listEmp1),
++            Linq4j.asEnumerable(listEmp2),
++            e1 -> e1.name,
++            e2 -> e2.name,
++            (e1, e2) -> e1.deptno < e2.deptno,
++            (v0, v1) -> v0 + "-" + v1, false, false).toList().toString(),
++        equalTo("["
++            + "Emp(1, Fred)-Emp(2, Fred), "
++            + "Emp(1, Fred)-Emp(3, Fred), "
++            + "Emp(2, Fred)-Emp(3, Fred), "
++            + "Emp(3, Joe)-Emp(5, Joe), "
++            + "Emp(4, Joe)-Emp(5, Joe), "
++            + "Emp(5, Peter)-Emp(6, Peter)]"));
++
++    assertThat(
++        EnumerableDefaults.mergeJoin(
++            Linq4j.asEnumerable(listEmp2),
++            Linq4j.asEnumerable(listEmp1),
++            e2 -> e2.name,
++            e1 -> e1.name,
++            (e2, e1) -> e2.deptno > e1.deptno,
++            (v0, v1) -> v0 + "-" + v1, false, false).toList().toString(),
++        equalTo("["
++            + "Emp(2, Fred)-Emp(1, Fred), "
++            + "Emp(3, Fred)-Emp(1, Fred), "
++            + "Emp(3, Fred)-Emp(2, Fred), "
++            + "Emp(5, Joe)-Emp(3, Joe), "
++            + "Emp(5, Joe)-Emp(4, Joe), "
++            + "Emp(6, Peter)-Emp(5, Peter)]"));
++
++    assertThat(
++        EnumerableDefaults.mergeJoin(
++            Linq4j.asEnumerable(listEmp1),
++            Linq4j.asEnumerable(listEmp2),
++            e1 -> e1.name,
++            e2 -> e2.name,
++            (e1, e2) -> e1.deptno == e2.deptno * 2,
++            (v0, v1) -> v0 + "-" + v1, false, false).toList().toString(),
++        equalTo("[]"));
++
++    assertThat(
++        EnumerableDefaults.mergeJoin(
++            Linq4j.asEnumerable(listEmp2),
++            Linq4j.asEnumerable(listEmp1),
++            e2 -> e2.name,
++            e1 -> e1.name,
++            (e2, e1) -> e2.deptno == e1.deptno * 2,
++            (v0, v1) -> v0 + "-" + v1, false, false).toList().toString(),
++        equalTo("[Emp(2, Fred)-Emp(1, Fred)]"));
++
++    assertThat(
++        EnumerableDefaults.mergeJoin(
++            Linq4j.asEnumerable(listEmp2),
++            Linq4j.asEnumerable(listEmp1),
++            e2 -> e2.name,
++            e1 -> e1.name,
++            (e2, e1) -> e2.deptno == e1.deptno + 2,
++            (v0, v1) -> v0 + "-" + v1, false, false).toList().toString(),
++        equalTo("[Emp(3, Fred)-Emp(1, Fred), Emp(5, Joe)-Emp(3, Joe)]"));
++  }
++
+   private static <T extends Comparable<T>> Enumerable<T> intersect(
+       List<T> list0, List<T> list1) {
+     return EnumerableDefaults.mergeJoin(
+diff --git a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableJoinTest.java b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableJoinTest.java
+index 4911f6a38..e4454da8e 100644
+--- a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableJoinTest.java
++++ b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableJoinTest.java
+@@ -207,8 +207,8 @@ public class EnumerableJoinTest {
+                 builder.alias(builder.field(1, "depts", "deptno"), "d_deptno"))
+             .build())
+         .explainHookMatches("" // It is important that we have MergeJoin in the plan
+-            + "EnumerableCalc(expr#0..4=[{inputs}], expr#5=[10], expr#6=[*($t5, $t3)], expr#7=[>($t0, $t6)], empid=[$t0], name=[$t2], dept_name=[$t4], e_deptno=[$t1], d_deptno=[$t3], $condition=[$t7])\n"
+-            + "  EnumerableMergeJoin(condition=[=($1, $3)], joinType=[inner])\n"
++            + "EnumerableCalc(expr#0..4=[{inputs}], empid=[$t0], name=[$t2], dept_name=[$t4], e_deptno=[$t1], d_deptno=[$t3])\n"
++            + "  EnumerableMergeJoin(condition=[AND(=($1, $3), >($0, *(10, $3)))], joinType=[inner])\n"
+             + "    EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+             + "      EnumerableCalc(expr#0..4=[{inputs}], proj#0..2=[{exprs}])\n"
+             + "        EnumerableTableScan(table=[[s, emps]])\n"
+diff --git a/linq4j/build.gradle.kts b/linq4j/build.gradle.kts
+index b348101a1..7a9db175f 100644
+--- a/linq4j/build.gradle.kts
++++ b/linq4j/build.gradle.kts
+@@ -15,6 +15,8 @@
+  * limitations under the License.
+  */
+ dependencies {
++    api("org.apiguardian:apiguardian-api")
++
+     implementation("com.google.guava:guava")
+     implementation("org.apache.calcite.avatica:avatica-core")
+ }
+diff --git a/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java b/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
+index 6e3569950..9a7cd667c 100644
+--- a/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
++++ b/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
+@@ -40,6 +40,8 @@ import com.google.common.collect.HashMultiset;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Sets;
+ 
++import org.apiguardian.api.API;
++
+ import java.math.BigDecimal;
+ import java.util.AbstractList;
+ import java.util.AbstractMap;
+@@ -1971,6 +1973,34 @@ public abstract class EnumerableDefaults {
+       final Function2<TSource, TInner, TResult> resultSelector,
+       boolean generateNullsOnLeft,
+       boolean generateNullsOnRight) {
++    return mergeJoin(outer, inner, outerKeySelector, innerKeySelector, null,
++        resultSelector, generateNullsOnLeft, generateNullsOnRight);
++  }
++
++  /**
++   * Joins two inputs that are sorted on the key, with an extra predicate for non equi-join
++   * conditions.
++   * Inputs must sorted in ascending order, nulls last.
++   *
++   * @param extraPredicate predicate for non equi-join conditions. In case of equi-join,
++   *                       it will be null. In case of non-equi join, the non-equi conditions
++   *                       will be evaluated using this extra predicate within the join process,
++   *                       and not applying a filter on top of the join results, because the latter
++   *                       strategy can only work on inner joins, and we aim to support other join
++   *                       types in the future (e.g. semi or anti joins).
++   *
++   * NOTE: The current API is experimental and subject to change without notice.
++   */
++  @API(since = "1.23", status = API.Status.EXPERIMENTAL)
++  public static <TSource, TInner, TKey extends Comparable<TKey>, TResult> Enumerable<TResult>
++      mergeJoin(final Enumerable<TSource> outer,
++      final Enumerable<TInner> inner,
++      final Function1<TSource, TKey> outerKeySelector,
++      final Function1<TInner, TKey> innerKeySelector,
++      final Predicate2<TSource, TInner> extraPredicate,
++      final Function2<TSource, TInner, TResult> resultSelector,
++      boolean generateNullsOnLeft,
++      boolean generateNullsOnRight) {
+     if (generateNullsOnLeft) {
+       throw new UnsupportedOperationException(
+         "not implemented, mergeJoin with generateNullsOnLeft");
+@@ -1983,7 +2013,7 @@ public abstract class EnumerableDefaults {
+       public Enumerator<TResult> enumerator() {
+         return new MergeJoinEnumerator<>(outer.enumerator(),
+             inner.enumerator(), outerKeySelector, innerKeySelector,
+-            resultSelector);
++            extraPredicate, resultSelector);
+       }
+     };
+   }
+@@ -3796,25 +3826,29 @@ public abstract class EnumerableDefaults {
+    * @param <TInner> right input record type */
+   private static class MergeJoinEnumerator<TResult, TSource, TInner, TKey extends Comparable<TKey>>
+       implements Enumerator<TResult> {
+-    final List<TSource> lefts = new ArrayList<>();
+-    final List<TInner> rights = new ArrayList<>();
++    private final List<TSource> lefts = new ArrayList<>();
++    private final List<TInner> rights = new ArrayList<>();
+     private final Enumerator<TSource> leftEnumerator;
+     private final Enumerator<TInner> rightEnumerator;
+     private final Function1<TSource, TKey> outerKeySelector;
+     private final Function1<TInner, TKey> innerKeySelector;
++    // extra predicate in case of non equi-join, in case of equi-join it will be null
++    private final Predicate2<TSource, TInner> extraPredicate;
+     private final Function2<TSource, TInner, TResult> resultSelector;
+-    boolean done;
+-    Enumerator<List<Object>> cartesians;
++    private boolean done;
++    private Enumerator<TResult> results;
+ 
+     MergeJoinEnumerator(Enumerator<TSource> leftEnumerator,
+         Enumerator<TInner> rightEnumerator,
+         Function1<TSource, TKey> outerKeySelector,
+         Function1<TInner, TKey> innerKeySelector,
++        Predicate2<TSource, TInner> extraPredicate,
+         Function2<TSource, TInner, TResult> resultSelector) {
+       this.leftEnumerator = leftEnumerator;
+       this.rightEnumerator = rightEnumerator;
+       this.outerKeySelector = outerKeySelector;
+       this.innerKeySelector = innerKeySelector;
++      this.extraPredicate = extraPredicate;
+       this.resultSelector = resultSelector;
+       start();
+     }
+@@ -3824,7 +3858,7 @@ public abstract class EnumerableDefaults {
+           || !rightEnumerator.moveNext()
+           || !advance()) {
+         done = true;
+-        cartesians = Linq4j.emptyEnumerator();
++        results = Linq4j.emptyEnumerator();
+       }
+     }
+ 
+@@ -3911,24 +3945,25 @@ public abstract class EnumerableDefaults {
+         }
+         rights.add(right);
+       }
+-      cartesians = Linq4j.product(
+-          ImmutableList.of(Linq4j.enumerator(lefts),
+-              Linq4j.enumerator(rights)));
++
++      if (extraPredicate == null) {
++        results = new CartesianProductJoinEnumerator<>(resultSelector,
++            Linq4j.enumerator(lefts), Linq4j.enumerator(rights));
++      } else {
++        // we must verify the non equi-join predicate, use nested loop join for that
++        results = nestedLoopJoin(Linq4j.asEnumerable(lefts), Linq4j.asEnumerable(rights),
++            extraPredicate, resultSelector, JoinType.INNER).enumerator();
++      }
+       return true;
+     }
+ 
+     public TResult current() {
+-      final List<Object> list = cartesians.current();
+-      @SuppressWarnings("unchecked") final TSource left =
+-          (TSource) list.get(0);
+-      @SuppressWarnings("unchecked") final TInner right =
+-          (TInner) list.get(1);
+-      return resultSelector.apply(left, right);
++      return results.current();
+     }
+ 
+     public boolean moveNext() {
+       for (;;) {
+-        if (cartesians.moveNext()) {
++        if (results.moveNext()) {
+           return true;
+         }
+         if (done) {
+@@ -3951,6 +3986,25 @@ public abstract class EnumerableDefaults {
+     }
+   }
+ 
++  private static class CartesianProductJoinEnumerator<TResult, TOuter, TInner>
++      extends CartesianProductEnumerator<Object, TResult> {
++    private final Function2<TOuter, TInner, TResult> resultSelector;
++
++    @SuppressWarnings("unchecked")
++    CartesianProductJoinEnumerator(Function2<TOuter, TInner, TResult> resultSelector,
++                                   Enumerator<TOuter> outer, Enumerator<TInner> inner) {
++      super(ImmutableList.of((Enumerator<Object>) outer, (Enumerator<Object>) inner));
++      this.resultSelector = resultSelector;
++    }
++
++    @SuppressWarnings("unchecked")
++    @Override public TResult current() {
++      final TOuter outer = (TOuter) elements[0];
++      final TInner inner = (TInner) elements[1];
++      return this.resultSelector.apply(outer, inner);
++    }
++  }
++
+   private static final Object DUMMY = new Object();
+ 
+   /**

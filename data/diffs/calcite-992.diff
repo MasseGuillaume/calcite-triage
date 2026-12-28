@@ -1,0 +1,144 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+index db5b85611..1ce465fbd 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+@@ -21,6 +21,7 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollation;
++import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Window;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -92,7 +93,10 @@ public final class LogicalWindow extends Window {
+    */
+   public static LogicalWindow create(RelTraitSet traitSet, RelNode input,
+       List<RexLiteral> constants, RelDataType rowType, List<Group> groups) {
+-    return new LogicalWindow(input.getCluster(), traitSet, input, constants,
++    // See CALCITE-2648: we assume LogicalWindow keeps no collation since
++    // there might be multiple conflicting order by groups.
++    return new LogicalWindow(input.getCluster(),
++        traitSet.replace(RelCollations.EMPTY), input, constants,
+         rowType, groups);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
+index aa42f4237..1537e1194 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
+@@ -41,6 +41,7 @@ import org.apache.calcite.rex.RexCallBinding;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
+ import org.apache.calcite.util.BuiltInMethod;
+@@ -208,6 +209,11 @@ public class RelMdCollation
+   /** Helper method to determine a {@link Project}'s collation. */
+   public static List<RelCollation> project(RelMetadataQuery mq,
+       RelNode input, List<? extends RexNode> projects) {
++    if (RexOver.containsOver(projects, null)) {
++      // If project has OVER expressions, then its collation is not known,
++      // so we assume there's no collation
++      return ImmutableList.of();
++    }
+     final SortedSet<RelCollation> collations = new TreeSet<>();
+     final List<RelCollation> inputCollations = mq.collations(input);
+     if (inputCollations == null || inputCollations.isEmpty()) {
+@@ -272,12 +278,11 @@ public class RelMdCollation
+    * {@link org.apache.calcite.rel.core.Window}'s collation.
+    *
+    * <p>A Window projects the fields of its input first, followed by the output
+-   * from each of its windows. Assuming (quite reasonably) that the
+-   * implementation does not re-order its input rows, then any collations of its
+-   * input are preserved. */
++   * from each of its windows. Window might have its own order by and partition by clauses
++   * so the implementation might want to reorder input rows. */
+   public static List<RelCollation> window(RelMetadataQuery mq, RelNode input,
+       ImmutableList<Window.Group> groups) {
+-    return mq.collations(input);
++    return ImmutableList.of();
+   }
+ 
+   /** Helper method to determine a
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java b/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
+index 51826bf81..c61888c2a 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/CalcRelSplitter.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.rel.rules;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Calc;
+ import org.apache.calcite.rel.logical.LogicalCalc;
+@@ -111,7 +112,10 @@ public abstract class CalcRelSplitter {
+     }
+     this.program = calc.getProgram();
+     this.cluster = calc.getCluster();
+-    this.traits = calc.getTraitSet();
++    // Note: current implementation assumes each LogicalWindow would partition and sort rows
++    // accordingly, so we ignore input collations for now
++    // See CALCITE-2648
++    this.traits = calc.getTraitSet().replace(RelCollations.EMPTY);
+     this.typeFactory = calc.getCluster().getTypeFactory();
+     this.child = calc.getInput();
+     this.relTypes = relTypes;
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexOver.java b/core/src/main/java/org/apache/calcite/rex/RexOver.java
+index 7737ccb95..c53cbd238 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexOver.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexOver.java
+@@ -149,7 +149,7 @@ public class RexOver extends RexCall {
+   /**
+    * Returns whether an expression list contains an OVER clause.
+    */
+-  public static boolean containsOver(List<RexNode> exprs, RexNode condition) {
++  public static boolean containsOver(List<? extends RexNode> exprs, RexNode condition) {
+     try {
+       RexUtil.apply(FINDER, exprs, condition);
+       return false;
+diff --git a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+index 7bd85b6c0..d3ad76cf5 100644
+--- a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+@@ -79,7 +79,6 @@ import com.google.common.base.Throwables;
+ import com.google.common.collect.ImmutableList;
+ 
+ import org.hamcrest.Matcher;
+-import org.junit.Ignore;
+ import org.junit.Test;
+ 
+ import java.util.ArrayList;
+@@ -439,9 +438,6 @@ public class PlannerTest {
+ 
+   /** Tests that outer order by is not removed since window function
+    * might reorder the rows in-between */
+-  @Ignore("Node [rel#22:Subset#3.ENUMERABLE.[2]] could not be implemented; planner state:\n"
+-      + "\n"
+-      + "Root: rel#22:Subset#3.ENUMERABLE.[2]")
+   @Test public void testDuplicateSortPlanWithOver() throws Exception {
+     runDuplicateSortCheck("select emp_cnt, empid+deptno from ( "
+         + "select empid, deptno, count(*) over (partition by deptno) emp_cnt from ( "
+@@ -450,14 +446,12 @@ public class PlannerTest {
+         + "   order by emps.deptno) "
+         + ")"
+         + "order by deptno",
+-        "EnumerableProject(EXPR$0=[$0])\n"
+-        + "  EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+-        + "    EnumerableProject(EXPR$0=[+($0, $1)], deptno=[$1])\n"
+-        + "      EnumerableProject(empid=[$0], deptno=[$1], $2=[$2])\n"
+-        + "        EnumerableWindow(window#0=[window(partition {1} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT()])])\n"
+-        + "          EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+-        + "            EnumerableProject(empid=[$0], deptno=[$1])\n"
+-        + "              EnumerableTableScan(table=[[hr, emps]])\n");
++        "EnumerableSort(sort0=[$2], dir0=[ASC])\n"
++        + "  EnumerableProject(emp_cnt=[$2], EXPR$1=[+($0, $1)], deptno=[$1])\n"
++        + "    EnumerableWindow(window#0=[window(partition {1} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT()])])\n"
++        + "      EnumerableSort(sort0=[$1], dir0=[ASC])\n"
++        + "        EnumerableProject(empid=[$0], deptno=[$1])\n"
++        + "          EnumerableTableScan(table=[[hr, emps]])\n");
+   }
+ 
+   @Test public void testDuplicateSortPlanWithRemovedOver() throws Exception {

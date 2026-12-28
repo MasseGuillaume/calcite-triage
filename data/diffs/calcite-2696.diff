@@ -1,0 +1,340 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index c18f19502..ea8df2fc4 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -2116,6 +2116,8 @@ SqlNode TableRef2(boolean lateral) :
+     int repeatableSeed = 0;
+     SqlNodeList columnAliasList = null;
+     SqlUnnestOperator unnestOp = SqlStdOperatorTable.UNNEST;
++    final List<SqlNode> hints = new ArrayList<SqlNode>();
++    SqlNodeList hintList;
+ }
+ {
+     (
+@@ -2173,10 +2175,23 @@ SqlNode TableRef2(boolean lateral) :
+         <TABLE> { s = span(); } <LPAREN>
+         tableRef = TableFunctionCall(s.pos())
+         <RPAREN>
++        [
++            <HINT_BEG>
++            CommaSeparatedSqlHints(hints)
++            <COMMENT_END>
++        ]
+         {
+             if (lateral) {
+-                tableRef = SqlStdOperatorTable.LATERAL.createCall(
+-                    s.end(this), tableRef);
++                if (hints.size() > 0) {
++                    hintList = new SqlNodeList(hints, s.addAll(hints).end(this));
++                    SqlNode lateralCall = new SqlTableRef(Span.of(tableRef, hintList).pos(),
++                        tableRef, hintList, true);
++                    tableRef = SqlStdOperatorTable.LATERAL.createCall(
++                        s.end(this), lateralCall);
++                } else {
++                    tableRef = SqlStdOperatorTable.LATERAL.createCall(
++                        s.end(this), tableRef);
++                }
+             }
+         }
+     |
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 7dcfd078f..793ab7738 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -105,6 +105,11 @@ public enum SqlKind {
+    */
+   TABLE_REF,
+ 
++  /**
++   * Lateral Table reference with hint.
++   */
++  LATERAL_TABLE_REF,
++
+   /**
+    * JOIN operator or compound FROM clause.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlTableRef.java b/core/src/main/java/org/apache/calcite/sql/SqlTableRef.java
+index 51907f214..052738427 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlTableRef.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlTableRef.java
+@@ -36,8 +36,9 @@ public class SqlTableRef extends SqlCall {
+ 
+   //~ Instance fields --------------------------------------------------------
+ 
+-  private final SqlIdentifier tableName;
++  private final SqlNode tableRef;
+   private final SqlNodeList hints;
++  private final boolean isLateralTable;
+ 
+   //~ Static fields/initializers ---------------------------------------------
+ 
+@@ -47,31 +48,55 @@ public class SqlTableRef extends SqlCall {
+             @Nullable SqlLiteral functionQualifier,
+             SqlParserPos pos, @Nullable SqlNode... operands) {
+           return new SqlTableRef(pos,
+-              (SqlIdentifier) requireNonNull(operands[0], "tableName"),
++              requireNonNull(operands[0], "tableRef"),
+               (SqlNodeList) requireNonNull(operands[1], "hints"));
+         }
+       };
+ 
++  private static final SqlOperator LATERAL_OPERATOR =
++      new SqlSpecialOperator("LATERAL_TABLE_REF", SqlKind.LATERAL_TABLE_REF) {
++        @Override public SqlCall createCall(
++            @Nullable SqlLiteral functionQualifier,
++            SqlParserPos pos, @Nullable SqlNode... operands) {
++          return new SqlTableRef(pos,
++              requireNonNull(operands[0], "tableRef"),
++              (SqlNodeList) requireNonNull(operands[1], "hints"),
++              true);
++        }
++      };
++
+   //~ Constructors -----------------------------------------------------------
+ 
+-  public SqlTableRef(SqlParserPos pos, SqlIdentifier tableName, SqlNodeList hints) {
++  public SqlTableRef(SqlParserPos pos, SqlNode tableRef, SqlNodeList hints) {
++    this(pos, tableRef, hints, false);
++  }
++
++  public SqlTableRef(
++      SqlParserPos pos,
++      SqlNode tableRef,
++      SqlNodeList hints,
++      boolean isLateralTable) {
+     super(pos);
+-    this.tableName = tableName;
++    this.tableRef = tableRef;
+     this.hints = hints;
++    this.isLateralTable = isLateralTable;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+   @Override public SqlOperator getOperator() {
++    if (isLateralTable) {
++      return LATERAL_OPERATOR;
++    }
+     return OPERATOR;
+   }
+ 
+   @Override public List<SqlNode> getOperandList() {
+-    return ImmutableList.of(tableName, hints);
++    return ImmutableList.of(tableRef, hints);
+   }
+ 
+   @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
+-    tableName.unparse(writer, leftPrec, rightPrec);
++    tableRef.unparse(writer, leftPrec, rightPrec);
+     if (this.hints != null && this.hints.size() > 0) {
+       writer.getDialect().unparseTableScanHints(writer, this.hints, leftPrec, rightPrec);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+index ad7aae2dc..8d474e8f8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+@@ -1051,6 +1051,14 @@ public abstract class SqlUtil {
+     if (node != null && node.getKind() == SqlKind.AS) {
+       return ((SqlCall) node).operand(0);
+     }
++    if (node != null && node.getKind() == SqlKind.LATERAL_TABLE_REF) {
++      SqlCall lateralTableRef = ((SqlCall) node).operand(0);
++      if (lateralTableRef.getKind() == SqlKind.AS) {
++        return lateralTableRef.operand(0);
++      } else {
++        return lateralTableRef;
++      }
++    }
+     return node;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 01c13c94c..d4afd8bdb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -72,6 +72,7 @@ import org.apache.calcite.sql.SqlSelectKeyword;
+ import org.apache.calcite.sql.SqlSnapshot;
+ import org.apache.calcite.sql.SqlSyntax;
+ import org.apache.calcite.sql.SqlTableFunction;
++import org.apache.calcite.sql.SqlTableRef;
+ import org.apache.calcite.sql.SqlUnpivot;
+ import org.apache.calcite.sql.SqlUnresolvedFunction;
+ import org.apache.calcite.sql.SqlUpdate;
+@@ -1242,6 +1243,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     case ORDER_BY:
+     case TABLESAMPLE:
+       return getNamespace(((SqlCall) node).operand(0));
++    case LATERAL_TABLE_REF:
++      return getNamespace(((SqlCall) node).operand(0));
+     default:
+       return namespaces.get(node);
+     }
+@@ -2467,16 +2470,15 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       return newNode;
+ 
+     case LATERAL:
+-      return registerFrom(
+-          parentScope,
+-          usingScope,
+-          register,
+-          ((SqlCall) node).operand(0),
+-          enclosingNode,
+-          alias,
+-          extendList,
+-          forceNullable,
+-          true);
++    case LATERAL_TABLE_REF:
++      newOperand = registerFrom(parentScope, usingScope, register, ((SqlCall) node).operand(0),
++          enclosingNode, alias, extendList, forceNullable, true);
++      if (kind == SqlKind.LATERAL) {
++        return newOperand;
++      } else {
++        return new SqlTableRef(node.getParserPosition(), newOperand,
++            ((SqlCall) node).operand(1), true);
++      }
+ 
+     case COLLECTION_TABLE:
+       call = (SqlCall) node;
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index c8489ee3b..325ca49d1 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -124,6 +124,7 @@ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlSelectKeyword;
+ import org.apache.calcite.sql.SqlSetOperator;
+ import org.apache.calcite.sql.SqlSnapshot;
++import org.apache.calcite.sql.SqlTableRef;
+ import org.apache.calcite.sql.SqlUnnestOperator;
+ import org.apache.calcite.sql.SqlUnpivot;
+ import org.apache.calcite.sql.SqlUpdate;
+@@ -2273,6 +2274,10 @@ public class SqlToRelConverter {
+       convertCollectionTable(bb, call2);
+       return;
+ 
++    case LATERAL_TABLE_REF:
++      convertFrom(bb, ((SqlCall) from).operand(0), fieldNames);
++      return;
++
+     default:
+       throw new AssertionError("not a join operator " + from);
+     }
+@@ -2771,7 +2776,8 @@ public class SqlToRelConverter {
+       RelNode leftRel,
+       RelNode rightRel,
+       RexNode joinCond,
+-      JoinRelType joinType) {
++      JoinRelType joinType,
++      List<RelHint> hints) {
+     assert joinCond != null;
+ 
+     final CorrelationUse p = getCorrelationUse(bb, rightRel);
+@@ -2797,7 +2803,7 @@ public class SqlToRelConverter {
+             .union(p.requiredColumns);
+       }
+ 
+-      return LogicalCorrelate.create(leftRel, innerRel, ImmutableList.of(),
++      return LogicalCorrelate.create(leftRel, innerRel, hints,
+           p.id, requiredCols, joinType);
+     }
+ 
+@@ -3042,12 +3048,20 @@ public class SqlToRelConverter {
+         throw Util.unexpected(conditionType);
+       }
+     }
++
++    final List<RelHint> hints;
++    if (right.getKind() == SqlKind.LATERAL_TABLE_REF) {
++      hints = SqlUtil.getRelHint(hintStrategies, ((SqlTableRef) right).operand(1));
++    } else {
++      hints = ImmutableList.of();
++    }
+     final RelNode joinRel = createJoin(
+         fromBlackboard,
+         leftRel,
+         rightRel,
+         condition,
+-        convertJoinType(join.getJoinType()));
++        convertJoinType(join.getJoinType()),
++        hints);
+     bb.setRoot(joinRel, false);
+   }
+ 
+@@ -4712,7 +4726,8 @@ public class SqlToRelConverter {
+               root(),
+               rel,
+               joinCond,
+-              joinType);
++              joinType,
++              ImmutableList.of());
+ 
+       setRoot(join, false);
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 0523615c1..8215edb1d 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -5259,6 +5259,16 @@ class RelToSqlConverterTest {
+         isLinux(expectedSql2));
+   }
+ 
++  @Test void testLateralTableWithHints() {
++    final String query = "select * from \"product\",\n"
++        + "lateral table(RAMP(\"product\".\"product_id\"))/*+ MINI(A='1') */";
++    final String expected = "SELECT *\n"
++        + "FROM \"foodmart\".\"product\" AS \"$cor0\",\n"
++        + "LATERAL (SELECT *\n"
++        + "FROM TABLE(RAMP(\"$cor0\".\"product_id\"))) AS \"t\"";
++    sql(query).ok(expected);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2118">[CALCITE-2118]
+    * RelToSqlConverter should only generate "*" if field names match</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
+index 07b335692..4b983f4b7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlHintsConverterTest.java
+@@ -187,6 +187,12 @@ class SqlHintsConverterTest {
+     sql(sql).ok();
+   }
+ 
++  @Test void testLateralTableWithHints() {
++    final String sql = "select * from emp,\n"
++        + "lateral table(RAMP(emp.deptno))/*+ properties(k1='v1', k2='v2') */";
++    sql(sql).ok();
++  }
++
+   @Test void testHintsInSubQueryWithDecorrelation() {
+     final String sql = "select /*+ resource(parallelism='3'), AGG_STRATEGY(TWO_PHASE) */\n"
+         + "sum(e1.empno) from emp e1, dept d1\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlHintsConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlHintsConverterTest.xml
+index 3b4422a65..b1671e167 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlHintsConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlHintsConverterTest.xml
+@@ -46,7 +46,6 @@ Correlate:[[USE_HASH_JOIN inheritPath:[0] options:[ORDERS, PRODUCTS_TEMPORAL]]]
+ ]]>
+     </Resource>
+   </TestCase>
+-
+   <TestCase name="testCrossCorrelateHints">
+     <Resource name="sql">
+       <![CDATA[select /*+ use_hash_join (orders, products_temporal) */ stream *
+@@ -193,6 +192,18 @@ from emp join dept on emp.deptno = dept.deptno]]>
+       <![CDATA[
+ Project:[[USE_HASH_JOIN inheritPath:[] options:[R, S]], [USE_HASH_JOIN inheritPath:[] options:[EMP, DEPT]]]
+ LogicalJoin:[[USE_HASH_JOIN inheritPath:[0] options:[EMP, DEPT]]]
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testLateralTableWithHints">
++    <Resource name="sql">
++      <![CDATA[select * from emp,
++lateral table(RAMP(emp.deptno))/*+ properties(k1='v1', k2='v2') */]]>
++    </Resource>
++    <Resource name="hints">
++      <![CDATA[
++Correlate:[[PROPERTIES inheritPath:[] options:{K1=v1, K2=v2}]]
++TableScan:[[PROPERTIES inheritPath:[0] options:{K1=v1, K2=v2}]]
+ ]]>
+     </Resource>
+   </TestCase>

@@ -1,0 +1,153 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index 0f4c132c1..0d75ac825 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -1964,9 +1964,8 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+       final SqlParserPos pos = SqlParserPos.ZERO;
+       final RelDataType highPrecision = highPrecision(cx, varType);
+ 
+-      final SqlNode arg =
+-          getCastedSqlNode(argInput, highPrecision, pos,
+-              cx.convertExpression(argInput));
++      final RexNode argRex = cx.convertExpression(argInput);
++      final SqlNode arg = getCastedSqlNode(argInput, highPrecision, pos, argRex);
+ 
+       final SqlNode argSquared =
+           SqlStdOperatorTable.MULTIPLY.createCall(pos, arg, arg);
+@@ -1995,9 +1994,23 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+       final SqlNode avgSumSquaredCasted =
+           getCastedSqlNode(avgSumSquared, highPrecision, pos,
+               cx.convertExpression(avgSumSquared));
+-      final SqlNode diff =
++      final SqlNode rawDiff =
+           SqlStdOperatorTable.MINUS.createCall(pos, sumArgSquaredCasted,
+               avgSumSquaredCasted);
++      final SqlNode diff;
++      switch (argRex.getType().getSqlTypeName()) {
++      case DOUBLE: case DECIMAL:
++        // As in AggregateReduceFunctionsRule, guard against a negative variance
++        // numerator caused by rounding.
++        final SqlNumericLiteral zero = SqlLiteral.createExactNumeric("0", pos);
++        diff =
++            new SqlCase(pos, null,
++                SqlNodeList.of(SqlStdOperatorTable.LESS_THAN.createCall(pos, rawDiff, zero)),
++                SqlNodeList.of(zero), rawDiff);
++        break;
++      default:
++        diff = rawDiff;
++      }
+       final SqlNode diffCasted =
+           getCastedSqlNode(diff, highPrecision, pos, cx.convertExpression(diff));
+       final SqlNode denominator;
+diff --git a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+index 2907bd3f2..3b1103012 100644
+--- a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+@@ -77,7 +77,9 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.util.SqlOperatorTables;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorScope;
++import org.apache.calcite.sql2rel.SqlRexConvertletTable;
+ import org.apache.calcite.sql2rel.SqlToRelConverter;
++import org.apache.calcite.sql2rel.StandardConvertletTable;
+ import org.apache.calcite.test.CalciteAssert;
+ import org.apache.calcite.test.RelBuilderTest;
+ import org.apache.calcite.test.schemata.tpch.TpchSchema;
+@@ -103,6 +105,7 @@ import static org.apache.calcite.test.Matchers.sortsAs;
+ import static org.hamcrest.CoreMatchers.containsString;
+ import static org.hamcrest.CoreMatchers.equalTo;
+ import static org.hamcrest.CoreMatchers.is;
++import static org.hamcrest.CoreMatchers.not;
+ import static org.hamcrest.CoreMatchers.notNullValue;
+ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+@@ -281,6 +284,39 @@ class PlannerTest {
+     return Frameworks.getPlanner(config);
+   }
+ 
++  @Test void testWindowedVarianceWithCustomConvertlets() throws Exception {
++    // An engine with native variance accumulators can preserve these calls
++    // while delegating all other operators to Calcite's standard table.
++    final SqlRexConvertletTable convertlets = call -> {
++      switch (call.getKind()) {
++      case VAR_POP:
++      case VAR_SAMP:
++      case STDDEV_POP:
++      case STDDEV_SAMP:
++        return StandardConvertletTable.INSTANCE::convertCall;
++      default:
++        return StandardConvertletTable.INSTANCE.get(call);
++      }
++    };
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(Frameworks.createRootSchema(true))
++        .convertletTable(convertlets)
++        .build();
++    final String sql = "SELECT VAR_POP(x) OVER w, VAR_SAMP(x) OVER w, "
++        + "STDDEV_POP(x) OVER w, STDDEV_SAMP(x) OVER w "
++        + "FROM (VALUES (0, CAST(1 AS DOUBLE)), (1, CAST(2 AS DOUBLE))) AS t(i, x) "
++        + "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
++    try (Planner planner = Frameworks.getPlanner(config)) {
++      final RelNode rel = planner.rel(planner.validate(planner.parse(sql))).rel;
++      final String plan = RelOptUtil.toString(rel);
++      assertThat(plan, containsString("VAR_POP("));
++      assertThat(plan, containsString("VAR_SAMP("));
++      assertThat(plan, containsString("STDDEV_POP("));
++      assertThat(plan, containsString("STDDEV_SAMP("));
++      assertThat(plan, not(containsString("SUM")));
++    }
++  }
++
+   /** Tests that planner throws an error if you pass to
+    * {@link Planner#rel(org.apache.calcite.sql.SqlNode)}
+    * a {@link org.apache.calcite.sql.SqlNode} that has been parsed but not
+diff --git a/core/src/test/resources/sql/winagg.iq b/core/src/test/resources/sql/winagg.iq
+index 36a6d8824..79c98af53 100644
+--- a/core/src/test/resources/sql/winagg.iq
++++ b/core/src/test/resources/sql/winagg.iq
+@@ -42,6 +42,28 @@ FROM It;
+ 
+ !ok
+ 
++# Windowed variance and standard deviation must stay non-negative and finite.
++# The exact population and sample variances are 1/4 and 1/2. The guard
++# prevents negative variance and NaN without restoring lost precision.
++with s(t, x) as (
++  values (0, cast(134217729 as double)), (1, cast(134217730 as double)))
++select vp >= 0 and vs >= 0
++  and dp between 0 and 1.7976931348623157E308
++  and ds between 0 and 1.7976931348623157E308 as ok
++from (
++  select t, var_pop(x) over w as vp, var_samp(x) over w as vs,
++    stddev_pop(x) over w as dp, stddev_samp(x) over w as ds
++  from s window w as (order by t rows between 1 preceding and current row))
++where t = 1;
+++------+
++| OK   |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
+ # Multiple window functions sharing a single window
+ select count(*) over(partition by gender order by ename) as count1,
+   count(*) over(partition by deptno order by ename) as count2,
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 18a3b5d09..4ee47d677 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2403,6 +2403,12 @@ When `FILTER` is used with window functions, it is applied in the following orde
+ | NTH_VALUE(value, nth) OVER window         | Returns *value* evaluated at the row that is the *n*th row of the window frame
+ | NTILE(value) OVER window                  | Returns an integer ranging from 1 to *value*, dividing the partition as equally as possible
+ 
++With `DOUBLE` operands, windowed `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, and `STDDEV_SAMP` are expanded into raw moments (`SUM(x * x)`, `SUM(x)`, and `COUNT(x)`).
++When the values are large relative to their spread (for example, epoch timestamps), cancellation can erase all significant digits, and the result can be zero or far from the true value.
++We recommend that systems built on Calcite that need accurate results evaluate these functions with a numerically stable algorithm instead of this expansion, by supplying a [custom convertlet table](https://github.com/apache/calcite/blob/main/core/src/test/java/org/apache/calcite/tools/PlannerTest.java) as in `testWindowedVarianceWithCustomConvertlets`.
++In a sliding window frame, such an algorithm should not remove departing rows by subtraction, because rounding errors from rows that have left the frame can persist; recomputing each frame, for example with a two-pass algorithm, avoids this.
++Users who cannot change their engine can reduce the cancellation by subtracting a constant `c` close to the data, because variance is invariant under translation: use `VAR_POP(x - c)` instead of `VAR_POP(x)`.
++
+ Note:
+ 
+ * You may specify null treatment (`IGNORE NULLS`, `RESPECT NULLS`) for

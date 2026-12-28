@@ -1,0 +1,1303 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsOnGroupKeysRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsOnGroupKeysRule.java
+index c31e731c0..d37808c61 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsOnGroupKeysRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsOnGroupKeysRule.java
+@@ -32,46 +32,47 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.SqlConstantValueAggFunction;
++import org.apache.calcite.sql.SqlEmptyAggFunction;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.tools.RelBuilder;
+ 
++import com.google.common.collect.ImmutableList;
++
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.immutables.value.Value;
+ 
++import java.math.BigDecimal;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.List;
++import java.util.Map;
+ 
+ /**
+- * Planner rule that eliminates aggregate functions of GROUP BY keys.
++ * Planner rule that reduces aggregate functions whose arguments are constant
++ * within each group. Such arguments include GROUP BY keys, deterministic
++ * expressions of those keys, and constants (including query constants such as
++ * CURRENT_DATE) even in a global aggregate.
+  *
+  * <p>For example,
+  * {@code SELECT sal, max(sal) FROM emp GROUP BY sal}
+  * can be simplified to
+  * {@code SELECT sal, sal FROM emp GROUP BY sal}.
+  *
+- * <p>Currently supports the following aggregate functions when their
+- * arguments exist in the aggregate's group set or are deterministic
+- * expressions involving only group set columns and constants:
+- * <ul>
+- *   <li>{@code MAX} - the GROUP BY key value itself</li>
+- *   <li>{@code MIN} - the GROUP BY key value itself</li>
+- *   <li>{@code AVG} - the GROUP BY key value itself</li>
+- *   <li>{@code ANY_VALUE} - the GROUP BY key value itself</li>
+- *   <li>Functions implementing {@link SqlConstantValueAggFunction} such as
+- *       {@code STDDEV_POP}, {@code STDDEV_SAMP}, {@code VAR_POP}, {@code VAR_SAMP}
+- *       - return their constant result</li>
+- * </ul>
+- *
+- * <p>Aggregate functions that implement {@link SqlConstantValueAggFunction}
+- * declare what value to return when applied to constant (GROUP BY key) arguments.
+- * This enables the rule to optimize them without hard-coded type checks.
++ * <p>MIN, MAX, AVG and ANY_VALUE return the argument value for a non-empty
++ * group. Functions implementing {@link SqlConstantValueAggFunction}, such as
++ * STDDEV_POP, STDDEV_SAMP, VAR_POP and VAR_SAMP, declare their constant result
++ * and the minimum number of non-null values needed to produce it.
++ * Empty-input results are described independently by {@link SqlEmptyAggFunction}.
+  *
+- * <p>Note: This optimization preserves NULL semantics correctly. For aggregate
+- * functions like MAX, MIN, and ANY_VALUE, NULL values in the source columns or
+- * expressions are handled the same way before and after the transformation:
+- * nulls are ignored by the aggregation, and if all grouped values are NULL,
+- * the result is NULL.
++ * <p>A global aggregate produces a row even on empty input. Therefore,
++ * {@code SELECT MIN(1) FROM emp} becomes
++ * {@code SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE 1 END FROM emp},
++ * rather than an unconditional constant. Sample variance and standard
++ * deviation also need a count, since fewer than two non-null values yield NULL.
++ * Counts respect DISTINCT when the minimum is greater than one, and identical
++ * counts are shared. Ordinary non-empty groups need no count when one value
++ * suffices; nullable arguments still preserve their NULL semantics.
+  *
+  * @see CoreRules#AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS
+  */
+@@ -93,6 +94,7 @@ public class AggregateReduceFunctionsOnGroupKeysRule
+     final RelBuilder relBuilder = call.builder();
+ 
+     final List<AggregateCall> newCalls = new ArrayList<>();
++    final Map<AggregateCall, RexNode> aggCallMapping = new HashMap<>();
+     final List<RexNode> projects = new ArrayList<>();
+     final List<String> fieldNames =
+         new ArrayList<>(aggregate.getRowType().getFieldNames());
+@@ -103,18 +105,16 @@ public class AggregateReduceFunctionsOnGroupKeysRule
+     }
+ 
+     boolean changed = false;
+-    int newCallOrdinal = 0;
+     for (AggregateCall oldCall : oldCalls) {
+-      final @Nullable RexNode reduced = reduce(aggregate, oldCall, rexBuilder);
++      final @Nullable RexNode reduced =
++          reduce(aggregate, oldCall, rexBuilder, newCalls, aggCallMapping);
+       if (reduced != null) {
+         projects.add(reduced);
+         changed = true;
+       } else {
+-        newCalls.add(oldCall);
+         projects.add(
+-            rexBuilder.makeInputRef(
+-                oldCall.getType(), groupCount + newCallOrdinal));
+-        newCallOrdinal++;
++            rexBuilder.addAggCall(oldCall, groupCount, newCalls, aggCallMapping,
++                aggregate.getInput()::fieldIsNullable));
+       }
+     }
+ 
+@@ -135,15 +135,18 @@ public class AggregateReduceFunctionsOnGroupKeysRule
+   }
+ 
+   /**
+-   * Tries to reduce an aggregate call to a reference to a group-by key
+-   * or to an expression involving only group-by keys and constants.
++   * Tries to reduce an aggregate call to an expression over group-by keys
++   * and constants, adding counts when empty or single-value inputs need
++   * to be distinguished.
+    *
+    * @return the reduced expression, or null if cannot reduce
+    */
+   private static @Nullable RexNode reduce(
+       Aggregate aggregate,
+       AggregateCall call,
+-      RexBuilder rexBuilder) {
++      RexBuilder rexBuilder,
++      List<AggregateCall> newCalls,
++      Map<AggregateCall, RexNode> aggCallMapping) {
+     if (!Aggregate.isSimple(aggregate)) {
+       return null;
+     }
+@@ -172,89 +175,105 @@ public class AggregateReduceFunctionsOnGroupKeysRule
+     }
+     final int arg = argList.get(0);
+ 
+-    // Case 1: argument directly references a group-by key
++    final RexNode argument;
+     if (aggregate.getGroupSet().get(arg)) {
+       final int groupIndex = aggregate.getGroupSet().asList().indexOf(arg);
+-      RexNode ref = RexInputRef.of(groupIndex, aggregate.getRowType().getFieldList());
+-
+-      // For functions that return a constant value when applied to constant (GROUP BY key)
+-      // arguments, delegate to the function's own implementation
+-      if (isConstantValueAgg) {
+-        final @Nullable RexNode constantResult =
+-            ((SqlConstantValueAggFunction) call.getAggregation())
+-                .getConstantResult(rexBuilder, call.getType());
+-        if (constantResult != null) {
+-          // Handle NULL semantics: if the GROUP BY key is nullable and the constant value
+-          // is non-null (e.g., 0 for STDDEV functions), wrap in CASE to return NULL when
+-          // the key is NULL, since aggregate functions skip NULL inputs
+-          if (ref.getType().isNullable()) {
+-            return rexBuilder.makeCall(SqlStdOperatorTable.CASE,
+-                rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, ref),
+-                rexBuilder.makeNullLiteral(call.getType()),
+-                constantResult);
+-          }
+-          return constantResult;
+-        }
++      argument = RexInputRef.of(groupIndex, aggregate.getRowType().getFieldList());
++    } else {
++      RelNode input = aggregate.getInput();
++      if (input instanceof HepRelVertex) {
++        input = ((HepRelVertex) input).getCurrentRel();
+       }
+-
+-      // For other aggregate functions (MAX, MIN, AVG, ANY_VALUE),
+-      // the value of a constant is the constant itself
+-      if (!ref.getType().equals(call.getType())) {
+-        ref = rexBuilder.makeCast(call.getParserPosition(), call.getType(), ref);
++      if (!(input instanceof Project)) {
++        return null;
+       }
+-      return ref;
+-    }
+-
+-    // Case 2: argument is an expression in a Project below the Aggregate
+-    RelNode input = aggregate.getInput();
+-    if (input instanceof HepRelVertex) {
+-      input = ((HepRelVertex) input).getCurrentRel();
+-    }
+-    if (!(input instanceof Project)) {
+-      return null;
+-    }
+-    final Project project = (Project) input;
+-    if (arg < 0 || arg >= project.getProjects().size()) {
+-      return null;
+-    }
+-    final RexNode expr = project.getProjects().get(arg);
+-    if (!RexUtil.isDeterministic(expr)) {
+-      return null;
+-    }
+-    // Check that all columns referenced in the expression are group-by keys.
+-    // This ensures that the expression value is constant within each group.
+-    final @Nullable RexNode translated =
+-        translateToGroupRefs(expr, project, aggregate);
+-    if (translated == null) {
+-      return null;
++      final Project project = (Project) input;
++      if (arg < 0 || arg >= project.getProjects().size()) {
++        return null;
++      }
++      final RexNode expr = project.getProjects().get(arg);
++      if (!RexUtil.isDeterministic(expr)) {
++        return null;
++      }
++      // Constants have no input refs, so they also pass this check when the
++      // group set is empty.
++      final @Nullable RexNode translated =
++          translateToGroupRefs(expr, project, aggregate);
++      if (translated == null) {
++        return null;
++      }
++      argument = translated;
+     }
+ 
+-    // For functions that return a constant value when applied to constant expressions,
+-    // delegate to the function's own implementation
++    RexNode result = argument;
++    int minCount = 1;
+     if (isConstantValueAgg) {
++      final SqlConstantValueAggFunction function =
++          (SqlConstantValueAggFunction) call.getAggregation();
+       final @Nullable RexNode constantResult =
+-          ((SqlConstantValueAggFunction) call.getAggregation())
+-              .getConstantResult(rexBuilder, call.getType());
++          function.getConstantResult(rexBuilder, call.getType());
+       if (constantResult != null) {
+-        // Handle NULL semantics: if the expression is nullable and the constant value
+-        // is non-null (e.g., 0 for STDDEV functions), wrap in CASE to return NULL when
+-        // the expression evaluates to NULL, since aggregate functions skip NULL inputs
+-        if (translated.getType().isNullable()) {
+-          return rexBuilder.makeCall(SqlStdOperatorTable.CASE,
+-              rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, translated),
+-              rexBuilder.makeNullLiteral(call.getType()),
+-              constantResult);
+-        }
+-        return constantResult;
++        result = constantResult;
++        minCount = function.getMinCountForConstantResult();
++      } else if (kind != SqlKind.AVG && kind != SqlKind.MIN
++          && kind != SqlKind.MAX && kind != SqlKind.ANY_VALUE) {
++        return null;
+       }
+     }
+ 
+-    // For other aggregate functions (MAX, MIN, AVG, ANY_VALUE),
+-    // return the translated expression
+-    if (!translated.getType().equals(call.getType())) {
+-      return rexBuilder.makeCast(call.getParserPosition(), call.getType(), translated);
++    final RexNode emptyResult;
++    if (aggregate.getGroupCount() == 0 || argument.getType().isNullable()) {
++      final @Nullable RexNode empty = call.getAggregation().getEmptyResult(rexBuilder, call);
++      if (empty == null) {
++        return null;
++      }
++      emptyResult = empty;
++    } else {
++      // Ordinary groups with a non-nullable operand cannot have empty input.
++      // A positive count below the statistical minimum still yields NULL.
++      emptyResult = rexBuilder.makeNullLiteral(call.getType());
++    }
++
++    final @Nullable RexNode condition;
++    RexNode fallback = emptyResult;
++    if (aggregate.getGroupCount() == 0 || minCount > 1) {
++      // COUNT ignores NULL arguments. DISTINCT only affects the threshold
++      // when more than one value is required. addAggCall also turns a count
++      // of a non-nullable argument into COUNT(*) and reuses existing counts.
++      final AggregateCall countCall =
++          AggregateCall.create(call.getParserPosition(), SqlStdOperatorTable.COUNT,
++              call.isDistinct() && minCount > 1, false, false,
++              ImmutableList.of(), call.getArgList(), -1, null, RelCollations.EMPTY,
++              aggregate.hasEmptyGroup(), aggregate.getInput(), null, null);
++      final RexNode count =
++          rexBuilder.addAggCall(countCall, aggregate.getGroupCount(), newCalls,
++              aggCallMapping, aggregate.getInput()::fieldIsNullable);
++      condition =
++          rexBuilder.makeCall(SqlStdOperatorTable.LESS_THAN, count,
++              rexBuilder.makeExactLiteral(BigDecimal.valueOf(minCount), count.getType()));
++      if (minCount > 1 && !RexUtil.isNullLiteral(emptyResult, true)) {
++        // Empty input and a positive count below the minimum need not have
++        // the same result.
++        final RexNode isEmpty =
++            rexBuilder.makeCall(SqlStdOperatorTable.EQUALS, count,
++                rexBuilder.makeExactLiteral(BigDecimal.ZERO, count.getType()));
++        fallback =
++            rexBuilder.makeCall(SqlStdOperatorTable.CASE, isEmpty,
++                emptyResult, rexBuilder.makeNullLiteral(call.getType()));
++      }
++    } else if (argument.getType().isNullable()
++        && (result != argument || !RexUtil.isNullLiteral(emptyResult, true))) {
++      condition = rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, argument);
++    } else {
++      condition = null;
++    }
++    if (condition != null) {
++      result = rexBuilder.makeCall(SqlStdOperatorTable.CASE, condition, fallback, result);
++    }
++    if (!result.getType().equals(call.getType())) {
++      result = rexBuilder.makeCast(call.getParserPosition(), call.getType(), result);
+     }
+-    return translated;
++    return result;
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+index 609bfee6d..8b074dc38 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+@@ -18,8 +18,11 @@ package org.apache.calcite.sql;
+ 
+ import org.apache.calcite.linq4j.function.Experimental;
+ import org.apache.calcite.plan.Context;
++import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.sql.fun.SqlBasicAggFunction;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.type.SqlOperandTypeInference;
+@@ -29,8 +32,12 @@ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ import org.apache.calcite.util.Optionality;
+ import org.apache.calcite.util.Static;
+ 
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.Iterables;
++
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
++import java.math.BigDecimal;
+ import java.util.List;
+ 
+ import static java.util.Objects.requireNonNull;
+@@ -41,7 +48,8 @@ import static java.util.Objects.requireNonNull;
+  *
+  * @see SqlBasicAggFunction
+  */
+-public abstract class SqlAggFunction extends SqlFunction implements Context {
++public abstract class SqlAggFunction extends SqlFunction
++    implements Context, SqlEmptyAggFunction {
+   private final boolean requiresOrder;
+   private final boolean requiresOver;
+   private final Optionality requiresGroupOrder;
+@@ -123,6 +131,37 @@ public abstract class SqlAggFunction extends SqlFunction implements Context {
+     return clazz.isInstance(this) ? clazz.cast(this) : null;
+   }
+ 
++  /** Provides the empty-input results of standard aggregate kinds in one place.
++   * Subclasses with different behavior may override this method. Unrecognized
++   * kinds, including user-defined functions, have no default result. */
++  @Override public @Nullable RexNode getEmptyResult(RexBuilder rexBuilder,
++      AggregateCall aggregateCall) {
++    switch (kind) {
++    case COUNT:
++    case SUM0:
++      return rexBuilder.makeLiteral(BigDecimal.ZERO, aggregateCall.getType());
++    case LITERAL_AGG:
++      return Iterables.getOnlyElement(aggregateCall.rexList);
++    case COLLECT:
++      // Calcite's COLLECT returns a non-null multiset, including on empty input.
++      return rexBuilder.makeLiteral(ImmutableList.of(), aggregateCall.getType());
++    case MIN:
++    case MAX:
++    case AVG:
++    case SUM:
++    case ANY_VALUE:
++    case STDDEV_POP:
++    case STDDEV_SAMP:
++    case VAR_POP:
++    case VAR_SAMP:
++    case STRING_AGG:
++    case LISTAGG:
++      return rexBuilder.makeNullLiteral(aggregateCall.getType());
++    default:
++      return null;
++    }
++  }
++
+   @Override public boolean isAggregator() {
+     return true;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlConstantValueAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlConstantValueAggFunction.java
+index 6091e7763..25942b015 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlConstantValueAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlConstantValueAggFunction.java
+@@ -23,12 +23,14 @@ import org.apache.calcite.rex.RexNode;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ /**
+- * Aggregate function that returns a constant value when applied to constant
+- * (GROUP BY key) arguments.
++ * Aggregate function that returns a constant result for sufficiently many
++ * identical non-null arguments, and NULL for a positive number of arguments
++ * below that minimum. Empty-input results are described separately by
++ * {@link SqlEmptyAggFunction}.
+  *
+- * <p>For example, statistical functions like STDDEV_POP, STDDEV_SAMP, VAR_POP,
+- * VAR_SAMP always return 0 when applied to a constant value, since there is
+- * no variation in a set of identical values.
++ * <p>For example, STDDEV_POP and VAR_POP return 0 for one or more identical
++ * non-null values. STDDEV_SAMP and VAR_SAMP require at least two such values.
++ * NULL arguments are ignored; DISTINCT, if present, is applied before counting.
+  *
+  * <p>This interface allows optimization rules to identify and reduce such
+  * aggregate functions without hard-coded checks for specific function types.
+@@ -36,14 +38,15 @@ import org.checkerframework.checker.nullness.qual.Nullable;
+ public interface SqlConstantValueAggFunction {
+   /**
+    * Generates the constant result expression when this aggregate function is
+-   * applied to arguments that are constant within each group (i.e., GROUP BY keys
+-   * or expressions derived only from GROUP BY keys).
++   * applied to arguments that are constant within each group (GROUP BY keys,
++   * deterministic expressions of those keys, or constants), with at least
++   * {@link #getMinCountForConstantResult()} non-null values.
+    *
+    * <p>For example:
+    * <ul>
+    *   <li>{@code STDDEV_POP(constant)} returns {@code 0}
+-   *   <li>{@code VAR_SAMP(constant)} returns {@code 0}
+-   *   <li>{@code STDDEV_SAMP(constant)} returns {@code 0}
++   *   <li>{@code VAR_SAMP(constant)} returns {@code 0} for at least two values
++   *   <li>{@code STDDEV_SAMP(constant)} returns {@code 0} for at least two values
+    * </ul>
+    *
+    * @param rexBuilder Rex builder for creating the result expression
+@@ -52,4 +55,15 @@ public interface SqlConstantValueAggFunction {
+    *     does not return a constant value for constant arguments
+    */
+   @Nullable RexNode getConstantResult(RexBuilder rexBuilder, RelDataType returnType);
++
++  /**
++   * Returns the minimum number of identical non-null values required for
++   * {@link #getConstantResult} to apply. Must be positive.
++   * With a positive number of non-null values below this count, the aggregate
++   * returns NULL. For no non-null values, use {@link SqlEmptyAggFunction}.
++   * This contract applies when {@code getConstantResult} returns an expression.
++   */
++  default int getMinCountForConstantResult() {
++    return 1;
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlEmptyAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlEmptyAggFunction.java
+new file mode 100644
+index 000000000..e73b19f35
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlEmptyAggFunction.java
+@@ -0,0 +1,46 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.rel.core.AggregateCall;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexNode;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++/** Aggregate function that can describe its result on empty input.
++ *
++ * <p>This contract is independent of {@link SqlConstantValueAggFunction},
++ * which describes the result for sufficiently many identical non-null values.
++ */
++public interface SqlEmptyAggFunction {
++  /** Returns the result expression for a call whose input is known to be empty.
++   * The expression must not reference input rows, but may depend on the call's
++   * type and literal arguments, as for LITERAL_AGG.
++   *
++   * <p>A SQL NULL result is represented by a
++   * {@link org.apache.calcite.rex.RexLiteral}. Java {@code null} means that the
++   * empty-input result is unknown. This method does not establish that the
++   * input is empty, or that a group exists; callers must check those conditions
++   * or use the result in the empty branch of a conditional expression.
++   *
++   * @param rexBuilder Rex builder
++   * @param aggregateCall Aggregate call
++   * @return Result expression, or null if the empty-input result is unknown
++   */
++  @Nullable RexNode getEmptyResult(RexBuilder rexBuilder, AggregateCall aggregateCall);
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlAvgAggFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlAvgAggFunction.java
+index 93ccca514..97c9f0ae5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlAvgAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlAvgAggFunction.java
+@@ -99,7 +99,7 @@ public class SqlAvgAggFunction extends SqlAggFunction
+ 
+   @Override public @Nullable RexNode getConstantResult(RexBuilder rexBuilder,
+       RelDataType returnType) {
+-    // Only statistical functions (variance and standard deviation) return 0 for constant values.
++    // Statistical functions return 0 once the minimum number of values is met.
+     // AVG and other functions should not be optimized through this interface.
+     switch (kind) {
+     case STDDEV_POP:
+@@ -111,4 +111,14 @@ public class SqlAvgAggFunction extends SqlAggFunction
+       return null;
+     }
+   }
++
++  @Override public int getMinCountForConstantResult() {
++    switch (kind) {
++    case STDDEV_SAMP:
++    case VAR_SAMP:
++      return 2;
++    default:
++      return 1;
++    }
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.java b/core/src/test/java/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.java
+index c3a7570f0..882d7d263 100644
+--- a/core/src/test/java/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.java
++++ b/core/src/test/java/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.java
+@@ -16,11 +16,53 @@
+  */
+ package org.apache.calcite.test;
+ 
++import org.apache.calcite.plan.RelOptUtil;
++import org.apache.calcite.plan.hep.HepPlanner;
++import org.apache.calcite.plan.hep.HepProgramBuilder;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.core.Aggregate;
++import org.apache.calcite.rel.core.AggregateCall;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexLiteral;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.SqlAggFunction;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.fun.SqlAvgAggFunction;
++import org.apache.calcite.sql.fun.SqlBasicAggFunction;
++import org.apache.calcite.sql.fun.SqlLibraryOperators;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.tools.Frameworks;
++import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.tools.RelRunners;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.junit.jupiter.api.AfterAll;
+ import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.MethodSource;
++import org.junit.jupiter.params.provider.ValueSource;
++
++import java.math.BigDecimal;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.util.List;
++import java.util.stream.Stream;
+ 
+ import static org.apache.calcite.rel.rules.CoreRules.AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS;
+ 
++import static org.hamcrest.CoreMatchers.containsString;
++import static org.hamcrest.CoreMatchers.is;
++import static org.hamcrest.CoreMatchers.not;
++import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.comparesEqualTo;
++import static org.hamcrest.Matchers.hasSize;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
+ /**
+  * Unit tests for {@link org.apache.calcite.rel.rules.AggregateReduceFunctionsOnGroupKeysRule}.
+  *
+@@ -153,7 +195,7 @@ class AggregateReduceFunctionsOnGroupKeysRuleTest {
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-7493">[CALCITE-7493]
+    * Support constant-result aggregates (e.g., STDDEV_POP, STDDEV) over GROUP BY keys</a>. */
+   @Test void testStatisticalFunctionStddevSampOfGroupByKey() {
+-    // STDDEV_SAMP of a constant (GROUP BY key) is 0.
++    // STDDEV_SAMP needs at least two non-null values to return 0.
+     String sql = "select sal, stddev_samp(sal) as sd\n"
+         + "from emp group by sal, deptno";
+     sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
+@@ -174,8 +216,7 @@ class AggregateReduceFunctionsOnGroupKeysRuleTest {
+   }
+ 
+   @Test void testStatisticalFunctionVarSampOfGroupByKey() {
+-    // VAR_SAMP of a constant (GROUP BY key) is 0
+-    // (variance of all identical values is 0).
++    // VAR_SAMP needs at least two non-null values to return 0.
+     String sql = "select sal, var_samp(sal) as vs\n"
+         + "from emp group by sal, deptno";
+     sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
+@@ -207,7 +248,7 @@ class AggregateReduceFunctionsOnGroupKeysRuleTest {
+ 
+   @Test void testStatisticalFunctionWithMultipleGroupByKeys() {
+     // Variance of expression combining multiple GROUP BY keys (sal * deptno).
+-    // Since all values are constant within each group, variance is 0.
++    // The count also distinguishes single-value groups, whose variance is NULL.
+     String sql = "select sal, var_samp(sal * deptno) as vs\n"
+         + "from emp group by sal, deptno";
+     sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
+@@ -255,14 +296,212 @@ class AggregateReduceFunctionsOnGroupKeysRuleTest {
+   }
+ 
+   @Test void testStatisticalFunctionNullableExpression() {
+-    // Test NULL semantics for expressions: when expression is nullable,
+-    // STDDEV(expr) should return NULL when expr is NULL.
+-    // Optimization wraps result in CASE to preserve NULL semantics
++    // COUNT(expr) handles both NULL expressions and single-value groups.
+     String sql = "select comm, stddev_samp(comm + 1) as sd\n"
+         + "from empnullables group by comm";
+     sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
+   }
+ 
++  @Test void testGlobalConstantAggregates() {
++    String sql = "select min(1), max(1), avg(1), any_value(1),\n"
++        + "stddev_pop(1), stddev_samp(1), var_pop(1), var_samp(1)\n"
++        + "from emp where deptno < 0";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testGlobalConstantAggregatesWithOtherCalls() {
++    String sql = "select sum(sal), min(1), count(*), stddev_samp(1), max(sal)\n"
++        + "from emp";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testGlobalConstantAggregatesReuseCount() {
++    String sql = "select count(*), min(1), stddev_samp(1) from emp";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testGlobalNullAggregates() {
++    String sql = "select min(cast(null as integer)),\n"
++        + "stddev_pop(cast(null as integer)),\n"
++        + "stddev_samp(cast(null as integer)) from emp";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testGlobalDistinctConstantAggregates() {
++    String sql = "select avg(distinct 1), stddev_pop(distinct 1),\n"
++        + "stddev_samp(distinct 1), var_samp(distinct 1) from emp";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testDistinctStatisticalFunctionOfGroupByKey() {
++    String sql = "select comm, stddev_samp(distinct comm), var_samp(distinct comm)\n"
++        + "from empnullables group by comm";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testConstantAggregatesWithGroupBy() {
++    String sql = "select deptno, min(1), stddev_pop(1), stddev_samp(1)\n"
++        + "from emp group by deptno";
++    sql(sql).withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).check();
++  }
++
++  @Test void testGlobalNonConstantAggregateNoChange() {
++    sql("select min(sal), stddev_samp(sal) from emp")
++        .withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).checkUnchanged();
++  }
++
++  @Test void testFilteredConstantAggregateNoChange() {
++    sql("select min(1) filter (where deptno < 0) from emp")
++        .withRule(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).checkUnchanged();
++  }
++
++  static Stream<SqlAggFunction> nullOnEmptyFunctions() {
++    return Stream.of(SqlStdOperatorTable.MIN, SqlStdOperatorTable.MAX,
++        SqlStdOperatorTable.AVG, SqlStdOperatorTable.SUM,
++        SqlStdOperatorTable.ANY_VALUE, SqlStdOperatorTable.STDDEV_POP,
++        SqlStdOperatorTable.STDDEV_SAMP, SqlStdOperatorTable.VAR_POP,
++        SqlStdOperatorTable.VAR_SAMP, SqlStdOperatorTable.LISTAGG,
++        SqlLibraryOperators.STRING_AGG);
++  }
++
++  @ParameterizedTest
++  @MethodSource("nullOnEmptyFunctions")
++  void testNullEmptyResult(SqlAggFunction function) {
++    final Aggregate aggregate = emptyAggregate(function);
++    final RexNode result =
++        function.getEmptyResult(aggregate.getCluster().getRexBuilder(),
++            aggregate.getAggCallList().get(0));
++    final RexLiteral literal = assertInstanceOf(RexLiteral.class, result);
++    assertTrue(literal.isNull());
++    assertThat(literal.getType(), is(aggregate.getAggCallList().get(0).getType()));
++  }
++
++  @Test void testZeroEmptyResultsPreserveType() {
++    for (SqlAggFunction function
++        : new SqlAggFunction[]{SqlStdOperatorTable.COUNT, SqlStdOperatorTable.SUM0}) {
++      final Aggregate aggregate = emptyAggregate(function);
++      final AggregateCall call = aggregate.getAggCallList().get(0);
++      final RexNode result = function.getEmptyResult(aggregate.getCluster().getRexBuilder(), call);
++      final RexLiteral literal = assertInstanceOf(RexLiteral.class, result);
++      assertThat(literal.getValueAs(BigDecimal.class), comparesEqualTo(BigDecimal.ZERO));
++      // COUNT returns BIGINT; SUM0 here returns DECIMAL with the operand's scale.
++      assertThat(literal.getType(), is(call.getType()));
++    }
++  }
++
++  @Test void testLiteralAggEmptyResult() {
++    final RelBuilder b = builder();
++    b.values(new String[]{"X"}, 1).empty();
++    final Aggregate aggregate =
++        (Aggregate) b.aggregate(b.groupKey(), b.literalAgg("literal").as("R")).build();
++    final AggregateCall call = aggregate.getAggCallList().get(0);
++    assertSame(call.rexList.get(0),
++        call.getAggregation().getEmptyResult(b.getRexBuilder(), call));
++  }
++
++  @Test void testCollectEmptyResult() {
++    final Aggregate aggregate = emptyAggregate(SqlStdOperatorTable.COLLECT);
++    final AggregateCall call = aggregate.getAggCallList().get(0);
++    final RexNode result = call.getAggregation()
++        .getEmptyResult(aggregate.getCluster().getRexBuilder(), call);
++    // Calcite's COLLECT returns an empty, non-null multiset on empty input.
++    final RexLiteral literal = assertInstanceOf(RexLiteral.class, result);
++    final List<?> values = literal.getValueAs(List.class);
++    assertThat(values, hasSize(0));
++    assertThat(literal.getType(), is(call.getType()));
++  }
++
++  @Test void testUnknownEmptyResult() {
++    final SqlAggFunction function =
++        SqlBasicAggFunction.create("CUSTOM", SqlKind.OTHER_FUNCTION,
++            ReturnTypes.INTEGER_NULLABLE, OperandTypes.NUMERIC);
++    final Aggregate aggregate = emptyAggregate(function);
++    assertNull(
++        function.getEmptyResult(aggregate.getCluster().getRexBuilder(),
++            aggregate.getAggCallList().get(0)));
++  }
++
++  @Test void testUnknownEmptyResultPreventsReduction() {
++    final SqlAggFunction function = new SqlAvgAggFunction(SqlKind.AVG) {
++      @Override public @Nullable RexNode getEmptyResult(RexBuilder rexBuilder,
++          AggregateCall call) {
++        return null;
++      }
++    };
++    final RelBuilder b = builder();
++    b.values(new String[]{"X"}, 1, 2).project(b.literal(1));
++    final RelNode original =
++        b.aggregate(b.groupKey(), b.aggregateCall(function, b.field(0)).as("R")).build();
++    assertThat(RelOptUtil.toString(reduce(original)), is(RelOptUtil.toString(original)));
++  }
++
++  @ParameterizedTest
++  @ValueSource(ints = {0, 1, 2})
++  void testEmptyResultDiffersFromInsufficientSample(int rowCount) throws Exception {
++    final SqlAggFunction function = new SqlAvgAggFunction(SqlKind.STDDEV_SAMP) {
++      @Override public RexNode getEmptyResult(RexBuilder rexBuilder, AggregateCall call) {
++        return rexBuilder.makeLiteral(BigDecimal.TEN, call.getType());
++      }
++    };
++    final RelBuilder b = builder();
++    b.values(new String[]{"X"}, 1, 2)
++        .filter(b.lessThanOrEqual(b.field(0), b.literal(rowCount)))
++        .project(b.literal(1));
++    final RelNode original =
++        b.aggregate(b.groupKey(), b.aggregateCall(function, b.field(0)).as("R")).build();
++    final RelNode reduced = reduce(original);
++    assertThat(RelOptUtil.toString(reduced), not(containsString("STDDEV_SAMP(")));
++    assertThat(reduced.getRowType(), is(original.getRowType()));
++    try (PreparedStatement statement = RelRunners.run(reduced);
++        ResultSet resultSet = statement.executeQuery()) {
++      final String expected = rowCount == 0 ? "10" : rowCount == 1 ? "null" : "0";
++      assertThat(CalciteAssert.toString(resultSet), is("R=" + expected + "\n"));
++    }
++  }
++
++  @Test void testNullGroupUsesEmptyResult() throws Exception {
++    final SqlAggFunction function = new SqlAvgAggFunction(SqlKind.AVG) {
++      @Override public RexNode getEmptyResult(RexBuilder rexBuilder, AggregateCall call) {
++        return rexBuilder.makeLiteral(BigDecimal.TEN, call.getType());
++      }
++    };
++    final RelBuilder b = builder();
++    b.values(new String[]{"X"}, 1, null);
++    final RelNode original =
++        b.aggregate(b.groupKey(b.field(0)), b.aggregateCall(function, b.field(0)).as("R")).build();
++    final RelNode reduced = reduce(original);
++    assertThat(RelOptUtil.toString(reduced), not(containsString("AVG(")));
++    assertThat(reduced.getRowType(), is(original.getRowType()));
++    try (PreparedStatement statement = RelRunners.run(reduced);
++        ResultSet resultSet = statement.executeQuery()) {
++      final String result = CalciteAssert.toString(resultSet);
++      assertThat(result, containsString("X=null; R=10\n"));
++      assertThat(result, containsString("X=1; R=1\n"));
++    }
++  }
++
++  private static RelBuilder builder() {
++    return RelBuilder.create(Frameworks.newConfigBuilder().build())
++        .transform(c -> c.withAggregateUnique(true).withPruneInputOfAggregate(false)
++            .withSimplify(false).withSimplifyValues(false));
++  }
++
++  private static Aggregate emptyAggregate(SqlAggFunction function) {
++    final RelBuilder b = builder();
++    b.values(new String[]{"N", "S"}, new BigDecimal("1.25"), "a").empty();
++    final int arg = function == SqlStdOperatorTable.LISTAGG
++        || function == SqlLibraryOperators.STRING_AGG ? 1 : 0;
++    return (Aggregate) b.aggregate(b.groupKey(),
++        b.aggregateCall(function, b.field(arg)).as("R")).build();
++  }
++
++  private static RelNode reduce(RelNode rel) {
++    final HepPlanner planner = new HepPlanner(new HepProgramBuilder()
++        .addRuleInstance(AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS).build());
++    planner.setRoot(rel);
++    return planner.findBestExp();
++  }
++
+   @AfterAll static void checkActualAndReferenceFiles() {
+     fixture().diffRepos.checkActualAndReferenceFiles();
+   }
+diff --git a/core/src/test/resources/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.xml b/core/src/test/resources/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.xml
+index bead1ea3b..5a1afa4fc 100644
+--- a/core/src/test/resources/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/AggregateReduceFunctionsOnGroupKeysRuleTest.xml
+@@ -318,6 +318,180 @@ from emp group by sal]]>
+ LogicalAggregate(group=[{0}], COMM_MAX=[MAX($1)])
+   LogicalProject(SAL=[$5], COMM=[$6])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testConstantAggregatesWithGroupBy">
++    <Resource name="sql">
++      <![CDATA[select deptno, min(1), stddev_pop(1), stddev_samp(1)
++from emp group by deptno]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0}], EXPR$1=[MIN($1)], EXPR$2=[STDDEV_POP($1)], EXPR$3=[STDDEV_SAMP($1)])
++  LogicalProject(DEPTNO=[$7], $f1=[1])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], EXPR$1=[1], EXPR$2=[0], EXPR$3=[CASE(<($1, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{0}], agg#0=[COUNT()])
++    LogicalProject(DEPTNO=[$7], $f1=[1])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testDistinctStatisticalFunctionOfGroupByKey">
++    <Resource name="sql">
++      <![CDATA[select comm, stddev_samp(distinct comm), var_samp(distinct comm)
++from empnullables group by comm]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0}], EXPR$1=[STDDEV_SAMP(DISTINCT $0)], EXPR$2=[VAR_SAMP(DISTINCT $0)])
++  LogicalProject(COMM=[$6])
++    LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(COMM=[$0], EXPR$1=[CASE(<($1, 2), null:INTEGER, 0)], EXPR$2=[CASE(<($1, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{0}], agg#0=[COUNT(DISTINCT $0)])
++    LogicalProject(COMM=[$6])
++      LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testFilteredConstantAggregateNoChange">
++    <Resource name="sql">
++      <![CDATA[select min(1) filter (where deptno < 0) from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[MIN($0) FILTER $1])
++  LogicalProject($f0=[1], $f1=[<($7, 0)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalConstantAggregates">
++    <Resource name="sql">
++      <![CDATA[select min(1), max(1), avg(1), any_value(1),
++stddev_pop(1), stddev_samp(1), var_pop(1), var_samp(1)
++from emp where deptno < 0]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[MIN($0)], EXPR$1=[MAX($0)], EXPR$2=[AVG($0)], EXPR$3=[ANY_VALUE($0)], EXPR$4=[STDDEV_POP($0)], EXPR$5=[STDDEV_SAMP($0)], EXPR$6=[VAR_POP($0)], EXPR$7=[VAR_SAMP($0)])
++  LogicalProject($f0=[1])
++    LogicalFilter(condition=[<($7, 0)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$1=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$2=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$3=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$4=[CASE(<($0, 1), null:INTEGER, 0)], EXPR$5=[CASE(<($0, 2), null:INTEGER, 0)], EXPR$6=[CASE(<($0, 1), null:INTEGER, 0)], EXPR$7=[CASE(<($0, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{}], agg#0=[COUNT()])
++    LogicalProject($f0=[1])
++      LogicalFilter(condition=[<($7, 0)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalConstantAggregatesReuseCount">
++    <Resource name="sql">
++      <![CDATA[select count(*), min(1), stddev_samp(1) from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()], EXPR$1=[MIN($0)], EXPR$2=[STDDEV_SAMP($0)])
++  LogicalProject($f0=[1])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[$0], EXPR$1=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$2=[CASE(<($0, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++    LogicalProject($f0=[1])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalConstantAggregatesWithOtherCalls">
++    <Resource name="sql">
++      <![CDATA[select sum(sal), min(1), count(*), stddev_samp(1), max(sal)
++from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[SUM($0)], EXPR$1=[MIN($1)], EXPR$2=[COUNT()], EXPR$3=[STDDEV_SAMP($1)], EXPR$4=[MAX($0)])
++  LogicalProject(SAL=[$5], $f1=[1])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[$0], EXPR$1=[CASE(<($1, 1), null:INTEGER, 1)], EXPR$2=[$1], EXPR$3=[CASE(<($1, 2), null:INTEGER, 0)], EXPR$4=[$2])
++  LogicalAggregate(group=[{}], EXPR$0=[SUM($0)], agg#1=[COUNT()], EXPR$4=[MAX($0)])
++    LogicalProject(SAL=[$5], $f1=[1])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalDistinctConstantAggregates">
++    <Resource name="sql">
++      <![CDATA[select avg(distinct 1), stddev_pop(distinct 1),
++stddev_samp(distinct 1), var_samp(distinct 1) from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[AVG(DISTINCT $0)], EXPR$1=[STDDEV_POP(DISTINCT $0)], EXPR$2=[STDDEV_SAMP(DISTINCT $0)], EXPR$3=[VAR_SAMP(DISTINCT $0)])
++  LogicalProject($f0=[1])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[CASE(<($0, 1), null:INTEGER, 1)], EXPR$1=[CASE(<($0, 1), null:INTEGER, 0)], EXPR$2=[CASE(<($1, 2), null:INTEGER, 0)], EXPR$3=[CASE(<($1, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{}], agg#0=[COUNT()], agg#1=[COUNT(DISTINCT $0)])
++    LogicalProject($f0=[1])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalNonConstantAggregateNoChange">
++    <Resource name="sql">
++      <![CDATA[select min(sal), stddev_samp(sal) from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[MIN($0)], EXPR$1=[STDDEV_SAMP($0)])
++  LogicalProject(SAL=[$5])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testGlobalNullAggregates">
++    <Resource name="sql">
++      <![CDATA[select min(cast(null as integer)),
++stddev_pop(cast(null as integer)),
++stddev_samp(cast(null as integer)) from emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{}], EXPR$0=[MIN($0)], EXPR$1=[STDDEV_POP($0)], EXPR$2=[STDDEV_SAMP($0)])
++  LogicalProject($f0=[null:INTEGER])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[null:INTEGER], EXPR$1=[CASE(<($0, 1), null:INTEGER, 0)], EXPR$2=[CASE(<($0, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{}], agg#0=[COUNT($0)])
++    LogicalProject($f0=[null:INTEGER])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -338,8 +512,8 @@ LogicalProject(SAL=[$0], SD=[$2], SDP=[$3], VP=[$4], VS=[$5])
+     <Resource name="planAfter">
+       <![CDATA[
+ LogicalProject(SAL=[$0], SD=[$2], SDP=[$3], VP=[$4], VS=[$5])
+-  LogicalProject(SAL=[$0], DEPTNO=[$1], SD=[CAST(0):INTEGER], SDP=[0], VP=[0], VS=[CAST(0):INTEGER])
+-    LogicalAggregate(group=[{0, 1}])
++  LogicalProject(SAL=[$0], DEPTNO=[$1], SD=[CASE(<($2, 2), null:INTEGER, 0)], SDP=[0], VP=[0], VS=[CASE(<($2, 2), null:INTEGER, 0)])
++    LogicalAggregate(group=[{0, 1}], agg#0=[COUNT()])
+       LogicalProject(SAL=[$5], DEPTNO=[$7])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+@@ -359,8 +533,8 @@ LogicalAggregate(group=[{0}], SD=[STDDEV_SAMP($1)])
+     </Resource>
+     <Resource name="planAfter">
+       <![CDATA[
+-LogicalProject(COMM=[$0], SD=[CASE(IS NULL($0), null:INTEGER, 0)])
+-  LogicalAggregate(group=[{0}])
++LogicalProject(COMM=[$0], SD=[CASE(<($1, 2), null:INTEGER, 0)])
++  LogicalAggregate(group=[{0}], agg#0=[COUNT($1)])
+     LogicalProject(COMM=[$6], $f1=[+($6, 1)])
+       LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
+ ]]>
+@@ -426,8 +600,8 @@ LogicalProject(SAL=[$0], SD=[$2])
+     <Resource name="planAfter">
+       <![CDATA[
+ LogicalProject(SAL=[$0], SD=[$2])
+-  LogicalProject(SAL=[$0], DEPTNO=[$1], SD=[CAST(0):INTEGER])
+-    LogicalAggregate(group=[{0, 1}])
++  LogicalProject(SAL=[$0], DEPTNO=[$1], SD=[CASE(<($2, 2), null:INTEGER, 0)])
++    LogicalAggregate(group=[{0, 1}], agg#0=[COUNT()])
+       LogicalProject(SAL=[$5], DEPTNO=[$7])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+@@ -472,8 +646,8 @@ LogicalProject(SAL=[$0], VS=[$2])
+     <Resource name="planAfter">
+       <![CDATA[
+ LogicalProject(SAL=[$0], VS=[$2])
+-  LogicalProject(SAL=[$0], DEPTNO=[$1], VS=[CAST(0):INTEGER])
+-    LogicalAggregate(group=[{0, 1}])
++  LogicalProject(SAL=[$0], DEPTNO=[$1], VS=[CASE(<($2, 2), null:INTEGER, 0)])
++    LogicalAggregate(group=[{0, 1}], agg#0=[COUNT()])
+       LogicalProject(SAL=[$5], DEPTNO=[$7])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+@@ -569,8 +743,8 @@ LogicalProject(SAL=[$0], VS=[$2])
+     <Resource name="planAfter">
+       <![CDATA[
+ LogicalProject(SAL=[$0], VS=[$2])
+-  LogicalProject(SAL=[$0], DEPTNO=[$1], VS=[CAST(0):INTEGER])
+-    LogicalAggregate(group=[{0, 1}])
++  LogicalProject(SAL=[$0], DEPTNO=[$1], VS=[CASE(<($2, 2), null:INTEGER, 0)])
++    LogicalAggregate(group=[{0, 1}], agg#0=[COUNT()])
+       LogicalProject(SAL=[$5], DEPTNO=[$7], $f2=[*($5, $7)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+diff --git a/core/src/test/resources/sql/hep.iq b/core/src/test/resources/sql/hep.iq
+index 3498fdea1..79f343787 100644
+--- a/core/src/test/resources/sql/hep.iq
++++ b/core/src/test/resources/sql/hep.iq
+@@ -411,4 +411,236 @@ PLAN VARCHAR NOT NULL
+ !type
+ !set hep-rules original
+ 
++# [CALCITE-7863] AggregateReduceFunctionsOnGroupKeysRule fails for constant aggregates on empty input
++!set hep-rules "
+++CoreRules.AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS"
++
++SELECT MIN(1) AS MIN_V,
++    MAX(1) AS MAX_V,
++    AVG(1) AS AVG_V,
++    ANY_VALUE(1) AS ANY_V,
++    STDDEV_POP(1) AS POP_SD,
++    STDDEV_SAMP(1) AS SAMP_SD,
++    VAR_POP(1) AS POP_VAR,
++    VAR_SAMP(1) AS SAMP_VAR
++FROM (VALUES (7)) AS t(x)
++WHERE x < 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|       |       |       |       |        |         |         |          |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++EnumerableCalc(expr#0=[{inputs}], expr#1=[1:BIGINT], expr#2=[<($t0, $t1)], expr#3=[null:INTEGER], expr#4=[1], expr#5=[CASE($t2, $t3, $t4)], expr#6=[0], expr#7=[CASE($t2, $t3, $t6)], expr#8=[2:BIGINT], expr#9=[<($t0, $t8)], expr#10=[CASE($t9, $t3, $t6)], MIN_V=[$t5], MAX_V=[$t5], AVG_V=[$t5], ANY_V=[$t5], POP_SD=[$t7], SAMP_SD=[$t10], POP_VAR=[$t7], SAMP_VAR=[$t10])
++  EnumerableAggregate(group=[{}], agg#0=[COUNT()])
++    EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[0], expr#3=[<($t0, $t2)], $f0=[$t1], $condition=[$t3])
++      EnumerableValues(tuples=[[{ 7 }]])
++!plan
++
++# One value is sufficient for population statistics, but not sample statistics.
++SELECT MIN(1) AS MIN_V,
++    MAX(1) AS MAX_V,
++    AVG(1) AS AVG_V,
++    ANY_VALUE(1) AS ANY_V,
++    STDDEV_POP(1) AS POP_SD,
++    STDDEV_SAMP(1) AS SAMP_SD,
++    VAR_POP(1) AS POP_VAR,
++    VAR_SAMP(1) AS SAMP_VAR
++FROM (VALUES (7)) AS t(x)
++WHERE x > 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|     1 |     1 |     1 |     1 |      0 |         |       0 |          |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++# Multiple constant aggregates share a single count.
++SELECT MIN(1) AS MIN_V,
++    MAX(1) AS MAX_V,
++    AVG(1) AS AVG_V,
++    ANY_VALUE(1) AS ANY_V,
++    STDDEV_POP(1) AS POP_SD,
++    STDDEV_SAMP(1) AS SAMP_SD,
++    VAR_POP(1) AS POP_VAR,
++    VAR_SAMP(1) AS SAMP_VAR
++FROM (VALUES (7), (8)) AS t(x)
++WHERE x > 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|     1 |     1 |     1 |     1 |      0 |       0 |       0 |        0 |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++# Non-empty input with only NULL arguments.
++SELECT MIN(CAST(NULL AS INTEGER)) AS MIN_V,
++    MAX(CAST(NULL AS INTEGER)) AS MAX_V,
++    AVG(CAST(NULL AS INTEGER)) AS AVG_V,
++    ANY_VALUE(CAST(NULL AS INTEGER)) AS ANY_V,
++    STDDEV_POP(CAST(NULL AS INTEGER)) AS POP_SD,
++    STDDEV_SAMP(CAST(NULL AS INTEGER)) AS SAMP_SD,
++    VAR_POP(CAST(NULL AS INTEGER)) AS POP_VAR,
++    VAR_SAMP(CAST(NULL AS INTEGER)) AS SAMP_VAR
++FROM (VALUES (7), (8)) AS t(x)
++WHERE x > 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|       |       |       |       |        |         |         |          |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++# NULL arguments on empty input.
++SELECT MIN(CAST(NULL AS INTEGER)) AS MIN_V,
++    MAX(CAST(NULL AS INTEGER)) AS MAX_V,
++    AVG(CAST(NULL AS INTEGER)) AS AVG_V,
++    ANY_VALUE(CAST(NULL AS INTEGER)) AS ANY_V,
++    STDDEV_POP(CAST(NULL AS INTEGER)) AS POP_SD,
++    STDDEV_SAMP(CAST(NULL AS INTEGER)) AS SAMP_SD,
++    VAR_POP(CAST(NULL AS INTEGER)) AS POP_VAR,
++    VAR_SAMP(CAST(NULL AS INTEGER)) AS SAMP_VAR
++FROM (VALUES (7)) AS t(x)
++WHERE x < 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|       |       |       |       |        |         |         |          |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++# Retained aggregates and an existing COUNT keep their output positions.
++SELECT SUM(x) AS total, MIN(1) AS min_v, COUNT(*) AS n,
++    STDDEV_SAMP(1) AS sd, MAX(x) AS max_x
++FROM (VALUES (7), (8)) AS t(x)
++WHERE x > 0;
+++-------+-------+---+----+-------+
++| TOTAL | MIN_V | N | SD | MAX_X |
+++-------+-------+---+----+-------+
++|    15 |     1 | 2 |  0 |     8 |
+++-------+-------+---+----+-------+
++(1 row)
++
++!ok
++
++# Grouped singleton, repeated values, and NULL keys.
++SELECT x, MIN(x) AS MIN_V,
++    MAX(x) AS MAX_V,
++    AVG(x) AS AVG_V,
++    ANY_VALUE(x) AS ANY_V,
++    STDDEV_POP(x) AS POP_SD,
++    STDDEV_SAMP(x) AS SAMP_SD,
++    VAR_POP(x) AS POP_VAR,
++    VAR_SAMP(x) AS SAMP_VAR
++FROM (VALUES (7), (8), (8), (CAST(NULL AS INTEGER)), (NULL)) AS t(x)
++GROUP BY x ORDER BY x NULLS LAST;
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++| X | MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++| 7 |     7 |     7 |     7 |     7 |      0 |         |       0 |          |
++| 8 |     8 |     8 |     8 |     8 |      0 |       0 |       0 |        0 |
++|   |       |       |       |       |        |         |         |          |
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++(3 rows)
++
++!ok
++
++# An empty grouped input produces no rows.
++SELECT x, MIN(1) AS MIN_V,
++    MAX(1) AS MAX_V,
++    AVG(1) AS AVG_V,
++    ANY_VALUE(1) AS ANY_V,
++    STDDEV_POP(1) AS POP_SD,
++    STDDEV_SAMP(1) AS SAMP_SD,
++    VAR_POP(1) AS POP_VAR,
++    VAR_SAMP(1) AS SAMP_VAR
++FROM (VALUES (7)) AS t(x)
++WHERE x < 0
++GROUP BY x;
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++| X | MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++(0 rows)
++
++!ok
++
++# DISTINCT reduces identical non-null values to one value.
++!set hep-rules "
+++CoreRules.AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS,
+++CoreRules.AGGREGATE_EXPAND_DISTINCT_AGGREGATES"
++
++SELECT MIN(DISTINCT 1) AS MIN_V,
++    MAX(DISTINCT 1) AS MAX_V,
++    AVG(DISTINCT 1) AS AVG_V,
++    ANY_VALUE(DISTINCT 1) AS ANY_V,
++    STDDEV_POP(DISTINCT 1) AS POP_SD,
++    STDDEV_SAMP(DISTINCT 1) AS SAMP_SD,
++    VAR_POP(DISTINCT 1) AS POP_VAR,
++    VAR_SAMP(DISTINCT 1) AS SAMP_VAR
++FROM (VALUES (7), (8)) AS t(x)
++WHERE x > 0;
+++-------+-------+-------+-------+--------+---------+---------+----------+
++| MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++|     1 |     1 |     1 |     1 |      0 |         |       0 |          |
+++-------+-------+-------+-------+--------+---------+---------+----------+
++(1 row)
++
++!ok
++
++SELECT x, MIN(DISTINCT x) AS MIN_V,
++    MAX(DISTINCT x) AS MAX_V,
++    AVG(DISTINCT x) AS AVG_V,
++    ANY_VALUE(DISTINCT x) AS ANY_V,
++    STDDEV_POP(DISTINCT x) AS POP_SD,
++    STDDEV_SAMP(DISTINCT x) AS SAMP_SD,
++    VAR_POP(DISTINCT x) AS POP_VAR,
++    VAR_SAMP(DISTINCT x) AS SAMP_VAR
++FROM (VALUES (7), (7), (CAST(NULL AS INTEGER)), (NULL)) AS t(x)
++GROUP BY x ORDER BY x NULLS LAST;
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++| X | MIN_V | MAX_V | AVG_V | ANY_V | POP_SD | SAMP_SD | POP_VAR | SAMP_VAR |
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++| 7 |     7 |     7 |     7 |     7 |      0 |         |       0 |          |
++|   |       |       |       |       |        |         |         |          |
+++---+-------+-------+-------+-------+--------+---------+---------+----------+
++(2 rows)
++
++!ok
++
++# Reduction still applies to group keys, including NULL keys.
++!set hep-rules "
+++CoreRules.AGGREGATE_REDUCE_FUNCTIONS_ON_GROUP_KEYS"
++
++SELECT x, AVG(x) AS avg_v, ANY_VALUE(x) AS any_v
++FROM (VALUES (7), (7), (CAST(NULL AS INTEGER))) AS t(x)
++GROUP BY x ORDER BY x NULLS LAST;
+++---+-------+-------+
++| X | AVG_V | ANY_V |
+++---+-------+-------+
++| 7 |     7 |     7 |
++|   |       |       |
+++---+-------+-------+
++(2 rows)
++
++!ok
++EnumerableSort(sort0=[$0], dir0=[ASC])
++  EnumerableCalc(expr#0=[{inputs}], X=[$t0], AVG_V=[$t0], ANY_V=[$t0])
++    EnumerableAggregate(group=[{0}])
++      EnumerableValues(tuples=[[{ 7 }, { 7 }, { null }]])
++!plan
++!set hep-rules original
++
+ # End hep.iq

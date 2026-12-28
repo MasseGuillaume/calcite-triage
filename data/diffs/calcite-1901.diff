@@ -1,0 +1,224 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/JaninoRelMetadataProvider.java b/core/src/main/java/org/apache/calcite/rel/metadata/JaninoRelMetadataProvider.java
+index 78584a1b5..b5cc1d509 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/JaninoRelMetadataProvider.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/JaninoRelMetadataProvider.java
+@@ -81,6 +81,7 @@ import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.CopyOnWriteArraySet;
+ import java.util.concurrent.ExecutionException;
++import java.util.stream.Collectors;
+ 
+ /**
+  * Implementation of the {@link RelMetadataProvider} interface that generates
+@@ -97,6 +98,14 @@ public class JaninoRelMetadataProvider implements RelMetadataProvider {
+   private static final Set<Class<? extends RelNode>> ALL_RELS =
+       new CopyOnWriteArraySet<>();
+ 
++  private static final Set<String> HANDLERS_GENERATED = new HashSet<>();
++
++  /**
++   * Information about the reasons for metadata handler regeneration.
++   * The key is the handler name, and the value is the class name.
++   */
++  public static final List<Pair<String, String>>  REGENERATION_CAUSES = new ArrayList<>();
++
+   /** Cache of pre-generated handlers by provider and kind of metadata.
+    * For the cache to be effective, providers should implement identity
+    * correctly. */
+@@ -106,7 +115,7 @@ public class JaninoRelMetadataProvider implements RelMetadataProvider {
+           CalciteSystemProperty.METADATA_HANDLER_CACHE_MAXIMUM_SIZE.value())
+           .build(
+               CacheLoader.from(key ->
+-                  load3(key.def, key.provider.handlers(key.def),
++                  checkAndLoad(key.def, key.provider.handlers(key.def),
+                       key.relClasses)));
+ 
+   // Pre-register the most common relational operators, to reduce the number of
+@@ -191,6 +200,29 @@ public class JaninoRelMetadataProvider implements RelMetadataProvider {
+     return provider.handlers(def);
+   }
+ 
++  private static <M extends Metadata> MetadataHandler<M> checkAndLoad(
++      MetadataDef<M> def, Multimap<Method, MetadataHandler<M>> map,
++      ImmutableList<Class<? extends RelNode>> relClasses) {
++    String handlerName = def.metadataClass.getSimpleName();
++    synchronized (HANDLERS_GENERATED) {
++      if (!HANDLERS_GENERATED.add(handlerName)) {
++        // a handler already exists, so regeneration is required
++        REGENERATION_CAUSES.add(
++            Pair.of(handlerName, relClasses.get(relClasses.size() - 1).getCanonicalName()));
++        if (MetadataRegenerationCounter.decrementAndGet() < 0) {
++          // we have run out of credits for handler regenerations
++          String msg = "JaninoRelMetadataProvider is frozen, "
++              + "because metadata handler regeneration has happened too many times. "
++              + "Reasons for current regenerations:\n";
++          msg += String.join("\n", REGENERATION_CAUSES.stream()
++              .map(p -> p.left + ", " + p.right).collect(Collectors.toList()));
++          throw new IllegalArgumentException(msg);
++        }
++      }
++      return load3(def, map, relClasses);
++    }
++  }
++
+   private static <M extends Metadata> MetadataHandler<M> load3(
+       MetadataDef<M> def, Multimap<Method, MetadataHandler<M>> map,
+       ImmutableList<Class<? extends RelNode>> relClasses) {
+@@ -541,4 +573,71 @@ public class JaninoRelMetadataProvider implements RelMetadataProvider {
+           && ((Key) obj).relClasses.equals(relClasses);
+     }
+   }
++
++  /**
++   * The purpose of this class is to hold a counter that records the number of
++   * metadata handler regenerations.
++   */
++  public static class MetadataRegenerationCounter {
++
++    /**
++     * The counter value corresponding to unlimited number of regenerations.
++     */
++    static final int NO_LIMIT_COUNTER_VALUE = Integer.MAX_VALUE;
++
++    static Integer counter = null;
++
++    /**
++     * Sets the initial counter value.
++     * That is, the maximum permitted number of times to perform metadata handler regeneration.
++     * After exceeding this number, {@link JaninoRelMetadataProvider}
++     * will be frozen, and no more regeneration is allowed.
++     *
++     * <p>
++     *   Note that this method can be called at most once. Calling it more than once, or
++     *   calling it after the counter has been accessed will cause an exception.
++     * </p>
++     * <p>
++     *   If this method is never called, there will be no limit to the number or regenerations.
++     * </p>
++     * @param value the initial counter value.
++     */
++    public static void setInitialValue(int value) {
++      if (counter != null) {
++        throw new IllegalStateException("The initial counter value has been set");
++      }
++      counter = value;
++    }
++
++    /**
++     * Decrement the counter value. Note this method is always called in a synchronized
++     * block, so there is no concurrency related problems.
++     *
++     * @return the counter value after decrementing.
++     */
++    public static int decrementAndGet() {
++      if (counter == null) {
++        // no limit by default
++        counter = NO_LIMIT_COUNTER_VALUE;
++      }
++      if (counter == NO_LIMIT_COUNTER_VALUE) {
++        // for the case with no limit, there is no need to decrement the counter
++        return counter;
++      }
++      counter -= 1;
++      return counter;
++    }
++
++    /**
++     * Ges the current counter value.
++     * That is, the remaining number of times metadata handler regeneration can happen.
++     */
++    public static int getCounterValue() {
++      if (counter == null) {
++        // no limit by default
++        counter = NO_LIMIT_COUNTER_VALUE;
++      }
++      return counter;
++    }
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 7e9dd3e20..3054f6469 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -28,6 +28,7 @@ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.plan.hep.HepPlanner;
+ import org.apache.calcite.plan.hep.HepProgram;
+ import org.apache.calcite.plan.hep.HepProgramBuilder;
++import org.apache.calcite.rel.AbstractRelNode;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelCollations;
+@@ -106,6 +107,7 @@ import org.apache.calcite.util.BuiltInMethod;
+ import org.apache.calcite.util.Holder;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.ImmutableIntList;
++import org.apache.calcite.util.Pair;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableSet;
+@@ -150,8 +152,10 @@ import static org.hamcrest.CoreMatchers.nullValue;
+ import static org.hamcrest.CoreMatchers.startsWith;
+ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertNotNull;
+ import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assertions.fail;
+ import static org.junit.jupiter.api.Assumptions.assumeTrue;
+@@ -3132,6 +3136,54 @@ public class RelMetadataTest extends SqlToRelTestBase {
+         is("=($0, $1)"));
+   }
+ 
++
++  /**
++   * Custom rel node for testing.
++   */
++  static class CustomRel extends AbstractRelNode {
++    CustomRel(RelOptCluster cluster, RelTraitSet traits) {
++      super(cluster, traits);
++    }
++  }
++
++  @Test void testRegenerateHandler() {
++    final FrameworkConfig config = RelBuilderTest.config().build();
++    final RelBuilder builder = RelBuilder.create(config);
++    RelNode filter = builder
++        .scan("EMP")
++        .filter(builder.call(NONDETERMINISTIC_OP))
++        .build();
++    RelMetadataQuery mq = filter.getCluster().getMetadataQuery();
++
++    Pair<String, String> cause = Pair.of("Size",
++        "org.apache.calcite.test.RelMetadataTest.CustomRel");
++
++    // get metadata for the first time to make sure handler is generated.
++    mq.getAverageRowSize(filter);
++    assertFalse(JaninoRelMetadataProvider.REGENERATION_CAUSES.contains(cause));
++
++    // make sure we have enough credits to perform regeneration.
++    assertTrue(JaninoRelMetadataProvider.MetadataRegenerationCounter.getCounterValue() > 0);
++
++    // get metadata for the second time, with a new node type,
++    // and make sure regeneration happens.
++    RelNode customRel = new CustomRel(filter.getCluster(), filter.getTraitSet());
++    mq.getAverageRowSize(customRel);
++
++    // make sure a regeneration log is produced
++    assertTrue(JaninoRelMetadataProvider.REGENERATION_CAUSES.contains(cause));
++  }
++
++  @Test void testRegenerateCounter() {
++    // setting the initial counter value more than once will cause an exception
++    IllegalStateException exp = assertThrows(IllegalStateException.class,
++        () -> {
++          JaninoRelMetadataProvider.MetadataRegenerationCounter.setInitialValue(1000000);
++          JaninoRelMetadataProvider.MetadataRegenerationCounter.setInitialValue(1000000);
++        });
++    assertEquals("The initial counter value has been set", exp.getMessage());
++  }
++
+   /**
+    * Matcher that succeeds for any collection that, when converted to strings
+    * and sorted on those strings, matches the given reference string.

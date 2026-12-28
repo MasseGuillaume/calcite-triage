@@ -1,0 +1,569 @@
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java b/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
+index c6dd6d7fe..a0e85af90 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
+@@ -132,14 +132,23 @@ public abstract class ReflectiveFunctionBase implements Function {
+       return add(type, name, false);
+     }
+ 
++    /** Adds a parameter, deriving nullability from the Java type.
++     *
++     * <p>The parameter type is nullable unless the type is primitive. */
+     public ParameterListBuilder add(final Class<?> type, final String name,
+         final boolean optional) {
++      return add(type, name, optional, !type.isPrimitive());
++    }
++
++    private ParameterListBuilder add(final Class<?> type, final String name,
++        final boolean optional, final boolean nullable) {
+       final int ordinal = builder.size();
+       builder.add(
+           new FunctionParameter() {
+             @Override public String toString() {
+               return ordinal + ": " + name + " " + type.getSimpleName()
+-                  + (optional ? "?" : "");
++                  + (optional ? "?" : "")
++                  + (nullable ? "" : " NOT NULL");
+             }
+ 
+             @Override public int getOrdinal() {
+@@ -151,7 +160,8 @@ public abstract class ReflectiveFunctionBase implements Function {
+             }
+ 
+             @Override public RelDataType getType(RelDataTypeFactory typeFactory) {
+-              return typeFactory.createJavaType(type);
++              final RelDataType javaType = typeFactory.createJavaType(type);
++              return typeFactory.createTypeWithNullability(javaType, nullable);
+             }
+ 
+             @Override public boolean isOptional() {
+@@ -165,7 +175,8 @@ public abstract class ReflectiveFunctionBase implements Function {
+       final Class<?>[] types = method.getParameterTypes();
+       for (int i = 0; i < types.length; i++) {
+         add(types[i], ReflectUtil.getParameterName(method, i),
+-            ReflectUtil.isParameterOptional(method, i));
++            ReflectUtil.isParameterOptional(method, i),
++            ReflectUtil.isParameterNullable(method, i));
+       }
+       return this;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/util/ReflectUtil.java b/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
+index a621743b0..6c01aa812 100644
+--- a/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
++++ b/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
+@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableList;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import java.lang.annotation.Annotation;
++import java.lang.reflect.AnnotatedElement;
+ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Member;
+ import java.lang.reflect.Method;
+@@ -590,6 +591,105 @@ public abstract class ReflectUtil {
+     return false;
+   }
+ 
++  /** Derives whether the {@code i}th parameter of a method is nullable.
++   *
++   * <p>Nullness is a property of the parameter type, and is determined from
++   * <a href="https://jspecify.dev/">JSpecify</a> type-use annotations only:
++   *
++   * <ul>
++   *   <li>If the parameter type is annotated
++   *       {@code org.jspecify.annotations.Nullable}, returns true; if it is
++   *       annotated {@code org.jspecify.annotations.NonNull}, returns
++   *       false.</li>
++   *   <li>Otherwise, an unannotated reference type is non-null only inside a
++   *       null-marked scope: the innermost {@code @NullMarked} or
++   *       {@code @NullUnmarked} annotation on the method, an enclosing class,
++   *       the package, or the module decides. Outside a null-marked scope,
++   *       reference types are nullable, which is the historical default, so
++   *       user-defined functions without JSpecify annotations keep their
++   *       types.</li>
++   *   <li>Primitive types are never nullable.</li>
++   * </ul>
++   *
++   * <p>Note that nullness affects only the type reported for the parameter.
++   * The validator does not reject a call that passes NULL to a parameter whose
++   * type is NOT NULL.
++   */
++  public static boolean isParameterNullable(Method method, int i) {
++    final Class<?> type = method.getParameterTypes()[i];
++    if (type.isPrimitive()) {
++      return false;
++    }
++    // JSpecify @Nullable and @NonNull are TYPE_USE annotations, so they are
++    // not returned by getParameterAnnotations(); read the annotated parameter
++    // type instead. Matching is by fully qualified name, so this does not
++    // require a dependency on JSpecify.
++    for (Annotation annotation
++        : method.getAnnotatedParameterTypes()[i].getAnnotations()) {
++      final String name = annotation.annotationType().getName();
++      if (name.equals("org.jspecify.annotations.Nullable")) {
++        return true;
++      } else if (name.equals("org.jspecify.annotations.NonNull")) {
++        return false;
++      }
++    }
++    return !isNullMarked(method);
++  }
++
++  /** Returns whether {@code method} is in a JSpecify null-marked scope: the
++   * innermost {@code @NullMarked} or {@code @NullUnmarked} annotation on the
++   * method, an enclosing class, the package, or the module is
++   * {@code @NullMarked}. Returns false if there is no such annotation. */
++  private static boolean isNullMarked(Method method) {
++    Boolean marked = nullMarked(method);
++    if (marked != null) {
++      return marked;
++    }
++    for (Class<?> c = method.getDeclaringClass(); c != null;
++        c = c.getEnclosingClass()) {
++      marked = nullMarked(c);
++      if (marked != null) {
++        return marked;
++      }
++    }
++    final Class<?> declaringClass = method.getDeclaringClass();
++    final Package pkg = declaringClass.getPackage();
++    if (pkg != null) {
++      marked = nullMarked(pkg);
++      if (marked != null) {
++        return marked;
++      }
++    }
++    // Module annotations are reachable only via reflection, because the code
++    // targets Java 8, where Class.getModule() does not exist.
++    try {
++      final Object module =
++          Class.class.getMethod("getModule").invoke(declaringClass);
++      marked = nullMarked((AnnotatedElement) castNonNull(module));
++      if (marked != null) {
++        return marked;
++      }
++    } catch (ReflectiveOperationException e) {
++      // Running on Java 8, which has no modules
++    }
++    return false;
++  }
++
++  /** Returns TRUE if {@code element} is annotated JSpecify {@code @NullMarked},
++   * FALSE if it is annotated {@code @NullUnmarked}, and null if it has
++   * neither. */
++  private static @Nullable Boolean nullMarked(AnnotatedElement element) {
++    for (Annotation annotation : element.getAnnotations()) {
++      final String name = annotation.annotationType().getName();
++      if (name.equals("org.jspecify.annotations.NullMarked")) {
++        return true;
++      } else if (name.equals("org.jspecify.annotations.NullUnmarked")) {
++        return false;
++      }
++    }
++    return null;
++  }
++
+   /** Returns whether a parameter of a given type could possibly have an
+    * argument of a given type.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/test/UdfTest.java b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+index ec641a6e9..cf43eaf57 100644
+--- a/core/src/test/java/org/apache/calcite/test/UdfTest.java
++++ b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.test;
+ import org.apache.calcite.adapter.enumerable.CallImplementor;
+ import org.apache.calcite.adapter.java.ReflectiveSchema;
+ import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.linq4j.function.SemiStrict;
+ import org.apache.calcite.linq4j.tree.Expressions;
+@@ -54,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.MatcherAssert.assertThat;
++import static org.hamcrest.Matchers.hasSize;
+ 
+ /**
+  * Tests for user-defined functions;
+@@ -206,6 +208,18 @@ class UdfTest {
+         + "           className: '"
+         + Smalls.CharacterArrayFunction.class.getName()
+         + "'\n"
++        + "         },\n"
++        + "         {\n"
++        + "           name: 'MY_NONNULL_PARAM',\n"
++        + "           className: '"
++        + Smalls.MyNonNullParamFunction.class.getName()
++        + "'\n"
++        + "         },\n"
++        + "         {\n"
++        + "           name: 'MY_NULL_MARKED',\n"
++        + "           className: '"
++        + Smalls.MyNullMarkedFunction.class.getName()
++        + "'\n"
+         + "         }\n"
+         + "       ]\n"
+         + "     }\n"
+@@ -666,6 +680,84 @@ class UdfTest {
+         .returns("EXPR$0={a: 1, b: null, c: 3, d: null, e: null}\n");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-6018">[CALCITE-6018]
++   * Support nullable parameters in UDFs</a>.
++   *
++   * <p>Tests that a parameter whose type is annotated with jspecify's
++   * {@code @NonNull} is non-nullable even though the class is not
++   * null-marked. Note that the non-null type is only reported:
++   * the validator does not reject a call that passes NULL, and the call
++   * returns NULL. */
++  @Test void testNonNullParameter() throws Exception {
++    final CalciteAssert.AssertThat with = withUdf();
++    // Non-null parameter accepts non-null value
++    with.query("values \"adhoc\".my_nonnull_param('hello')")
++        .returns("EXPR$0=hello\n");
++    // A NULL argument is not rejected; the call returns NULL
++    with.query("values \"adhoc\".my_nonnull_param(cast(null as varchar))")
++        .returns("EXPR$0=null\n");
++
++    // Verify that the parameter type is non-nullable
++    final Method method =
++        Smalls.MyNonNullParamFunction.class.getMethod("eval", String.class);
++    final ScalarFunction func = ScalarFunctionImpl.create(method);
++    final List<FunctionParameter> params = func.getParameters();
++    assertThat(params, hasSize(1));
++    final RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
++    final RelDataType paramType = params.get(0).getType(typeFactory);
++    assertThat("Parameter with @NonNull should be non-nullable",
++        paramType.isNullable(), is(false));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-6018">[CALCITE-6018]
++   * Support nullable parameters in UDFs</a>.
++   *
++   * <p>Tests that within a {@code @NullMarked} class an unannotated reference
++   * type parameter is non-nullable, while a parameter whose type is annotated
++   * {@code @Nullable} is nullable. */
++  @Test void testNullMarkedParameter() throws Exception {
++    final CalciteAssert.AssertThat with = withUdf();
++    with.query("values \"adhoc\".my_null_marked('a', 'b')")
++        .returns("EXPR$0=ab\n");
++    // Nullable parameter accepts NULL
++    with.query("values \"adhoc\".my_null_marked('a', cast(null as varchar))")
++        .returns("EXPR$0=a<null>\n");
++
++    // Verify the parameter types
++    final Method method =
++        Smalls.MyNullMarkedFunction.class.getMethod("eval", String.class,
++            String.class);
++    final ScalarFunction func = ScalarFunctionImpl.create(method);
++    final List<FunctionParameter> params = func.getParameters();
++    assertThat(params, hasSize(2));
++    final RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
++    assertThat("Unannotated parameter in @NullMarked class should be "
++            + "non-nullable",
++        params.get(0).getType(typeFactory).isNullable(), is(false));
++    assertThat("Parameter with @Nullable should be nullable",
++        params.get(1).getType(typeFactory).isNullable(), is(true));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-6018">[CALCITE-6018]
++   * Support nullable parameters in UDFs</a>.
++   *
++   * <p>Tests that a primitive parameter annotated with {@code @Parameter}
++   * stays NOT NULL. */
++  @Test void testPrimitiveParameterStaysNonNull() throws Exception {
++    final Method method =
++        Types.lookupMethod(Smalls.MyLeftFunction.class, "eval", String.class,
++            int.class);
++    final ScalarFunction func = ScalarFunctionImpl.create(method);
++    final List<FunctionParameter> params = func.getParameters();
++    assertThat(params, hasSize(2));
++    final RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
++    assertThat("Primitive parameter with @Parameter should be non-nullable",
++        params.get(1).getType(typeFactory).isNullable(), is(false));
++  }
++
+   /** Test for
+    * {@link org.apache.calcite.runtime.CalciteResource#requireDefaultConstructor(String)}. */
+   @Test void testUserDefinedFunction2() {
+diff --git a/testkit/src/main/java/org/apache/calcite/util/Smalls.java b/testkit/src/main/java/org/apache/calcite/util/Smalls.java
+index 0184a0f16..55f867e72 100644
+--- a/testkit/src/main/java/org/apache/calcite/util/Smalls.java
++++ b/testkit/src/main/java/org/apache/calcite/util/Smalls.java
+@@ -66,6 +66,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import com.google.common.collect.ImmutableList;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
++import org.jspecify.annotations.NonNull;
++import org.jspecify.annotations.NullMarked;
+ 
+ import java.io.IOException;
+ import java.lang.reflect.Method;
+@@ -670,6 +672,33 @@ public class Smalls {
+     }
+   }
+ 
++  /** Example of a UDF with a non-nullable parameter (CALCITE-6018).
++   *
++   * <p>The class is not null-marked, so an unannotated {@code String}
++   * parameter would be nullable (the historical default), but the
++   * {@code @NonNull} type annotation makes the parameter {@code s}
++   * non-nullable. */
++  public static class MyNonNullParamFunction {
++    public static String eval(
++        @Parameter(name = "s") @NonNull String s) {
++      return s;
++    }
++  }
++
++  /** Example of a UDF in a null-marked class (CALCITE-6018).
++   *
++   * <p>The class is annotated {@code @NullMarked}, so the unannotated
++   * parameter {@code s} is non-nullable, while the parameter {@code t},
++   * annotated {@code @Nullable}, is nullable. */
++  @NullMarked
++  public static class MyNullMarkedFunction {
++    public static String eval(
++        @Parameter(name = "s") String s,
++        @Parameter(name = "t") @org.jspecify.annotations.Nullable String t) {
++      return s + (t == null ? "<null>" : t);
++    }
++  }
++
+   /** Example of a non-strict UDF. (Does something useful when passed NULL.) */
+   public static class MyToStringFunction {
+     public static String eval(@Parameter(name = "o") Object o) {
+diff --git a/testkit/src/main/java/org/jspecify/annotations/NonNull.java b/testkit/src/main/java/org/jspecify/annotations/NonNull.java
+new file mode 100644
+index 000000000..7b36130cb
+--- /dev/null
++++ b/testkit/src/main/java/org/jspecify/annotations/NonNull.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.jspecify.annotations;
++
++import java.lang.annotation.Documented;
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * Compile-time stub of <a href="https://jspecify.dev/">JSpecify</a>'s
++ * {@code @NonNull} annotation.
++ *
++ * <p>This stub exists so that test fixtures can use JSpecify-style nullness
++ * annotations without adding a dependency on the real {@code org.jspecify:jspecify}
++ * artifact to the build. {@link org.apache.calcite.util.ReflectUtil} matches
++ * nullness annotations by fully qualified name, so this stub behaves identically
++ * to the real annotation at runtime. It must be removed if the real JSpecify
++ * artifact ever comes onto the classpath.
++ */
++@Documented
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.TYPE_USE})
++public @interface NonNull {
++}
+diff --git a/testkit/src/main/java/org/jspecify/annotations/NullMarked.java b/testkit/src/main/java/org/jspecify/annotations/NullMarked.java
+new file mode 100644
+index 000000000..fba1cec3c
+--- /dev/null
++++ b/testkit/src/main/java/org/jspecify/annotations/NullMarked.java
+@@ -0,0 +1,46 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.jspecify.annotations;
++
++import java.lang.annotation.Documented;
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * Compile-time stub of <a href="https://jspecify.dev/">JSpecify</a>'s
++ * {@code @NullMarked} annotation.
++ *
++ * <p>This stub exists so that test fixtures can use JSpecify-style nullness
++ * annotations without adding a dependency on the real {@code org.jspecify:jspecify}
++ * artifact to the build. {@link org.apache.calcite.util.ReflectUtil} matches
++ * nullness annotations by fully qualified name, so this stub behaves identically
++ * to the real annotation at runtime. It must be removed if the real JSpecify
++ * artifact ever comes onto the classpath.
++ *
++ * <p>Unlike the real annotation, the target list omits
++ * {@code ElementType.MODULE}, which does not exist when compiling with
++ * {@code --release 8}.
++ */
++@Documented
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.ANNOTATION_TYPE, ElementType.CONSTRUCTOR,
++    ElementType.FIELD, ElementType.METHOD, ElementType.PACKAGE,
++    ElementType.PARAMETER, ElementType.TYPE})
++public @interface NullMarked {
++}
+diff --git a/testkit/src/main/java/org/jspecify/annotations/NullUnmarked.java b/testkit/src/main/java/org/jspecify/annotations/NullUnmarked.java
+new file mode 100644
+index 000000000..0521345f5
+--- /dev/null
++++ b/testkit/src/main/java/org/jspecify/annotations/NullUnmarked.java
+@@ -0,0 +1,46 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.jspecify.annotations;
++
++import java.lang.annotation.Documented;
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * Compile-time stub of <a href="https://jspecify.dev/">JSpecify</a>'s
++ * {@code @NullUnmarked} annotation.
++ *
++ * <p>This stub exists so that test fixtures can use JSpecify-style nullness
++ * annotations without adding a dependency on the real {@code org.jspecify:jspecify}
++ * artifact to the build. {@link org.apache.calcite.util.ReflectUtil} matches
++ * nullness annotations by fully qualified name, so this stub behaves identically
++ * to the real annotation at runtime. It must be removed if the real JSpecify
++ * artifact ever comes onto the classpath.
++ *
++ * <p>Unlike the real annotation, the target list omits
++ * {@code ElementType.MODULE}, which does not exist when compiling with
++ * {@code --release 8}.
++ */
++@Documented
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.ANNOTATION_TYPE, ElementType.CONSTRUCTOR,
++    ElementType.FIELD, ElementType.METHOD, ElementType.PACKAGE,
++    ElementType.PARAMETER, ElementType.TYPE})
++public @interface NullUnmarked {
++}
+diff --git a/testkit/src/main/java/org/jspecify/annotations/Nullable.java b/testkit/src/main/java/org/jspecify/annotations/Nullable.java
+new file mode 100644
+index 000000000..33fe7825e
+--- /dev/null
++++ b/testkit/src/main/java/org/jspecify/annotations/Nullable.java
+@@ -0,0 +1,40 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.jspecify.annotations;
++
++import java.lang.annotation.Documented;
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * Compile-time stub of <a href="https://jspecify.dev/">JSpecify</a>'s
++ * {@code @Nullable} annotation.
++ *
++ * <p>This stub exists so that test fixtures can use JSpecify-style nullness
++ * annotations without adding a dependency on the real {@code org.jspecify:jspecify}
++ * artifact to the build. {@link org.apache.calcite.util.ReflectUtil} matches
++ * nullness annotations by fully qualified name, so this stub behaves identically
++ * to the real annotation at runtime. It must be removed if the real JSpecify
++ * artifact ever comes onto the classpath.
++ */
++@Documented
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.TYPE_USE})
++public @interface Nullable {
++}
+diff --git a/testkit/src/main/java/org/jspecify/annotations/package-info.java b/testkit/src/main/java/org/jspecify/annotations/package-info.java
+new file mode 100644
+index 000000000..48c23f93a
+--- /dev/null
++++ b/testkit/src/main/java/org/jspecify/annotations/package-info.java
+@@ -0,0 +1,29 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/**
++ * Compile-time stubs of the <a href="https://jspecify.dev/">JSpecify</a>
++ * nullness annotations.
++ *
++ * <p>These stubs let test fixtures use JSpecify-style nullness annotations
++ * without adding a dependency on the real {@code org.jspecify:jspecify}
++ * artifact to the build. {@link org.apache.calcite.util.ReflectUtil} matches
++ * nullness annotations by fully qualified name, so the stubs behave identically
++ * to the real annotations at runtime. They must be removed if the real
++ * JSpecify artifact ever comes onto the classpath.
++ */
++package org.jspecify.annotations;

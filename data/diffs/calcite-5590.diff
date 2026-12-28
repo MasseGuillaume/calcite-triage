@@ -1,0 +1,197 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index bf99cdbb8..74240fe23 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -1857,11 +1857,17 @@ public abstract class SqlLibraryOperators {
+     final RelDataType keysArrayType = opBinding.getOperandType(0);
+     final RelDataType valuesArrayType = opBinding.getOperandType(1);
+     final boolean nullable = keysArrayType.isNullable() || valuesArrayType.isNullable();
+-    return SqlTypeUtil.createMapType(
+-        opBinding.getTypeFactory(),
+-        requireNonNull(keysArrayType.getComponentType(), "inferred key type"),
+-        requireNonNull(valuesArrayType.getComponentType(), "inferred value type"),
+-        nullable);
++    // A NULL literal has no component type; treat it as an array of NULL.
++    final RelDataType keyType =
++        SqlTypeUtil.isNull(keysArrayType)
++            ? keysArrayType
++            : requireNonNull(keysArrayType.getComponentType(), "inferred key type");
++    final RelDataType valueType =
++        SqlTypeUtil.isNull(valuesArrayType)
++            ? valuesArrayType
++            : requireNonNull(valuesArrayType.getComponentType(), "inferred value type");
++    return SqlTypeUtil.createMapType(opBinding.getTypeFactory(), keyType,
++        valueType, nullable);
+   }
+ 
+   /** The "MAP_FROM_ARRAYS(keysArray, valuesArray)" function. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index bbe8c4372..1fe08f835 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -1642,9 +1642,11 @@ public abstract class OperandTypes {
+         SqlNode node, int iFormalOperand, boolean throwOnFailure) {
+       assert 0 == iFormalOperand;
+       RelDataType type = SqlTypeUtil.deriveType(callBinding, node);
+-      RelDataType componentType = requireNonNull(type.getComponentType(), "componentType");
++      // Null if the operand is not a collection, for example a NULL literal
++      final RelDataType componentType = type.getComponentType();
+       boolean valid = false;
+       if (type.getSqlTypeName() == SqlTypeName.ARRAY
++          && componentType != null
+           && componentType.getSqlTypeName() == SqlTypeName.ROW
+           && componentType.getFieldCount() == 2) {
+         valid = true;
+@@ -1860,8 +1862,15 @@ public abstract class OperandTypes {
+         return false;
+       }
+ 
+-      final RelDataType mapKeyType =
+-          getKeyTypeOrThrow(SqlTypeUtil.deriveType(callBinding, op0));
++      final RelDataType mapType = SqlTypeUtil.deriveType(callBinding, op0);
++      if (SqlTypeUtil.isNull(mapType)) {
++        // A NULL literal is not a map, and has no key type to compare with
++        if (throwOnFailure) {
++          throw callBinding.newValidationSignatureError();
++        }
++        return false;
++      }
++      final RelDataType mapKeyType = getKeyTypeOrThrow(mapType);
+       final SqlNode op1 = callBinding.operand(1);
+       RelDataType opType1 = SqlTypeUtil.deriveType(callBinding, op1);
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeTransforms.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeTransforms.java
+index 253b93b3a..b8ee08fc5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeTransforms.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeTransforms.java
+@@ -350,13 +350,17 @@ public abstract class SqlTypeTransforms {
+    * Parameter type-inference transform strategy that converts a MAP type
+    * to a ARRAY type.
+    *
++   * <p>Converts the NULL type (the type of a NULL literal) to an array of NULL.
++   *
+    * @see org.apache.calcite.rel.type.RelDataTypeFactory#createArrayType
+    */
+   public static final SqlTypeTransform TO_MAP_KEYS =
+       (opBinding, typeToTransform) -> {
+-        RelDataType keyType =
+-            requireNonNull(typeToTransform.getKeyType(),
+-                () -> "keyType for " + typeToTransform + " in opBinding " + opBinding);
++        final RelDataType keyType =
++            SqlTypeUtil.isNull(typeToTransform)
++                ? typeToTransform
++                : requireNonNull(typeToTransform.getKeyType(),
++                    () -> "keyType for " + typeToTransform + " in opBinding " + opBinding);
+         return opBinding.getTypeFactory().createArrayType(keyType, -1);
+       };
+ 
+@@ -364,14 +368,18 @@ public abstract class SqlTypeTransforms {
+    * Parameter type-inference transform strategy that converts a MAP type
+    * to a ARRAY type.
+    *
++   * <p>Converts the NULL type (the type of a NULL literal) to an array of NULL.
++   *
+    * @see org.apache.calcite.rel.type.RelDataTypeFactory#createArrayType
+    */
+   public static final SqlTypeTransform TO_MAP_VALUES =
+       (opBinding, typeToTransform) -> {
+-        RelDataType keyType =
+-            requireNonNull(typeToTransform.getValueType(),
+-                () -> "valueType for " + typeToTransform + " in opBinding " + opBinding);
+-        return opBinding.getTypeFactory().createArrayType(keyType, -1);
++        final RelDataType valueType =
++            SqlTypeUtil.isNull(typeToTransform)
++                ? typeToTransform
++                : requireNonNull(typeToTransform.getValueType(),
++                    () -> "valueType for " + typeToTransform + " in opBinding " + opBinding);
++        return opBinding.getTypeFactory().createArrayType(valueType, -1);
+       };
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+index 21e275efa..3580681bb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeUtil.java
+@@ -1476,11 +1476,20 @@ public abstract class SqlTypeUtil {
+         type.getFieldList().get(1).getType(), false);
+   }
+ 
+-  /** Creates a ROW type from a map type. The record type will have two fields. */
++  /** Creates a ROW type from a map type. The record type will have two fields.
++   *
++   * <p>If the type is NULL (the type of a NULL literal), both fields have type
++   * NULL. */
+   public static RelDataType createRecordTypeFromMap(
+       RelDataTypeFactory typeFactory, RelDataType type) {
+-    RelDataType keyType = requireNonNull(type.getKeyType(), () -> "keyType of " + type);
+-    RelDataType valueType = requireNonNull(type.getValueType(), () -> "valueType of " + type);
++    final RelDataType keyType =
++        isNull(type)
++            ? type
++            : requireNonNull(type.getKeyType(), () -> "keyType of " + type);
++    final RelDataType valueType =
++        isNull(type)
++            ? type
++            : requireNonNull(type.getValueType(), () -> "valueType of " + type);
+     return typeFactory.createStructType(
+         Arrays.asList(keyType, valueType), Arrays.asList("f0", "f1"));
+   }
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 61cbdf70f..19e418ca5 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -9951,6 +9951,54 @@ public class SqlOperatorTest {
+         false);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8093">[CALCITE-8093]
++   * MAP functions throw NullPointerException when an argument is a NULL
++   * literal</a>. */
++  @Test void testMapFunctionsWithNullLiteral() {
++    final SqlOperatorFixture f = fixture().withLibrary(SqlLibrary.SPARK);
++    f.checkNull("map_keys(null)");
++    f.checkType("map_keys(null)", "NULL ARRAY");
++    f.checkNull("map_values(null)");
++    f.checkType("map_values(null)", "NULL ARRAY");
++    f.checkNull("map_entries(null)");
++    f.checkType("map_entries(null)", "RecordType(NULL f0, NULL f1) NOT NULL ARRAY");
++    f.checkNull("map_from_arrays(null, array[1])");
++    f.checkType("map_from_arrays(null, array[1])",
++        "(NULL, INTEGER NOT NULL) MAP");
++    f.checkNull("map_from_arrays(array['a'], null)");
++    f.checkType("map_from_arrays(array['a'], null)",
++        "(CHAR(1) NOT NULL, NULL) MAP");
++    f.checkNull("map_from_arrays(null, null)");
++    f.checkType("map_from_arrays(null, null)", "(NULL, NULL) MAP");
++    // The result is a map, so other functions accept it
++    f.checkNull("map_keys(map_from_arrays(null, array[1]))");
++    f.checkNull("map_contains_key(map_from_arrays(array['a'], null), 'a')");
++
++    // A NULL with a type
++    f.checkNull("map_keys(cast(null as map<int, varchar>))");
++    f.checkType("map_keys(cast(null as map<int, varchar>))",
++        "INTEGER NOT NULL ARRAY");
++    f.checkNull("map_values(cast(null as map<int, varchar>))");
++    f.checkNull("map_entries(cast(null as map<int, varchar>))");
++
++    // As in Spark, these functions need the type of the map or of the entries
++    f.checkFails("^map_contains_key(null, 'a')^",
++        "Cannot apply 'MAP_CONTAINS_KEY' to arguments of type "
++            + "'MAP_CONTAINS_KEY\\(<NULL>, <CHAR\\(1\\)>\\)'\\. .*",
++        false);
++    f.checkFails("^map_contains_key(null, null)^",
++        "Cannot apply 'MAP_CONTAINS_KEY' to arguments of type "
++            + "'MAP_CONTAINS_KEY\\(<NULL>, <NULL>\\)'\\. .*",
++        false);
++    f.checkNull("map_contains_key(map['a', 1], null)");
++    f.checkFails("^map_from_entries(null)^",
++        "Cannot apply 'MAP_FROM_ENTRIES' to arguments of type "
++            + "'MAP_FROM_ENTRIES\\(<NULL>\\)'\\. Supported form\\(s\\): "
++            + "'MAP_FROM_ENTRIES\\(<ARRAY<ROW\\(TWO FIELDS\\)>>\\)'",
++        false);
++  }
++
+   /** Tests {@code STR_TO_MAP} function from Spark. */
+   @Test void testStrToMapFunc() {
+     final SqlOperatorFixture f0 = fixture();

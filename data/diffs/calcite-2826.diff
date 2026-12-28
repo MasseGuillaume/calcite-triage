@@ -1,0 +1,241 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/DelegatingTypeSystem.java b/core/src/main/java/org/apache/calcite/rel/type/DelegatingTypeSystem.java
+index 76af9dfd7..3afd75d3b 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/DelegatingTypeSystem.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/DelegatingTypeSystem.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rel.type;
+ 
++import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -76,9 +77,9 @@ public class DelegatingTypeSystem implements RelDataTypeSystem {
+     return typeSystem.deriveAvgAggType(typeFactory, argumentType);
+   }
+ 
+-  @Override public RelDataType deriveCovarType(RelDataTypeFactory typeFactory,
++  @Override public RelDataType deriveCovarType(RelDataTypeFactory typeFactory, SqlKind sqlKind,
+       RelDataType arg0Type, RelDataType arg1Type) {
+-    return typeSystem.deriveCovarType(typeFactory, arg0Type, arg1Type);
++    return typeSystem.deriveCovarType(typeFactory, sqlKind, arg0Type, arg1Type);
+   }
+ 
+   @Override public RelDataType deriveFractionalRankType(RelDataTypeFactory typeFactory) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystem.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystem.java
+index 5f6095da7..4a8f00208 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystem.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystem.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rel.type;
+ 
++import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.util.Glossary;
+@@ -86,7 +87,7 @@ public interface RelDataTypeSystem {
+ 
+   /** Returns the return type of a call to the {@code COVAR} aggregate function,
+    * inferred from its argument types. */
+-  RelDataType deriveCovarType(RelDataTypeFactory typeFactory,
++  RelDataType deriveCovarType(RelDataTypeFactory typeFactory, SqlKind sqlKind,
+       RelDataType arg0Type, RelDataType arg1Type);
+ 
+   /** Returns the return type of the {@code CUME_DIST} and {@code PERCENT_RANK}
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystemImpl.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystemImpl.java
+index a817293eb..f44656d72 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystemImpl.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeSystemImpl.java
+@@ -16,12 +16,25 @@
+  */
+ package org.apache.calcite.rel.type;
+ 
++import org.apache.calcite.runtime.CalciteException;
++import org.apache.calcite.runtime.Resources;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlOperatorBinding;
++import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.type.BasicSqlType;
+ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.validate.SqlValidatorException;
++
++import com.google.common.collect.ImmutableList;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
++import java.util.List;
++
+ /** Default implementation of
+  * {@link org.apache.calcite.rel.type.RelDataTypeSystem},
+  * providing parameters from the SQL standard.
+@@ -240,11 +253,79 @@ public abstract class RelDataTypeSystemImpl implements RelDataTypeSystem {
+ 
+   @Override public RelDataType deriveAvgAggType(RelDataTypeFactory typeFactory,
+       RelDataType argumentType) {
+-    return argumentType;
++    // AVG(x) → SUM(x) / COUNT(x)
++    RelDataType sumX =
++        getOperatorRelDataType(typeFactory, SqlStdOperatorTable.SUM, argumentType);
++    RelDataType countX =
++        getOperatorRelDataType(typeFactory, SqlStdOperatorTable.COUNT, argumentType);
++    return getOperatorRelDataType(typeFactory, SqlStdOperatorTable.DIVIDE, sumX, countX);
+   }
+ 
+-  @Override public RelDataType deriveCovarType(RelDataTypeFactory typeFactory,
++  @Override public RelDataType deriveCovarType(RelDataTypeFactory typeFactory, SqlKind sqlKind,
+       RelDataType arg0Type, RelDataType arg1Type) {
++    switch (sqlKind) {
++    case REGR_SXX:
++      // REGR_SXX(x, y) → REGR_COUNT(x, y) * VAR_POP(y)
++
++      // REGR_COUNT(x, y)
++      RelDataType regrCountTypeSXX =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.REGR_COUNT, arg0Type, arg1Type);
++      // VAR_POP(y)
++      RelDataType varPopTypeY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.VAR_POP, arg1Type);
++      // REGR_COUNT(x, y) * VAR_POP(y)
++      return getOperatorRelDataType(
++          typeFactory, SqlStdOperatorTable.MULTIPLY, regrCountTypeSXX, varPopTypeY);
++
++    case REGR_SYY:
++      // REGR_SYY(x, y) → REGR_COUNT(x, y) * VAR_POP(x)
++
++      // REGR_COUNT(x, y)
++      RelDataType regrCountTypeSYY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.REGR_COUNT, arg0Type, arg1Type);
++      // VAR_POP(x)
++      RelDataType varPopTypeX =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.VAR_POP, arg0Type);
++      // REGR_COUNT(x, y) * VAR_POP(y)
++      return getOperatorRelDataType(
++          typeFactory, SqlStdOperatorTable.MULTIPLY, regrCountTypeSYY, varPopTypeX);
++
++    case COVAR_POP:
++    case COVAR_SAMP:
++      // COVAR_POP(x, y) → (SUM(x * y) - SUM(x) * SUM(y) / REGR_COUNT(x, y)) / REGR_COUNT(x, y)
++      // COVAR_SAMP(x, y) → (SUM(x *  y) - SUM(x) * SUM(y) / REGR_COUNT(x, y)) /
++      //                    CASE REGR_COUNT(x, y) WHEN 1 THEN NULL ELSE REGR_COUNT(x, y) - 1 END
++
++      // (x *  y)
++      RelDataType  multiplyXY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.MULTIPLY, arg0Type, arg1Type);
++      // SUM(x *  y)
++      RelDataType sumMultiplyXY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.SUM, multiplyXY);
++      // SUM(x)
++      RelDataType sumX = getOperatorRelDataType(typeFactory, SqlStdOperatorTable.SUM, arg0Type);
++      // SUM(y)
++      RelDataType sumY = getOperatorRelDataType(typeFactory, SqlStdOperatorTable.SUM, arg1Type);
++      // SUM(x) * SUM(y)
++      RelDataType multiplySumXSumY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.MULTIPLY, sumX, sumY);
++      // REGR_COUNT(x, y)
++      RelDataType regrCountXY =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.REGR_COUNT, arg0Type, arg1Type);
++      // SUM(x) * SUM(y) / REGR_COUNT(x, y)
++      RelDataType divide = getOperatorRelDataType(
++          typeFactory, SqlStdOperatorTable.DIVIDE, multiplySumXSumY, regrCountXY);
++      // SUM(x *  y) - SUM(x) * SUM(y) / REGR_COUNT(x, y)
++      RelDataType minus =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.MINUS, sumMultiplyXY, divide);
++      // (sum(x * y) - sum(x) * sum(y) / regr_count(x, y)) / regr_count(x, y)
++      RelDataType relDataType =
++          getOperatorRelDataType(typeFactory, SqlStdOperatorTable.DIVIDE, minus, regrCountXY);
++      if (sqlKind == SqlKind.COVAR_POP) {
++        return relDataType;
++      }
++      return typeFactory.createTypeWithNullability(relDataType, true);
++    }
+     return arg0Type;
+   }
+ 
+@@ -266,4 +347,37 @@ public abstract class RelDataTypeSystemImpl implements RelDataTypeSystem {
+     return false;
+   }
+ 
++  /**
++   * Implementation of the {@link SqlOperatorBinding} interface.
++   */
++  public static class TypeCallBinding extends SqlOperatorBinding {
++    private final List<RelDataType> operands;
++
++    public TypeCallBinding(RelDataTypeFactory typeFactory,
++        SqlOperator sqlOperator, List<RelDataType> operands) {
++      super(typeFactory, sqlOperator);
++      this.operands = operands;
++    }
++
++    @Override public int getOperandCount() {
++      return operands.size();
++    }
++
++    @Override public RelDataType getOperandType(int ordinal) {
++      return operands.get(ordinal);
++    }
++
++    @Override public CalciteException newError(
++        Resources.ExInst<SqlValidatorException> e) {
++      return SqlUtil.newContextException(SqlParserPos.ZERO, e);
++    }
++  }
++
++  private RelDataType getOperatorRelDataType(RelDataTypeFactory typeFactory,
++      SqlOperator sqlOperator, RelDataType... argumentTypes) {
++    ImmutableList<RelDataType> operatorTypeList = ImmutableList.copyOf(argumentTypes);
++    TypeCallBinding operatorBinding =
++        new TypeCallBinding(typeFactory, sqlOperator, operatorTypeList);
++    return sqlOperator.getReturnTypeInference().inferReturnType(operatorBinding);
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+index 3512ba3a3..a31c572dc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+@@ -980,7 +980,7 @@ public abstract class ReturnTypes {
+   public static final SqlReturnTypeInference COVAR_REGR_FUNCTION = opBinding -> {
+     final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
+     final RelDataType relDataType =
+-        typeFactory.getTypeSystem().deriveCovarType(typeFactory,
++        typeFactory.getTypeSystem().deriveCovarType(typeFactory, opBinding.getOperator().getKind(),
+             opBinding.getOperandType(0), opBinding.getOperandType(1));
+     if (opBinding.getGroupCount() == 0 || opBinding.hasFilter()) {
+       return typeFactory.createTypeWithNullability(relDataType, true);
+diff --git a/core/src/test/resources/sql/dummy.iq b/core/src/test/resources/sql/dummy.iq
+index 166e1b06d..741fd109e 100644
+--- a/core/src/test/resources/sql/dummy.iq
++++ b/core/src/test/resources/sql/dummy.iq
+@@ -15,9 +15,24 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ #
+-!use post
+-values 1;
+-EXPR$0
+-1
++!use scott
++!set expand false
++!set outputformat mysql
++!set insubquerythreshold 0
++
++SELECT regr_sxx(SAL, COMM) as "REGR_SXX(SAL, COMM)" from "scott".emp;
+++---------------------+
++| REGR_SXX(SAL, COMM) |
+++---------------------+
++|        1090000.0000 |
+++---------------------+
++(1 row)
++
+ !ok
++
++EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):DECIMAL(19, 2)], expr#4=[0], expr#5=[=($t2, $t4)], expr#6=[null:INTEGER], expr#7=[*($t1, $t1)], expr#8=[/($t7, $t2)], expr#9=[CASE($t5, $t6, $t8)], expr#10=[CAST($t9):DECIMAL(19, 2)], expr#11=[-($t3, $t10)], REGR_SXX(SAL, COMM)=[$t11])
++  EnumerableAggregate(group=[{}], agg#0=[SUM($1) FILTER $2], agg#1=[SUM($0) FILTER $2], agg#2=[REGR_COUNT($0) FILTER $2])
++    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t6):DECIMAL(19, 2)], expr#9=[*($t8, $t8)], expr#10=[IS NOT NULL($t8)], expr#11=[CAST($t5):DECIMAL(19, 2)], expr#12=[IS NOT NULL($t11)], expr#13=[AND($t10, $t12)], COMM=[$t6], $f8=[$t9], $f9=[$t13])
++      EnumerableTableScan(table=[[scott, EMP]])
++!plan
+ # End dummy.iq

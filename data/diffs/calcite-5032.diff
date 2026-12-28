@@ -1,0 +1,99 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index c78336e17..86d884026 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -3822,7 +3822,17 @@ public class RexImpTable {
+       if (call.type.getSqlTypeName() == SqlTypeName.ARRAY) {
+         return arrayConcatImplementor.implementSafe(translator, call, argValueList);
+       }
+-      return stringConcatImplementor.implementSafe(translator, call, argValueList);
++      if (argValueList.size() == 2) {
++        return stringConcatImplementor.implementSafe(translator, call, argValueList);
++      }
++      // Flatten nested concatenations into a single chain.
++      Expression result = argValueList.get(0);
++      for (int i = 1; i < argValueList.size(); i++) {
++        result =
++            stringConcatImplementor.implementSafe(translator, call,
++                ImmutableList.of(result, argValueList.get(i)));
++      }
++      return result;
+     }
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlBinaryOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlBinaryOperator.java
+index 514c61fe0..411b4e546 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlBinaryOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlBinaryOperator.java
+@@ -220,9 +220,10 @@ public class SqlBinaryOperator extends SqlOperator {
+ 
+   @Override public boolean validRexOperands(int count, Litmus litmus) {
+     if (count != 2) {
+-      // Special exception for AND and OR.
++      // Special exception for AND, OR, and CONCAT.
+       if ((this == SqlStdOperatorTable.AND
+-          || this == SqlStdOperatorTable.OR)
++          || this == SqlStdOperatorTable.OR
++          || this == SqlStdOperatorTable.CONCAT)
+           && count > 2) {
+         return true;
+       }
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+index e23679eaf..afdaf93b2 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexBuilderTest.java
+@@ -1524,4 +1524,20 @@ class RexBuilderTest {
+             literal, literal, flag),
+         notNullValue());
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7613">[CALCITE-7613]
++   * Support multi-operand CONCAT operator</a>. */
++  @Test void testConcatMultiOperand() {
++    final RexImplicationCheckerFixtures.Fixture f =
++        new RexImplicationCheckerFixtures.Fixture();
++    final RelDataType varcharType =
++        f.typeFactory.createSqlType(SqlTypeName.VARCHAR);
++    final RexNode a = f.rexBuilder.makeLiteral("a", varcharType);
++    final RexNode b = f.rexBuilder.makeLiteral("b", varcharType);
++    final RexNode c = f.rexBuilder.makeLiteral("c", varcharType);
++    final RexNode concat =
++        f.rexBuilder.makeCall(SqlStdOperatorTable.CONCAT, a, b, c);
++    assertThat(concat, hasToString("||('a', 'b', 'c')"));
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java b/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
+index 16d297835..c736a48fd 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexExecutorTest.java
+@@ -656,4 +656,29 @@ class RexExecutorTest {
+       assertThat(reducedValues.get(0), instanceOf(RexCall.class));
+     });
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7613">[CALCITE-7613]
++   * Support multi-operand CONCAT operator</a>. */
++  @Test void testConcatMultiOperandExecution() {
++    check((rexBuilder, executor) -> {
++      final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
++      final RelDataType varchar = typeFactory.createSqlType(SqlTypeName.VARCHAR);
++      final RexNode a = rexBuilder.makeLiteral("a", varchar);
++      final RexNode b = rexBuilder.makeLiteral("b", varchar);
++      final RexNode c = rexBuilder.makeLiteral("c", varchar);
++      final RexNode concat =
++          rexBuilder.makeCall(SqlStdOperatorTable.CONCAT, a, b, c);
++      final ImmutableList<RexNode> exps = ImmutableList.of(concat);
++      final RelDataType rowType = typeFactory.builder()
++          .add("result", varchar)
++          .build();
++      final RexExecutable exec =
++          RexExecutorImpl.getExecutable(rexBuilder, exps, rowType);
++      exec.setDataContext(DataContexts.EMPTY);
++      final Object[] result = exec.execute();
++      assertThat(result[0], instanceOf(String.class));
++      assertThat((String) result[0], equalTo("abc"));
++    });
++  }
+ }

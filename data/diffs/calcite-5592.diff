@@ -1,0 +1,293 @@
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 8712f6b6c..986cd28f9 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -303,6 +303,9 @@ public interface CalciteResource {
+   @BaseMessage("Windowed aggregate expression is illegal in lambda expression")
+   ExInst<SqlValidatorException> windowedAggregateIllegalInLambda();
+ 
++  @BaseMessage("Lambda expression is illegal here; it can only be an argument of a higher-order function")
++  ExInst<SqlValidatorException> lambdaIllegal();
++
+   @BaseMessage("Operand {0} must be a query")
+   ExInst<SqlValidatorException> needQueryOp(String a0);
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlOperator.java
+index 4ac84ac89..8849e0485 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlOperator.java
+@@ -43,6 +43,7 @@ import com.google.common.collect.Iterables;
+ 
+ import org.jspecify.annotations.Nullable;
+ 
++import java.util.Collections;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.function.Supplier;
+@@ -520,6 +521,8 @@ public abstract class SqlOperator {
+ 
+     SqlCallBinding opBinding = new SqlCallBinding(validator, scope, call);
+ 
++    checkLambdaOperands(opBinding);
++
+     checkOperandTypes(
+         opBinding,
+         true);
+@@ -530,6 +533,34 @@ public abstract class SqlOperator {
+     return ret;
+   }
+ 
++  /** Throws if an operand is a lambda expression, but this operator does not
++   * expect one. Only a higher-order function has lambda operands. */
++  private void checkLambdaOperands(SqlCallBinding callBinding) {
++    if (this instanceof SqlUnresolvedFunction
++        || kind == SqlKind.ARGUMENT_ASSIGNMENT) {
++      // Nothing is known about the parameters of an unresolved function. The
++      // operand of "name => value" is an operand of the enclosing call.
++      return;
++    }
++    final SqlOperandTypeChecker typeChecker = getOperandTypeChecker();
++    Ord.forEach(callBinding.operands(), (operand, i) -> {
++      if (typeChecker != null && typeChecker.allowsLambda(i)) {
++        return;
++      }
++      // An operand may be a list, for example the branches of a CASE
++      final List<? extends @Nullable SqlNode> nodes =
++          operand instanceof SqlNodeList
++              ? (SqlNodeList) operand
++              : Collections.singletonList(operand);
++      for (SqlNode node : nodes) {
++        if (node != null && node.getKind() == SqlKind.LAMBDA) {
++          throw callBinding.getValidator().newValidationError(node,
++              RESOURCE.lambdaIllegal());
++        }
++      }
++    });
++  }
++
+   /**
+    * Receives notification that validation of a call to this operator is
+    * beginning. Subclasses can supply custom behavior; default implementation
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/CompositeOperandTypeChecker.java b/core/src/main/java/org/apache/calcite/sql/type/CompositeOperandTypeChecker.java
+index 28983291e..33b1332e8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/CompositeOperandTypeChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/CompositeOperandTypeChecker.java
+@@ -130,6 +130,20 @@ public class CompositeOperandTypeChecker implements SqlOperandTypeChecker {
+     return false;
+   }
+ 
++  @Override public boolean allowsLambda(int i) {
++    switch (composition) {
++    case SEQUENCE:
++      // Each rule checks a single operand
++      return i < allowedRules.size() && allowedRules.get(i).allowsLambda(0);
++    case REPEAT:
++      return allowedRules.stream().anyMatch(rule -> rule.allowsLambda(0));
++    case AND:
++    case OR:
++    default:
++      return allowedRules.stream().anyMatch(rule -> rule.allowsLambda(i));
++    }
++  }
++
+   public ImmutableList<? extends SqlOperandTypeChecker> getRules() {
+     return allowedRules;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java b/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
+index f854bd9bf..02343af19 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
+@@ -69,6 +69,10 @@ public class FamilyOperandTypeChecker implements SqlSingleOperandTypeChecker,
+     return optional.test(i);
+   }
+ 
++  @Override public boolean allowsLambda(int i) {
++    return i < families.size() && families.get(i) == SqlTypeFamily.FUNCTION;
++  }
++
+   @Override public boolean checkSingleOperandType(
+       SqlCallBinding callBinding,
+       SqlNode node,
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index bbe8c4372..381cabf64 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -1466,6 +1466,10 @@ public abstract class OperandTypes {
+           return SqlOperandCountRanges.of(2);
+         }
+ 
++        @Override public boolean allowsLambda(int i) {
++          return i == 1;
++        }
++
+         @Override public String getAllowedSignatures(SqlOperator op, String opName) {
+           return "EXISTS(<ARRAY>, <FUNCTION(ARRAY_ELEMENT_TYPE)->BOOLEAN>)";
+         }
+@@ -2087,6 +2091,10 @@ public abstract class OperandTypes {
+       this.returnTypeFamily = requireNonNull(returnTypeFamily, "returnTypeFamily");
+     }
+ 
++    @Override public boolean allowsLambda(int i) {
++      return true;
++    }
++
+     protected boolean checkNull(
+         SqlCallBinding callBinding,
+         SqlLambda lambdaExpr,
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlOperandTypeChecker.java b/core/src/main/java/org/apache/calcite/sql/type/SqlOperandTypeChecker.java
+index 0d4da9e0b..0d0d27c65 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlOperandTypeChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlOperandTypeChecker.java
+@@ -77,6 +77,16 @@ public interface SqlOperandTypeChecker {
+     return false;
+   }
+ 
++  /** Returns whether the {@code i}th operand can be a lambda expression.
++   *
++   * <p>The validator rejects a lambda expression in any other operand before it
++   * calls {@link #checkOperandTypes}. Therefore the type checker of a
++   * higher-order function must override this method, unless it is built from
++   * {@link OperandTypes#function} or {@link SqlTypeFamily#FUNCTION}. */
++  default boolean allowsLambda(int i) {
++    return false;
++  }
++
+   /** Returns whether the list of parameters is fixed-length. In standard SQL,
+    * user-defined functions are fixed-length.
+    *
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index 0e447fbea..d99a46803 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -423,4 +423,5 @@ DuplicateLambdaParameter=Duplicate lambda parameter ''{0}''
+ SubQueryIllegalInLambda=Sub-query is illegal in lambda expression
+ AggregateIllegalInLambda=Aggregate expression is illegal in lambda expression
+ WindowedAggregateIllegalInLambda=Windowed aggregate expression is illegal in lambda expression
++LambdaIllegal=Lambda expression is illegal here; it can only be an argument of a higher-order function
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 365756499..5e9b7ffa8 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -70,7 +70,9 @@ import org.apache.calcite.sql.parser.StringAndPos;
+ import org.apache.calcite.sql.type.ArraySqlType;
+ import org.apache.calcite.sql.type.OperandTypes;
+ import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
++import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.util.SqlOperatorTables;
+@@ -10311,6 +10313,90 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         + " x -> \"EXISTS\"(array(1,2,3), X -> X + 1 > 0))").ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8095">[CALCITE-8095]
++   * Validator incorrectly accepts a lambdas as arguments in several
++   * places</a>. */
++  @Test void testLambdaAsArgumentOfFirstOrderFunction() {
++    final SqlValidatorFixture f = fixture()
++        .withOperatorTable(operatorTableFor(SqlLibrary.SPARK));
++    final String message = "Lambda expression is illegal here; "
++        + "it can only be an argument of a higher-order function";
++
++    // Aggregate functions
++    f.withSql("select sum(e ^-> e^) from emp").fails(message);
++    f.withSql("select count(e ^-> e^) from emp").fails(message);
++    f.withSql("select count(distinct e ^-> e^) from emp").fails(message);
++    f.withSql("select min(e ^-> e^) from emp").fails(message);
++    f.withSql("select min_by(e ^-> e^, sal) from emp").fails(message);
++    f.withSql("select max_by(sal, e ^-> e^) from emp").fails(message);
++    f.withSql("select deptno from emp group by deptno having count(e ^-> e^) > 1")
++        .fails(message);
++
++    // Window functions
++    f.withSql("select count(e ^-> e^) over (order by sal) from emp")
++        .fails(message);
++    f.withSql("select first_value(e ^-> e^) over (order by sal) from emp")
++        .fails(message);
++    f.withSql("select sal from emp order by count(e ^-> e^) over ()")
++        .fails(message);
++
++    // Scalar functions
++    f.withSql("select abs(e ^-> e^)").fails(message);
++    f.withSql("select array_repeat(e ^-> e^, 2)").fails(message);
++    f.withSql("select array_append(array[1], e ^-> e^)").fails(message);
++    f.withSql("select array_contains(array[1], e ^-> e^)").fails(message);
++
++    // Functions that the validator rewrites to CASE
++    f.withSql("select coalesce(e ^-> e^, 1)").fails(message);
++    f.withSql("select coalesce(1, e ^-> e^)").fails(message);
++    f.withSql("select nullif(e ^-> e^, 1)").fails(message);
++
++    // Without type coercion
++    f.withSql("select coalesce(e ^-> e^, 1)").withTypeCoercion(false)
++        .fails(message);
++
++    // In the body of a lambda that is legal
++    f.withSql("select \"EXISTS\"(array[1], e -> array_contains(array[e], f ^-> f^))")
++        .fails(message);
++
++    // A higher-order function accepts a lambda only where it expects one
++    f.withSql("select \"EXISTS\"(e ^-> e^, e -> true)").fails(message);
++    f.withSql("select \"EXISTS\"(array[1], e -> e > 1)").ok();
++    final SqlValidatorFixture f2 = fixture()
++        .withOperatorTable(MockSqlOperatorTable.standard().extend());
++    f2.withSql("select HIGHER_ORDER_FUNCTION(e ^-> e^, (x, y) -> 1)")
++        .fails(message);
++    f2.withSql("select HIGHER_ORDER_FUNCTION(1, (x, y) -> char_length(x))").ok();
++    f2.withSql("select HIGHER_ORDER_FUNCTION2(1, () -> 2)").ok();
++
++    // The parameters of an unknown function are not known
++    f.withSql("select UNKNOWN_FUNCTION(e -> e)")
++        .withValidatorConfig(c -> c.withLenientOperatorLookup(true))
++        .ok();
++  }
++
++  /** Tests that the type checkers that are composed of other type checkers
++   * know which operands can be lambda expressions. */
++  @Test void testOperandTypeCheckerAllowsLambda() {
++    final SqlOperandTypeChecker function =
++        OperandTypes.function(SqlTypeFamily.BOOLEAN, SqlTypeFamily.ANY);
++    assertThat(function.allowsLambda(0), is(true));
++    assertThat(OperandTypes.ANY.allowsLambda(0), is(false));
++    assertThat(OperandTypes.VARIADIC.allowsLambda(0), is(false));
++    assertThat(OperandTypes.EXISTS.allowsLambda(0), is(false));
++    assertThat(OperandTypes.EXISTS.allowsLambda(1), is(true));
++
++    final SqlOperandTypeChecker family =
++        OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.FUNCTION);
++    assertThat(family.allowsLambda(0), is(false));
++    assertThat(family.allowsLambda(1), is(true));
++    assertThat(family.allowsLambda(2), is(false));
++    assertThat(family.or(OperandTypes.ANY).allowsLambda(1), is(true));
++    assertThat(family.and(OperandTypes.ANY_ANY).allowsLambda(1), is(true));
++    assertThat(family.and(OperandTypes.ANY_ANY).allowsLambda(0), is(false));
++  }
++
+   @Test void testPercentileFunctionsBigQuery() {
+     final SqlOperatorTable opTable = operatorTableFor(SqlLibrary.BIG_QUERY);
+     final String sql = "select\n"
+diff --git a/core/src/test/resources/sql/lambda.iq b/core/src/test/resources/sql/lambda.iq
+index 2e4508ac5..76e9243ed 100644
+--- a/core/src/test/resources/sql/lambda.iq
++++ b/core/src/test/resources/sql/lambda.iq
+@@ -1069,3 +1069,16 @@ from (select a, b, "EXISTS"(b, z -> z > 1) as c
+ (2 rows)
+ 
+ !ok
++
++# [CALCITE-8095] Validator incorrectly accepts a lambdas as arguments in several places
++select count(e -> e) from (values (1), (2)) as t(x);
++Lambda expression is illegal here; it can only be an argument of a higher-order function
++!error
++
++select array_repeat(e -> e, 2);
++Lambda expression is illegal here; it can only be an argument of a higher-order function
++!error
++
++select coalesce(e -> e, 1);
++Lambda expression is illegal here; it can only be an argument of a higher-order function
++!error

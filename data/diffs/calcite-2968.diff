@@ -1,0 +1,174 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+index 2a9777361..20fc7788b 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+@@ -513,11 +513,6 @@ public class JdbcRules {
+       return false;
+     }
+ 
+-    @Override public boolean matches(RelOptRuleCall call) {
+-      Project project = call.rel(0);
+-      return project.getVariablesSet().isEmpty();
+-    }
+-
+     @Override public @Nullable RelNode convert(RelNode rel) {
+       final Project project = (Project) rel;
+ 
+@@ -528,7 +523,8 @@ public class JdbcRules {
+               project.getInput(),
+               project.getInput().getTraitSet().replace(out)),
+           project.getProjects(),
+-          project.getRowType());
++          project.getRowType(),
++          project.getVariablesSet());
+     }
+   }
+ 
+@@ -542,11 +538,21 @@ public class JdbcRules {
+         RelTraitSet traitSet,
+         RelNode input,
+         List<? extends RexNode> projects,
+-        RelDataType rowType) {
+-      super(cluster, traitSet, ImmutableList.of(), input, projects, rowType, ImmutableSet.of());
++        RelDataType rowType,
++        Set<CorrelationId> variablesSet) {
++      super(cluster, traitSet, ImmutableList.of(), input, projects, rowType, variablesSet);
+       assert getConvention() instanceof JdbcConvention;
+     }
+ 
++    public JdbcProject(
++        RelOptCluster cluster,
++        RelTraitSet traitSet,
++        RelNode input,
++        List<? extends RexNode> projects,
++        RelDataType rowType) {
++      this(cluster, traitSet, input, projects, rowType, ImmutableSet.of());
++    }
++
+     @Deprecated // to be removed before 2.0
+     public JdbcProject(RelOptCluster cluster, RelTraitSet traitSet,
+         RelNode input, List<RexNode> projects, RelDataType rowType, int flags) {
+@@ -556,7 +562,7 @@ public class JdbcRules {
+ 
+     @Override public JdbcProject copy(RelTraitSet traitSet, RelNode input,
+         List<RexNode> projects, RelDataType rowType) {
+-      return new JdbcProject(getCluster(), traitSet, input, projects, rowType);
++      return new JdbcProject(getCluster(), traitSet, input, projects, rowType, variablesSet);
+     }
+ 
+     @Override public @Nullable RelOptCost computeSelfCost(RelOptPlanner planner,
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 1e5a9ab8a..8be1c7234 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -2428,6 +2428,36 @@ public class SqlToRelConverter {
+     }
+   }
+ 
++
++  /**
++   * Recursively add CorrelationId to Project$variablesSet.
++   * @param root RelNode
++   * @param correlationUse CorrelationUse
++   * @param relBuilder RelBuilder
++   * @return Equivalent RelNode that only be added CorrelationId to Project$variablesSet
++   */
++  private RelNode addCorrelation(RelNode root,
++      CorrelationUse correlationUse,
++      RelBuilder relBuilder) {
++    if (root instanceof Project) {
++      // correlation variables have been normalized in p.r, we should use expressions
++      // in p.r instead of the original exprs
++      Project project = (Project) root;
++      return relBuilder.push(root.getInput(0))
++          .projectNamed(project.getProjects(),
++              project.getRowType().getFieldNames(),
++              true,
++              ImmutableSet.of(correlationUse.id))
++          .build();
++    } else {
++      // Recursively process child nodes
++      List<RelNode> childList = root.getInputs().stream()
++          .map(r -> addCorrelation(r, correlationUse, relBuilder))
++          .collect(Collectors.toList());
++      return root.copy(root.getTraitSet(), childList);
++    }
++  }
++
+   private void convertUnnest(Blackboard bb, SqlCall call, @Nullable List<String> fieldNames) {
+     final List<SqlNode> nodes = call.getOperandList();
+     final SqlUnnestOperator operator = (SqlUnnestOperator) call.getOperator();
+@@ -2442,10 +2472,19 @@ public class SqlToRelConverter {
+     });
+     RelNode child =
+         (null != bb.root) ? bb.root : LogicalValues.createOneRow(cluster);
++
++    RelNode newChild;
++    final CorrelationUse correlationUse = getCorrelationUse(bb, child);
++    if (correlationUse != null && !(child instanceof Collect)) {
++      newChild = addCorrelation(child, correlationUse, relBuilder);
++    } else {
++      newChild = child;
++    }
++
+     RelNode uncollect;
+     if (validator().config().conformance().allowAliasUnnestItems()) {
+       uncollect = relBuilder
+-          .push(child)
++          .push(newChild)
+           .project(exprs)
+           .uncollect(requireNonNull(fieldNames, "fieldNames"), operator.withOrdinality)
+           .build();
+@@ -2453,7 +2492,7 @@ public class SqlToRelConverter {
+       // REVIEW danny 2020-04-26: should we unify the normal field aliases and
+       // the item aliases?
+       uncollect = relBuilder
+-          .push(child)
++          .push(newChild)
+           .project(exprs)
+           .uncollect(Collections.emptyList(), operator.withOrdinality)
+           .let(r -> fieldNames == null ? r : r.rename(fieldNames))
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+index 564fe6dab..e7a455064 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcAdapterTest.java
+@@ -117,6 +117,39 @@ class JdbcAdapterTest {
+                 + "WHERE \"EMPNO\" > 10");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-5354">[CALCITE-5354]
++   * JDBC with UNNEST not working</a>. */
++  @Test void testUnnest() {
++    CalciteAssert.AssertThat assertThat = CalciteAssert.model(FoodmartSchema.FOODMART_MODEL);
++    assertThat.query("SELECT * FROM \"store\" A\n"
++            + "NATURAL JOIN UNNEST(SELECT ARRAY[A.\"store_id\"])\n")
++        .runs()
++        .explainContains("PLAN=EnumerableNestedLoopJoin(condition=[true], joinType=[inner])\n"
++            + "  JdbcToEnumerableConverter\n"
++            + "    JdbcTableScan(table=[[foodmart, store]])\n"
++            + "  EnumerableUncollect\n"
++            + "    JdbcToEnumerableConverter\n"
++            + "      JdbcProject(variablesSet=[[$cor0]], EXPR$0=[ARRAY($cor0.store_id)])\n"
++            + "        JdbcValues(tuples=[[{ 0 }]])\n")
++        .returnsCount(25);
++
++    assertThat
++        .query("SELECT * FROM \"store\" A\n"
++            + "NATURAL JOIN UNNEST(SELECT ARRAY[A.\"store_id\"] LIMIT 2)\n")
++        .runs()
++        .explainContains("PLAN=EnumerableNestedLoopJoin(condition=[true], joinType=[inner])\n"
++            + "  JdbcToEnumerableConverter\n"
++            + "    JdbcTableScan(table=[[foodmart, store]])\n"
++            + "  EnumerableUncollect\n"
++            + "    JdbcToEnumerableConverter\n"
++            + "      JdbcSort(fetch=[2])\n"
++            + "        JdbcProject(variablesSet=[[$cor0]], EXPR$0=[ARRAY($cor0.store_id)])\n"
++            + "          JdbcValues(tuples=[[{ 0 }]])\n"
++            + "\n")
++        .returnsCount(25);
++  }
++
+   @Test void testFilterUnionPlan() {
+     CalciteAssert.model(FoodmartSchema.FOODMART_MODEL)
+         .query("select * from (\n"

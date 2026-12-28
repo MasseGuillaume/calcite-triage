@@ -1,0 +1,907 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+index b4d2e20e3..26ff4ad5e 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+@@ -87,6 +87,7 @@ public class EnumUtils {
+       public Type get(int index) {
+         return EnumUtils.javaClass(typeFactory, inputTypes.get(index));
+       }
++
+       public int size() {
+         return inputTypes.size();
+       }
+@@ -105,6 +106,7 @@ public class EnumUtils {
+             ? inputFields.get(arg).getType()
+             : extraInputs.get(arg - inputFields.size()).getType();
+       }
++
+       public int size() {
+         return argList.size();
+       }
+@@ -185,12 +187,29 @@ public class EnumUtils {
+     return e;
+   }
+ 
++  /**
++   * build expression list.
++   * if varArgs is true, the last targetType will replace by its Component Type.
++   */
+   static List<Expression> fromInternal(Class<?>[] targetTypes,
+-      List<Expression> expressions) {
++      List<Expression> expressions, boolean varArgs) {
++
+     final List<Expression> list = new ArrayList<>();
+-    for (int i = 0; i < expressions.size(); i++) {
+-      list.add(fromInternal(expressions.get(i), targetTypes[i]));
++
++    if (varArgs) {
++      Class<?> varArgsType = targetTypes[targetTypes.length - 1].getComponentType();
++      for (int i = 0; i < expressions.size(); i++) {
++        list.add(
++            fromInternal(expressions.get(i),
++                i < targetTypes.length - 1 ? targetTypes[i] : varArgsType));
++      }
++    } else {
++      for (int i = 0; i < expressions.size(); i++) {
++        list.add(fromInternal(expressions.get(i), targetTypes[i]));
++      }
+     }
++
++
+     return list;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/ReflectiveCallNotNullImplementor.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/ReflectiveCallNotNullImplementor.java
+index 4cb57cd14..99c02a56f 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/ReflectiveCallNotNullImplementor.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/ReflectiveCallNotNullImplementor.java
+@@ -46,7 +46,7 @@ public class ReflectiveCallNotNullImplementor implements NotNullImplementor {
+   public Expression implement(RexToLixTranslator translator,
+       RexCall call, List<Expression> translatedOperands) {
+     translatedOperands =
+-        EnumUtils.fromInternal(method.getParameterTypes(), translatedOperands);
++        EnumUtils.fromInternal(method.getParameterTypes(), translatedOperands, method.isVarArgs());
+     if ((method.getModifiers() & Modifier.STATIC) != 0) {
+       return Expressions.call(method, translatedOperands);
+     } else {
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+index d2dcf5bc8..294d7533d 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+@@ -319,11 +319,12 @@ public class CalciteCatalogReader implements Prepare.CatalogReader {
+     }
+     final FamilyOperandTypeChecker typeChecker =
+         OperandTypes.family(typeFamilies, i ->
+-            function.getParameters().get(i).isOptional());
++                function.getParameters().get(i).isOptional(),
++            function.isVarArgs());
+     final List<RelDataType> paramTypes = toSql(typeFactory, argTypes);
+     if (function instanceof ScalarFunction) {
+       return new SqlUserDefinedFunction(name, infer((ScalarFunction) function),
+-          InferTypes.explicit(argTypes), typeChecker, paramTypes, function);
++          InferTypes.explicit(argTypes), typeChecker, paramTypes, function.isVarArgs(), function);
+     } else if (function instanceof AggregateFunction) {
+       return new SqlUserDefinedAggFunction(name,
+           infer((AggregateFunction) function), InferTypes.explicit(argTypes),
+diff --git a/core/src/main/java/org/apache/calcite/schema/Function.java b/core/src/main/java/org/apache/calcite/schema/Function.java
+index cdca7a5ce..6d21828b5 100644
+--- a/core/src/main/java/org/apache/calcite/schema/Function.java
++++ b/core/src/main/java/org/apache/calcite/schema/Function.java
+@@ -39,6 +39,11 @@ public interface Function {
+    * @return Parameters; never null
+    */
+   List<FunctionParameter> getParameters();
++
++
++  default boolean isVarArgs() {
++    return getParameters().stream().anyMatch(fp -> fp.isVarArgs());
++  }
+ }
+ 
+ // End Function.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/FunctionParameter.java b/core/src/main/java/org/apache/calcite/schema/FunctionParameter.java
+index 37af4bd45..1fa67272c 100644
+--- a/core/src/main/java/org/apache/calcite/schema/FunctionParameter.java
++++ b/core/src/main/java/org/apache/calcite/schema/FunctionParameter.java
+@@ -27,8 +27,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
+  */
+ public interface FunctionParameter {
+   /**
+-   * Zero-based ordinal of this parameter within the member's parameter
+-   * list.
++   * Zero-based ordinal of this parameter within the member's parameter list.
+    *
+    * @return Parameter ordinal
+    */
+@@ -45,7 +44,6 @@ public interface FunctionParameter {
+    * Returns the type of this parameter.
+    *
+    * @param typeFactory Type factory to be used to create the type
+-   *
+    * @return Parameter type.
+    */
+   RelDataType getType(RelDataTypeFactory typeFactory);
+@@ -54,14 +52,19 @@ public interface FunctionParameter {
+    * Returns whether this parameter is optional.
+    *
+    * <p>If true, the value of the parameter can be supplied using the DEFAULT
+-   * SQL keyword, or it can be omitted from a function called using argument
+-   * assignment, or the function can be called with fewer parameters (if all
+-   * parameters after it are optional too).
++   * SQL keyword, or it can be omitted from a function called using argument assignment,
++   * or the function can be called with fewer
++   * parameters (if all parameters after it are optional too).
+    *
+    * <p>If a parameter is optional its default value is NULL. We may in future
+    * allow functions to specify other default values.
+    */
+   boolean isOptional();
++
++  /**
++   * Returns the parameter's count is variable.
++   */
++  boolean isVarArgs();
+ }
+ 
+ // End FunctionParameter.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/AggregateFunctionImpl.java b/core/src/main/java/org/apache/calcite/schema/impl/AggregateFunctionImpl.java
+index 34644e9aa..39c579070 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/AggregateFunctionImpl.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/AggregateFunctionImpl.java
+@@ -108,7 +108,8 @@ public class AggregateFunctionImpl implements AggregateFunction,
+         final Class type = addParamTypes.get(i);
+         final String name = ReflectUtil.getParameterName(addMethod, i);
+         final boolean optional = ReflectUtil.isParameterOptional(addMethod, i);
+-        params.add(type, name, optional);
++        final boolean varargs = ReflectUtil.isParameterVarArgs(addMethod, i);
++        params.add(type, name, optional, varargs);
+         valueTypes.add(type);
+       }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java b/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
+index 981d65241..9df921678 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ReflectiveFunctionBase.java
+@@ -41,6 +41,7 @@ public abstract class ReflectiveFunctionBase implements Function {
+   /** Types of parameter for the function call. */
+   public final List<FunctionParameter> parameters;
+ 
++
+   /**
+    * {@code ReflectiveFunctionBase} constructor
+    * @param method method that is used to get type information from
+@@ -104,11 +105,11 @@ public abstract class ReflectiveFunctionBase implements Function {
+     }
+ 
+     public ParameterListBuilder add(final Class<?> type, final String name) {
+-      return add(type, name, false);
++      return add(type, name, false, false);
+     }
+ 
+     public ParameterListBuilder add(final Class<?> type, final String name,
+-        final boolean optional) {
++        final boolean optional, final boolean varArgs) {
+       final int ordinal = builder.size();
+       builder.add(
+           new FunctionParameter() {
+@@ -121,12 +122,16 @@ public abstract class ReflectiveFunctionBase implements Function {
+             }
+ 
+             public RelDataType getType(RelDataTypeFactory typeFactory) {
+-              return typeFactory.createJavaType(type);
++              return typeFactory.createJavaType(varArgs ? type.getComponentType() : type);
+             }
+ 
+             public boolean isOptional() {
+               return optional;
+             }
++
++            public boolean isVarArgs() {
++              return varArgs;
++            }
+           });
+       return this;
+     }
+@@ -135,7 +140,7 @@ public abstract class ReflectiveFunctionBase implements Function {
+       final Class<?>[] types = method.getParameterTypes();
+       for (int i = 0; i < types.length; i++) {
+         add(types[i], ReflectUtil.getParameterName(method, i),
+-            ReflectUtil.isParameterOptional(method, i));
++            ReflectUtil.isParameterOptional(method, i), ReflectUtil.isParameterVarArgs(method, i));
+       }
+       return this;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+index 6e6405937..eb036289f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlAggFunction.java
+@@ -103,7 +103,7 @@ public abstract class SqlAggFunction extends SqlFunction implements Context {
+       boolean requiresOver,
+       Optionality requiresGroupOrder) {
+     super(name, sqlIdentifier, kind, returnTypeInference, operandTypeInference,
+-        operandTypeChecker, null, funcType);
++        operandTypeChecker, null, false, funcType);
+     this.requiresOrder = requiresOrder;
+     this.requiresOver = requiresOver;
+     this.requiresGroupOrder = Objects.requireNonNull(requiresGroupOrder);
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
+index 266a37c48..5afdf1b73 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
+@@ -47,6 +47,8 @@ public class SqlFunction extends SqlOperator {
+ 
+   private final List<RelDataType> paramTypes;
+ 
++  private final boolean varArgs;
++
+   //~ Constructors -----------------------------------------------------------
+ 
+   /**
+@@ -69,7 +71,7 @@ public class SqlFunction extends SqlOperator {
+     // We leave sqlIdentifier as null to indicate
+     // that this is a builtin.  Same for paramTypes.
+     this(name, null, kind, returnTypeInference, operandTypeInference,
+-        operandTypeChecker, null, category);
++        operandTypeChecker, null, false, category);
+ 
+     assert !((category == SqlFunctionCategory.USER_DEFINED_CONSTRUCTOR)
+         && (returnTypeInference == null));
+@@ -96,7 +98,7 @@ public class SqlFunction extends SqlOperator {
+       SqlFunctionCategory funcType) {
+     this(Util.last(sqlIdentifier.names), sqlIdentifier, SqlKind.OTHER_FUNCTION,
+         returnTypeInference, operandTypeInference, operandTypeChecker,
+-        paramTypes, funcType);
++        paramTypes, false, funcType);
+   }
+ 
+   /**
+@@ -110,6 +112,7 @@ public class SqlFunction extends SqlOperator {
+       SqlOperandTypeInference operandTypeInference,
+       SqlOperandTypeChecker operandTypeChecker,
+       List<RelDataType> paramTypes,
++      boolean varArgs,
+       SqlFunctionCategory category) {
+     super(name, kind, 100, 100, returnTypeInference, operandTypeInference,
+         operandTypeChecker);
+@@ -118,6 +121,7 @@ public class SqlFunction extends SqlOperator {
+     this.category = Objects.requireNonNull(category);
+     this.paramTypes =
+         paramTypes == null ? null : ImmutableList.copyOf(paramTypes);
++    this.varArgs = varArgs;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -147,6 +151,15 @@ public class SqlFunction extends SqlOperator {
+     return paramTypes;
+   }
+ 
++
++  /**
++   *
++   * @return is varArgs parameters.
++   */
++  public boolean isVarArgs() {
++    return varArgs;
++  }
++
+   /**
+    * Returns a list of parameter names.
+    *
+@@ -249,9 +262,9 @@ public class SqlFunction extends SqlOperator {
+       if (convertRowArgToColumnList && containsRowArg(args)) {
+         if (function == null
+             && SqlUtil.matchRoutinesByParameterCount(
+-                validator.getOperatorTable(), getNameAsId(), argTypes,
+-                getFunctionType(),
+-                validator.getCatalogReader().nameMatcher())) {
++            validator.getOperatorTable(), getNameAsId(), argTypes,
++            getFunctionType(),
++            validator.getCatalogReader().nameMatcher())) {
+           // remove the already validated node types corresponding to
+           // row arguments before re-validating
+           for (SqlNode operand : args) {
+@@ -296,6 +309,8 @@ public class SqlFunction extends SqlOperator {
+     }
+     return false;
+   }
++
++
+ }
+ 
+ // End SqlFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+index 469f83d2d..f6586ab5c 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+@@ -190,7 +190,7 @@ public abstract class SqlUtil {
+   public static boolean isNull(SqlNode node) {
+     return isNullLiteral(node, false)
+         || node.getKind() == SqlKind.CAST
+-            && isNull(((SqlCall) node).operand(0));
++        && isNull(((SqlCall) node).operand(0));
+   }
+ 
+   /**
+@@ -581,39 +581,56 @@ public abstract class SqlUtil {
+     return (Iterator) Iterators.filter(
+         Iterators.filter(routines, SqlFunction.class),
+         function -> {
+-          List<RelDataType> paramTypes =
++          final List<RelDataType> paramTypes =
+               Objects.requireNonNull(function).getParamTypes();
++
+           if (paramTypes == null) {
+             // no parameter information for builtins; keep for now
+             return true;
+           }
++
++          // convert to mutable list.
++          List<RelDataType> permutedParamTypes = Lists.newArrayList(paramTypes);
++
+           final List<RelDataType> permutedArgTypes;
+-          if (argNames != null) {
+-            // Arguments passed by name. Make sure that the function has
+-            // parameters of all of these names.
+-            final Map<Integer, Integer> map = new HashMap<>();
+-            for (Ord<String> argName : Ord.zip(argNames)) {
+-              final int i = function.getParamNames().indexOf(argName.e);
+-              if (i < 0) {
+-                return false;
++          boolean varArgs = function.isVarArgs();
++
++          if (!varArgs) {
++            if (argNames != null) {
++              // Arguments passed by name. Make sure that the function has
++              // parameters of all of these names.
++              final Map<Integer, Integer> map = new HashMap<>();
++              for (Ord<String> argName : Ord.zip(argNames)) {
++                final int i = function.getParamNames().indexOf(argName.e);
++                if (i < 0) {
++                  return false;
++                }
++                map.put(i, argName.i);
+               }
+-              map.put(i, argName.i);
++              permutedArgTypes = Functions.generate(paramTypes.size(), a0 -> {
++                if (map.containsKey(a0)) {
++                  return argTypes.get(map.get(a0));
++                } else {
++                  return null;
++                }
++              });
++            } else {
++              permutedArgTypes = Lists.newArrayList(argTypes);
+             }
+-            permutedArgTypes = Functions.generate(paramTypes.size(), a0 -> {
+-              if (map.containsKey(a0)) {
+-                return argTypes.get(map.get(a0));
+-              } else {
+-                return null;
+-              }
+-            });
++
+           } else {
++
++            RelDataType varArgsType = permutedParamTypes.get(paramTypes.size() - 1);
+             permutedArgTypes = Lists.newArrayList(argTypes);
+-            while (permutedArgTypes.size() < argTypes.size()) {
+-              paramTypes.add(null);
++
++            while (permutedParamTypes.size() < argTypes.size()) {
++              permutedParamTypes.add(varArgsType);
+             }
++
+           }
++
+           for (Pair<RelDataType, RelDataType> p
+-              : Pair.zip(paramTypes, permutedArgTypes)) {
++              : Pair.zip(permutedParamTypes, permutedArgTypes)) {
+             final RelDataType argType = p.right;
+             final RelDataType paramType = p.left;
+             if (argType != null
+@@ -621,7 +638,9 @@ public abstract class SqlUtil {
+               return false;
+             }
+           }
++
+           return true;
++
+         });
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java b/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
+index 455ec4108..f0b0f8149 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/FamilyOperandTypeChecker.java
+@@ -38,20 +38,32 @@ import static org.apache.calcite.util.Static.RESOURCE;
+ public class FamilyOperandTypeChecker implements SqlSingleOperandTypeChecker {
+   //~ Instance fields --------------------------------------------------------
+ 
++
++  private static final int MAX_PARAMETER_COUNT = 1200;
++
+   protected final ImmutableList<SqlTypeFamily> families;
+   protected final Predicate<Integer> optional;
++  protected final boolean varArgs;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
++
++  FamilyOperandTypeChecker(List<SqlTypeFamily> families,
++      Predicate<Integer> optional) {
++    this(families, optional, false);
++  }
++
+   /**
+    * Package private. Create using {@link OperandTypes#family}.
+    */
+   FamilyOperandTypeChecker(List<SqlTypeFamily> families,
+-      Predicate<Integer> optional) {
++      Predicate<Integer> optional, boolean varArgs) {
+     this.families = ImmutableList.copyOf(families);
+     this.optional = optional;
++    this.varArgs = varArgs;
+   }
+ 
++
+   //~ Methods ----------------------------------------------------------------
+ 
+   public boolean isOptional(int i) {
+@@ -118,8 +130,8 @@ public class FamilyOperandTypeChecker implements SqlSingleOperandTypeChecker {
+   }
+ 
+   public SqlOperandCountRange getOperandCountRange() {
+-    final int max = families.size();
+-    int min = max;
++    final int max = varArgs ? MAX_PARAMETER_COUNT : families.size();
++    int min = families.size();
+     while (min > 0 && optional.test(min - 1)) {
+       --min;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+index ba1cd103a..77807d821 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/OperandTypes.java
+@@ -72,6 +72,15 @@ public abstract class OperandTypes {
+     return new FamilyOperandTypeChecker(families, optional);
+   }
+ 
++  /**
++   * Creates a checker that passes if each operand is a member of a
++   * corresponding family, and allows specified parameters to be optional.
++   */
++  public static FamilyOperandTypeChecker family(List<SqlTypeFamily> families,
++      Predicate<Integer> optional, boolean varArgs) {
++    return new FamilyOperandTypeChecker(families, optional, varArgs);
++  }
++
+   /**
+    * Creates a checker that passes if each operand is a member of a
+    * corresponding family.
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
+index 0c2c79624..de717decb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
+@@ -33,11 +33,11 @@ import com.google.common.collect.Lists;
+ import java.util.List;
+ 
+ /**
+-* User-defined scalar function.
++ * User-defined scalar function.
+  *
+  * <p>Created by the validator, after resolving a function call to a function
+  * defined in a Calcite schema.</p>
+-*/
++ */
+ public class SqlUserDefinedFunction extends SqlFunction {
+   public final Function function;
+ 
+@@ -47,9 +47,10 @@ public class SqlUserDefinedFunction extends SqlFunction {
+       SqlOperandTypeInference operandTypeInference,
+       SqlOperandTypeChecker operandTypeChecker,
+       List<RelDataType> paramTypes,
++      boolean varArgs,
+       Function function) {
+     this(opName, returnTypeInference, operandTypeInference, operandTypeChecker,
+-        paramTypes, function, SqlFunctionCategory.USER_DEFINED_FUNCTION);
++        paramTypes, varArgs, function, SqlFunctionCategory.USER_DEFINED_FUNCTION);
+   }
+ 
+   /** Constructor used internally and by derived classes. */
+@@ -58,11 +59,12 @@ public class SqlUserDefinedFunction extends SqlFunction {
+       SqlOperandTypeInference operandTypeInference,
+       SqlOperandTypeChecker operandTypeChecker,
+       List<RelDataType> paramTypes,
++      boolean varArgs,
+       Function function,
+       SqlFunctionCategory category) {
+     super(Util.last(opName.names), opName, SqlKind.OTHER_FUNCTION,
+         returnTypeInference, operandTypeInference, operandTypeChecker,
+-        paramTypes, category);
++        paramTypes, varArgs, category);
+     this.function = function;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
+index d7e22f203..d175c3393 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
+@@ -43,7 +43,7 @@ public class SqlUserDefinedTableFunction extends SqlUserDefinedFunction {
+       List<RelDataType> paramTypes,
+       TableFunction function) {
+     super(opName, returnTypeInference, operandTypeInference, operandTypeChecker,
+-        paramTypes, function, SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION);
++        paramTypes, false, function, SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION);
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
+index 153ad2c07..a9b9ddaaf 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
+@@ -69,6 +69,7 @@ public class SqlUserDefinedTableMacro extends SqlFunction {
+     super(Util.last(opName.names), opName, SqlKind.OTHER_FUNCTION,
+         returnTypeInference, operandTypeInference, operandTypeChecker,
+         Objects.requireNonNull(paramTypes),
++        false,
+         SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION);
+     this.tableMacro = tableMacro;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/util/ReflectUtil.java b/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
+index fc9bd0d6e..c5c297bab 100644
+--- a/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
++++ b/core/src/main/java/org/apache/calcite/util/ReflectUtil.java
+@@ -568,7 +568,11 @@ public abstract class ReflectUtil {
+         return ((Parameter) annotation).optional();
+       }
+     }
+-    return false;
++    return isParameterVarArgs(method, i);
++  }
++
++  public static boolean isParameterVarArgs(Method method, int i) {
++    return method.getParameters()[i].isVarArgs();
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+diff --git a/core/src/test/java/org/apache/calcite/test/MockSqlOperatorTable.java b/core/src/test/java/org/apache/calcite/test/MockSqlOperatorTable.java
+index 13c825377..6c52b510c 100644
+--- a/core/src/test/java/org/apache/calcite/test/MockSqlOperatorTable.java
++++ b/core/src/test/java/org/apache/calcite/test/MockSqlOperatorTable.java
+@@ -121,6 +121,7 @@ public class MockSqlOperatorTable extends ChainedSqlOperatorTable {
+           null,
+           OperandTypes.NUMERIC,
+           null,
++          false,
+           SqlFunctionCategory.USER_DEFINED_FUNCTION);
+     }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/UdfTest.java b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+index 4eac690c6..15b9ac11f 100644
+--- a/core/src/test/java/org/apache/calcite/test/UdfTest.java
++++ b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+@@ -91,6 +91,12 @@ public class UdfTest {
+         + "'\n"
+         + "         },\n"
+         + "         {\n"
++        + "           name: 'VAR_ARGS',\n"
++        + "           className: '"
++        + Smalls.VarArgsFunction.class.getName()
++        + "'\n"
++        + "         },\n"
++        + "         {\n"
+         + "           name: 'MY_LEFT',\n"
+         + "           className: '"
+         + Smalls.MyLeftFunction.class.getName()
+@@ -176,6 +182,22 @@ public class UdfTest {
+     return CalciteAssert.model(model);
+   }
+ 
++
++  /** Tests a user-defined function that is defined in terms of a class with
++   * non-static methods. */
++  @Test public void testVarArgsUserDefinedFunction() throws Exception {
++    final String sql = "select \"adhoc\".var_args(\"deptno\", 100) as p\n"
++        + "from \"adhoc\".EMPLOYEES";
++    final AtomicInteger c = Smalls.VarArgsFunction.INSTANCE_COUNT;
++    final int before = c.get();
++    withUdf().query(sql).returnsUnordered("P=110",
++        "P=120",
++        "P=110",
++        "P=110");
++    final int after = c.get();
++    assertThat(after, is(before + 4));
++  }
++
+   /** Tests a user-defined function that is defined in terms of a class with
+    * non-static methods. */
+   @Ignore("[CALCITE-1561] Intermittent test failures")
+@@ -889,17 +911,17 @@ public class UdfTest {
+   public void testBigDecimalAndLong() {
+     final CalciteAssert.AssertThat with = withUdf();
+     with.query("values \"adhoc\".\"toDouble\"(cast(1.0 as double))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+     with.query("values \"adhoc\".\"toDouble\"(cast(1.0 as decimal))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+     with.query("values \"adhoc\".\"toDouble\"(cast(1 as double))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+     with.query("values \"adhoc\".\"toDouble\"(cast(1 as decimal))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+     with.query("values \"adhoc\".\"toDouble\"(cast(1 as float))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+     with.query("values \"adhoc\".\"toDouble\"(cast(1.0 as float))")
+-            .returns("EXPR$0=1.0\n");
++        .returns("EXPR$0=1.0\n");
+   }
+ 
+   /** Test case for
+@@ -956,7 +978,7 @@ public class UdfTest {
+           + " EMPLOYEE_SALARY=11500.0; DEPARTMENTS=[1, 2, 3, 10]\n";
+ 
+       try (Statement statement = connection.createStatement();
+-           ResultSet resultSet = statement.executeQuery(sql)) {
++          ResultSet resultSet = statement.executeQuery(sql)) {
+         assertThat(CalciteAssert.toString(resultSet), is(result));
+       }
+       connection.close();
+@@ -988,6 +1010,10 @@ public class UdfTest {
+               public boolean isOptional() {
+                 return false;
+               }
++
++              public boolean isVarArgs() {
++                return false;
++              }
+             });
+       }
+       return parameters;
+diff --git a/core/src/test/java/org/apache/calcite/util/Smalls.java b/core/src/test/java/org/apache/calcite/util/Smalls.java
+index 4825f7591..379a9ca3a 100644
+--- a/core/src/test/java/org/apache/calcite/util/Smalls.java
++++ b/core/src/test/java/org/apache/calcite/util/Smalls.java
+@@ -60,6 +60,7 @@ import java.util.Arrays;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.concurrent.atomic.AtomicInteger;
++import java.util.stream.IntStream;
+ 
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.junit.Assert.assertThat;
+@@ -81,7 +82,7 @@ public class Smalls {
+       Types.lookupMethod(MazeTable.class, "generate3", String.class);
+   public static final Method MULTIPLICATION_TABLE_METHOD =
+       Types.lookupMethod(Smalls.class, "multiplicationTable", int.class,
+-        int.class, Integer.class);
++          int.class, Integer.class);
+   public static final Method FIBONACCI_TABLE_METHOD =
+       Types.lookupMethod(Smalls.class, "fibonacciTable");
+   public static final Method FIBONACCI2_TABLE_METHOD =
+@@ -240,7 +241,7 @@ public class Smalls {
+               private long current = 0;
+ 
+               public Object[] current() {
+-                return new Object[] {current};
++                return new Object[]{current};
+               }
+ 
+               public boolean moveNext() {
+@@ -367,8 +368,26 @@ public class Smalls {
+     }
+   }
+ 
++
++  /** Example of a UDF with named parameters. */
++  public static class VarArgsFunction {
++
++    public static final AtomicInteger INSTANCE_COUNT = new AtomicInteger(0);
++
++    // Note: Not marked @Deterministic
++    public VarArgsFunction() {
++      INSTANCE_COUNT.incrementAndGet();
++    }
++
++    public int eval(int... numerics) {
++      return IntStream.of(numerics).sum();
++    }
++  }
++
++
+   /** Example of a UDF with a non-static {@code eval} method,
+    * and named parameters. */
++
+   public static class MyPlusFunction {
+     public static final AtomicInteger INSTANCE_COUNT = new AtomicInteger(0);
+ 
+@@ -412,7 +431,7 @@ public class Smalls {
+         @Parameter(name = "C", optional = false) Integer c,
+         @Parameter(name = "D", optional = true) Integer d,
+         @Parameter(name = "E", optional = true) Integer e) {
+-      return "{a: " + a + ", b: " + b +  ", c: " + c +  ", d: " + d  + ", e: "
++      return "{a: " + a + ", b: " + b + ", c: " + c + ", d: " + d + ", e: "
+           + e + "}";
+     }
+   }
+@@ -522,9 +541,11 @@ public class Smalls {
+     public static String fun1(String x) {
+       return x.toLowerCase(Locale.ROOT);
+     }
++
+     public static int fun1(int x) {
+       return x * 2;
+     }
++
+     public static int fun1(int x, int y) {
+       return x + y;
+     }
+@@ -553,9 +574,11 @@ public class Smalls {
+     public static long dateFun(java.sql.Date v) {
+       return v == null ? -1L : SqlFunctions.toLong(v);
+     }
++
+     public static long timestampFun(java.sql.Timestamp v) {
+       return v == null ? -1L : SqlFunctions.toLong(v);
+     }
++
+     public static long timeFun(java.sql.Time v) {
+       return v == null ? -1L : SqlFunctions.toLong(v);
+     }
+@@ -568,21 +591,26 @@ public class Smalls {
+     public static java.sql.Date toDateFun(Long v) {
+       return v == null ? null : SqlFunctions.internalToDate(v.intValue());
+     }
++
+     public static java.sql.Timestamp toTimestampFun(Long v) {
+       return SqlFunctions.internalToTimestamp(v);
+     }
++
+     public static java.sql.Time toTimeFun(Long v) {
+       return v == null ? null : SqlFunctions.internalToTime(v.intValue());
+     }
++
+     /** for Overloaded user-defined functions that have Double and BigDecimal
+      * arguments will goes wrong
+      * */
+     public static double toDouble(BigDecimal var) {
+       return var == null ? null : var.doubleValue();
+     }
++
+     public static double toDouble(Double var) {
+       return var == null ? 0.0d : var;
+     }
++
+     public static double toDouble(Float var) {
+       return var == null ? 0.0d : Double.valueOf(var.toString());
+     }
+@@ -615,15 +643,19 @@ public class Smalls {
+   public static class MySumFunction {
+     public MySumFunction() {
+     }
++
+     public long init() {
+       return 0L;
+     }
++
+     public long add(long accumulator, int v) {
+       return accumulator + v;
+     }
++
+     public long merge(long accumulator0, long accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public long result(long accumulator) {
+       return accumulator;
+     }
+@@ -671,12 +703,15 @@ public class Smalls {
+     public static long init() {
+       return 0L;
+     }
++
+     public static long add(long accumulator, int v) {
+       return accumulator + v;
+     }
++
+     public static long merge(long accumulator0, long accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public static long result(long accumulator) {
+       return accumulator;
+     }
+@@ -686,18 +721,22 @@ public class Smalls {
+   public static class MyTwoParamsSumFunctionFilter1 {
+     public MyTwoParamsSumFunctionFilter1() {
+     }
++
+     public int init() {
+       return 0;
+     }
++
+     public int add(int accumulator, int v1, int v2) {
+       if (v1 > v2) {
+         return accumulator + v1;
+       }
+       return accumulator;
+     }
++
+     public int merge(int accumulator0, int accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public int result(int accumulator) {
+       return accumulator;
+     }
+@@ -707,18 +746,22 @@ public class Smalls {
+   public static class MyTwoParamsSumFunctionFilter2 {
+     public MyTwoParamsSumFunctionFilter2() {
+     }
++
+     public long init() {
+       return 0L;
+     }
++
+     public long add(long accumulator, int v1, String v2) {
+       if (v2.equals("Eric")) {
+         return accumulator + v1;
+       }
+       return accumulator;
+     }
++
+     public long merge(long accumulator0, long accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public long result(long accumulator) {
+       return accumulator;
+     }
+@@ -730,15 +773,18 @@ public class Smalls {
+     public static long init() {
+       return 0L;
+     }
++
+     public static long add(long accumulator, int v1, String v2, String v3) {
+       if (v2.equals(v3)) {
+         return accumulator + v1;
+       }
+       return accumulator;
+     }
++
+     public static long merge(long accumulator0, long accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public static long result(long accumulator) {
+       return accumulator;
+     }
+@@ -750,15 +796,18 @@ public class Smalls {
+     public static long init() {
+       return 0L;
+     }
++
+     public static long add(long accumulator, int v1, int v2, int v3) {
+       if (v3 > 250) {
+         return accumulator + v1 + v2;
+       }
+       return accumulator;
+     }
++
+     public static long merge(long accumulator0, long accumulator1) {
+       return accumulator0 + accumulator1;
+     }
++
+     public static long result(long accumulator) {
+       return accumulator;
+     }
+@@ -769,6 +818,7 @@ public class Smalls {
+     public long init() {
+       return 0L;
+     }
++
+     public long add(short accumulator, int v) {
+       return accumulator + v;
+     }

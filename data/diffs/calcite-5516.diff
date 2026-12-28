@@ -1,0 +1,1280 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/CorrelateUncollectMergeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/CorrelateUncollectMergeRule.java
+index 507e13692..35b4c81d0 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/CorrelateUncollectMergeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/CorrelateUncollectMergeRule.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rel.rules;
+ 
+ import org.apache.calcite.plan.RelOptRuleCall;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelRule;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Correlate;
+@@ -32,6 +33,7 @@ import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexFieldAccess;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.type.MapSqlType;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -57,17 +59,18 @@ import static java.util.Objects.requireNonNull;
+  * <pre>
+  * LogicalCorrelate(cor=[$cor0], joinType=[inner|left])
+  *   left (any RelNode)
+- *   LogicalProject($i, $j, ...)  (optional; field references only)
++ *   LogicalProject(expressions)  (optional)
+  *     Uncollect
+- *       LogicalProject($cor0.f_i, $cor0.f_j, ...)  (innerProject)
++ *       LogicalProject($cor0.f_i, $cor0.f_j, ..., c_k, ...)  (innerProject)
+  *         LogicalValues
+  * </pre>
+  *
+  * <p>Converted to:
+  * <pre>
+  * LogicalProject (restores the correlate's columns)
+- *   Uncollect(passthrough=[all left fields], collectionFields=[f_i, f_j, ...])
+- *     left
++ *   Uncollect(passthrough=[all input fields], collectionFields=[f_i, f_j, ..., c_k, ...])
++ *     LogicalProject(left fields, c_k, ...)  (only if there are constants)
++ *       left
+  * </pre>
+  *
+  * <p>Every left field becomes a passthrough field, so the merged
+@@ -79,12 +82,19 @@ import static java.util.Objects.requireNonNull;
+  *
+  * <p>The merge requires every expression in {@code innerProject} to be a
+  * direct field access on the correlation variable (no nested struct paths,
+- * no computed collections).  This can be done using {@link CorrelateProjectExtractor}.
++ * no computed collections), or a constant {@code c_k}, such as
++ * {@code ARRAY[1, 2]}. {@link CorrelateProjectExtractor} moves other
++ * expressions to the left input. The rule adds each constant to the left
++ * input as a new field.
+  *
+  * <p>The merge accepts a {@code Project} between the {@code Correlate} and
+- * the {@code Uncollect} (for example, a {@code Project} that renames the
+- * unnested columns) if each expression of the {@code Project} is a field
+- * reference.
++ * the {@code Uncollect}, for example a {@code Project} that renames the
++ * unnested columns or reads a field of each unnested struct. The projection
++ * on top computes its expressions. For a LEFT correlate over an
++ * {@code Uncollect} that is not outer, each expression must be a field
++ * reference: for an empty collection, the correlate gives NULL in the
++ * columns of the {@code Project}, but an expression can convert NULL to a
++ * value.
+  *
+  * <p>The {@code Uncollect} can have pass-through fields, for example after
+  * this rule merges a nested {@code Correlate}. The rule does not merge a LEFT
+@@ -211,10 +221,18 @@ public class CorrelateUncollectMergeRule
+       return;
+     }
+ 
+-    // Check that each expression in innerProject is a direct $cor0.field access;
+-    // bail out if not. For each expression, the left field that it reads.
+-    final List<Integer> leftFieldIndices = new ArrayList<>();
++    // Check that each expression in innerProject is a direct $cor0.field access
++    // or a constant; bail out if not. The input of the merged Uncollect is the
++    // left input followed by the constants. For each expression, the input
++    // field that it reads.
++    final List<Integer> inputFieldIndices = new ArrayList<>();
++    final List<RexNode> constants = new ArrayList<>();
+     for (RexNode expr : innerProject.getProjects()) {
++      if (RexUtil.isConstant(expr)) {
++        inputFieldIndices.add(leftCount + constants.size());
++        constants.add(expr);
++        continue;
++      }
+       if (!(expr instanceof RexFieldAccess)) {
+         return;
+       }
+@@ -225,24 +243,29 @@ public class CorrelateUncollectMergeRule
+       if (((RexCorrelVariable) fa.getReferenceExpr()).id != corId) {
+         return;
+       }
+-      leftFieldIndices.add(fa.getField().getIndex());
++      inputFieldIndices.add(fa.getField().getIndex());
++    }
++    final int inputCount = leftCount + constants.size();
++    final List<RelDataType> inputTypes =
++        new ArrayList<>(RelOptUtil.getFieldTypeList(left.getRowType()));
++    for (RexNode constant : constants) {
++      inputTypes.add(constant.getType());
+     }
+ 
+     final ImmutableBitSet.Builder collBuilder = ImmutableBitSet.builder();
+     for (int i : uncollect.getCollectionFieldIndices()) {
+-      collBuilder.set(leftFieldIndices.get(i));
++      collBuilder.set(inputFieldIndices.get(i));
+     }
+     final ImmutableBitSet collBitSet = collBuilder.build();
+-    final List<RelDataTypeField> leftFields = left.getRowType().getFieldList();
+     final boolean expandStructFields = uncollect.expandStructFields;
+ 
+     // Start offset of each collection's expansion block in the merged
+     // Uncollect's output, which expands collections in ascending input-index
+     // order after the passthrough fields.
+-    final int[] blockStart = new int[leftCount];
+-    int nextStart = leftCount;
++    final int[] blockStart = new int[inputCount];
++    int nextStart = inputCount;
+     for (int c : collBitSet) {
+-      final RelDataType collType = leftFields.get(c).getType();
++      final RelDataType collType = inputTypes.get(c);
+       if (collType.getSqlTypeName() == SqlTypeName.ANY) {
+         // If type is not precisely known bail out
+         return;
+@@ -253,15 +276,15 @@ public class CorrelateUncollectMergeRule
+     final int mergedOrdinality = nextStart;
+ 
+     // For each output column of the right input, the source column that
+-    // produces it. The merged Uncollect passes each left field through at the
+-    // same index.
+-    List<Integer> rightSource = new ArrayList<>();
++    // produces it. The merged Uncollect passes each input field through at
++    // the same index.
++    final List<Integer> rightSource = new ArrayList<>();
+     for (int i : uncollect.getPassthroughFieldIndices()) {
+-      rightSource.add(leftFieldIndices.get(i));
++      rightSource.add(inputFieldIndices.get(i));
+     }
+     for (int i : uncollect.getCollectionFieldIndices()) {
+-      final int c = leftFieldIndices.get(i);
+-      final int width = expansionWidth(leftFields.get(c).getType(), expandStructFields);
++      final int c = inputFieldIndices.get(i);
++      final int width = expansionWidth(inputTypes.get(c), expandStructFields);
+       for (int j = 0; j < width; j++) {
+         rightSource.add(blockStart[c] + j);
+       }
+@@ -273,25 +296,21 @@ public class CorrelateUncollectMergeRule
+       // The NULL values that a LEFT correlate adds for an empty collection
+       // are the same before and after a field reference, but not before and
+       // after other expressions
+-      final List<Integer> projectSource = new ArrayList<>();
++      final boolean nullPadded = joinType == JoinRelType.LEFT && !uncollect.isOuter;
+       for (RexNode expr : rightProject.getProjects()) {
+-        if (!(expr instanceof RexInputRef)) {
++        if (nullPadded
++            ? !(expr instanceof RexInputRef)
++            : RexUtil.containsCorrelation(expr)) {
+           return;
+         }
+-        projectSource.add(rightSource.get(((RexInputRef) expr).getIndex()));
+       }
+-      rightSource = projectSource;
+-    }
+-
+-    // For each output column the source column that produces it
+-    final List<Integer> outputSource = new ArrayList<>();
+-    for (int i = 0; i < leftCount; i++) {
+-      outputSource.add(i);
+     }
+-    outputSource.addAll(rightSource);
+ 
+     final List<RelDataTypeField> corFields = correlate.getRowType().getFieldList();
+-    if (outputSource.size() != corFields.size()) {
++    final int rightCount = rightProject != null
++        ? rightProject.getProjects().size()
++        : rightSource.size();
++    if (leftCount + rightCount != corFields.size()) {
+       return;
+     }
+ 
+@@ -299,18 +318,45 @@ public class CorrelateUncollectMergeRule
+     // under an INNER correlate, so the merged Uncollect must stay outer.
+     final boolean isOuter = uncollect.isOuter || joinType == JoinRelType.LEFT;
+     final RelBuilder builder = call.builder();
+-    builder.push(left)
+-        .uncollect(ImmutableBitSet.range(leftCount), collBitSet,
+-            uncollect.withOrdinality, expandStructFields, isOuter);
++    builder.push(left);
++    if (!constants.isEmpty()) {
++      builder.projectPlus(constants);
++    }
++    builder.uncollect(ImmutableBitSet.range(inputCount), collBitSet,
++        uncollect.withOrdinality, expandStructFields, isOuter);
+ 
+     final RexBuilder rexBuilder = correlate.getCluster().getRexBuilder();
+     final List<RelDataTypeField> mergedFields = builder.peek().getRowType().getFieldList();
++    // For each output column of the Uncollect, a reference to the column of
++    // the merged Uncollect that produces it
++    final List<RexNode> rightRefs = new ArrayList<>();
++    for (int source : rightSource) {
++      rightRefs.add(rexBuilder.makeInputRef(mergedFields.get(source).getType(), source));
++    }
++    // The left fields, then the right input; the expressions of the Project
++    // above the Uncollect now read the merged Uncollect
++    final List<RexNode> outputs = new ArrayList<>();
++    for (int i = 0; i < leftCount; i++) {
++      outputs.add(rexBuilder.makeInputRef(mergedFields.get(i).getType(), i));
++    }
++    if (rightProject == null) {
++      outputs.addAll(rightRefs);
++    } else {
++      final RexShuttle shuttle = new RexShuttle() {
++        @Override public RexNode visitInputRef(RexInputRef ref) {
++          return rightRefs.get(ref.getIndex());
++        }
++      };
++      for (RexNode expr : rightProject.getProjects()) {
++        outputs.add(expr.accept(shuttle));
++      }
++    }
++
+     final List<RexNode> exprs = new ArrayList<>();
+-    for (int i = 0; i < outputSource.size(); i++) {
+-      final int source = outputSource.get(i);
+-      final RelDataType mergedType = mergedFields.get(source).getType();
++    for (int i = 0; i < outputs.size(); i++) {
++      RexNode expr = outputs.get(i);
++      final RelDataType mergedType = expr.getType();
+       final RelDataType corType = corFields.get(i).getType();
+-      RexNode ref = rexBuilder.makeInputRef(mergedType, source);
+       if (!mergedType.equals(corType)) {
+         if (!corType.isNullable()
+             || !SqlTypeUtil.equalSansNullability(
+@@ -318,9 +364,9 @@ public class CorrelateUncollectMergeRule
+           // Type derived for result is unexpected -- bail out
+           return;
+         }
+-        ref = rexBuilder.makeCast(corType, ref);
++        expr = rexBuilder.makeCast(corType, expr);
+       }
+-      exprs.add(ref);
++      exprs.add(expr);
+     }
+ 
+     // Restore the correlate's column order and field names
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 7913ccd0f..0ab72e665 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -48,6 +48,7 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.core.Sort;
++import org.apache.calcite.rel.core.Uncollect;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalCorrelate;
+ import org.apache.calcite.rel.logical.LogicalFilter;
+@@ -88,6 +89,7 @@ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.fun.SqlCountAggFunction;
+ import org.apache.calcite.sql.fun.SqlSingleValueAggFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ import org.apache.calcite.tools.RuleSet;
+@@ -356,8 +358,9 @@ public class RelDecorrelator implements ReflectiveVisitor {
+           + RelOptUtil.toString(root));
+     }
+     root = root.accept(new CorrelateProjectExtractor(f));
+-    // Decorrelation does not support Uncollect; merge each Correlate over an
+-    // Uncollect into an Uncollect with pass-through fields
++    // Merge each Correlate over an Uncollect into an Uncollect with
++    // pass-through fields. Decorrelation of the Uncollect gives a larger plan:
++    // it computes the left input two times, and joins on the collection.
+     root =
+         applyHepProgram(root,
+             HepProgram.builder()
+@@ -1994,6 +1997,113 @@ public class RelDecorrelator implements ReflectiveVisitor {
+         frame.corDefOutputs);
+   }
+ 
++  public @Nullable Frame decorrelateRel(Uncollect rel, boolean isCorVarDefined,
++      boolean parentPropagatesNullValues) {
++    //
++    // Rewrite logic:
++    //
++    // The decorrelated input has one more field for each correlated
++    // variable. Uncollect expands each input row on its own, so the new
++    // Uncollect passes these fields through, and each output row keeps the
++    // values of the variables of its input row:
++    //
++    //                  | Input fields        | Output fields
++    //   ---------------+---------------------+-------------------
++    //   Old Uncollect  | f1 .. fn            | p, e
++    //   New Uncollect  | f1 .. fn, v1 .. vk  | p, v1 .. vk, e
++    //
++    // p:        the pass-through fields of the old Uncollect
++    // e:        the fields of the unnested elements, and ORDINALITY
++    // v1 .. vk: the correlated variables
++    //
++    // For example, in
++    //
++    //   SELECT d.deptno,
++    //     (SELECT COUNT(*) FROM UNNEST(d.a) AS u(x)) AS c
++    //   FROM (SELECT deptno, ARRAY[deptno] AS a FROM dept) AS d
++    //
++    // v1 is $cor0.A. Before the rewrite, the Uncollect and its input are:
++    //
++    //   Uncollect                                             -- the elements of A
++    //     LogicalProject(A=[$cor0.A])                         -- A
++    //       LogicalValues(tuples=[[{ 0 }]])
++    //
++    // After the rewrite:
++    //
++    //   1 Uncollect(passthrough=[{1}], collectionFields=[{0}])  -- v1, the elements of A
++    //   2   LogicalProject(A=[$1], A1=[$1])                     -- A, v1
++    //   3     LogicalJoin(condition=[true], joinType=[inner])
++    //   4       LogicalValues(tuples=[[{ 0 }]])
++    //   5       LogicalAggregate(group=[{0}])                   -- the values of v1
++    //   6         LogicalProject(A=[ARRAY($0)])
++    //   7           LogicalTableScan(table=[[scott, DEPT]])
++    //
++    // The Aggregate above the Uncollect then groups by v1.
++
++    final RelNode oldInput = rel.getInput();
++    for (int i : rel.getCollectionFieldIndices()) {
++      if (oldInput.getRowType().getFieldList().get(i).getType().getSqlTypeName()
++          == SqlTypeName.ANY) {
++        // An Uncollect with pass-through fields cannot expand a collection of
++        // type ANY, so an Uncollect of such a collection is not rewritten.
++        return decorrelateRel((RelNode) rel, isCorVarDefined, parentPropagatesNullValues);
++      }
++    }
++    // Produce ines 2-7: the decorrelated input. decorrelateRel(Project) replaces
++    // $cor0.A with a field of the value generator (lines 3-7), and adds v1.
++    final Frame frame = getInvoke(oldInput, isCorVarDefined, rel, parentPropagatesNullValues);
++    if (frame == null) {
++      // If input has not been rewritten, do not rewrite this rel.
++      return null;
++    }
++
++    // Line 2: the new input has the fields of the old input, in the same
++    // order, followed by the correlated variables. Here these are the fields
++    // of the decorrelated input, so the plan keeps its Project.
++    final int oldInputCount = oldInput.getRowType().getFieldCount();
++    final List<RelDataTypeField> newInputFields = frame.r.getRowType().getFieldList();
++    final PairList<RexNode, String> projects = PairList.of();
++    for (int i = 0; i < oldInputCount; i++) {
++      projects.add(
++          RexInputRef.of(requireNonNull(frame.oldToNewOutputs.get(i)), newInputFields),
++          oldInput.getRowType().getFieldList().get(i).getName());
++    }
++    for (int index : frame.corDefOutputs.values()) {
++      RexInputRef.add2(projects, index, newInputFields);
++    }
++    final RelNode newInput = relBuilder.push(frame.r)
++        .projectNamed(projects.leftList(), projects.rightList(), false)
++        .build();
++
++    // The item aliases of an Uncollect are indexed by input field
++    final List<String> itemAliases = rel.getItemAliases().isEmpty()
++        ? ImmutableList.of()
++        : ImmutableList.<String>builder().addAll(rel.getItemAliases())
++            .addAll(Util.skip(newInput.getRowType().getFieldNames(), oldInputCount))
++            .build();
++    final ImmutableBitSet corDefFields =
++        ImmutableBitSet.range(oldInputCount, newInput.getRowType().getFieldCount());
++    // Line 1
++    final Uncollect newUncollect =
++        Uncollect.create(rel.getTraitSet(), newInput, rel.withOrdinality,
++            itemAliases, rel.getPassthroughFieldIndices().union(corDefFields),
++            rel.getCollectionFieldIndices(), rel.expandStructFields, rel.isOuter);
++
++    // The correlated variables follow the old pass-through fields, and
++    // precede the unnested fields.
++    final int passthroughCount = rel.getPassthroughFieldIndices().cardinality();
++    final int corDefCount = frame.corDefOutputs.size();
++    final Map<Integer, Integer> mapOldToNewOutputs = new HashMap<>();
++    for (int i = 0; i < rel.getRowType().getFieldCount(); i++) {
++      mapOldToNewOutputs.put(i, i < passthroughCount ? i : i + corDefCount);
++    }
++    final NavigableMap<CorDef, Integer> corDefOutputs = new TreeMap<>();
++    for (CorDef corDef : frame.corDefOutputs.keySet()) {
++      corDefOutputs.put(corDef, passthroughCount + corDefOutputs.size());
++    }
++    return register(rel, newUncollect, mapOldToNewOutputs, corDefOutputs);
++  }
++
+   public @Nullable Frame decorrelateRel(LogicalCorrelate rel, boolean isCorVarDefined,
+       boolean parentPropagatesNullValues) {
+     return decorrelateRel((Correlate) rel, isCorVarDefined, parentPropagatesNullValues);
+@@ -2676,7 +2786,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
+           newInputOutputOffset += input.getRowType().getFieldCount();
+         }
+       }
+-      return fieldAccess;
++      return super.visitFieldAccess(fieldAccess);
+     }
+ 
+     /**
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
+index 9694d3612..b6832eb2b 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
+@@ -36,6 +36,7 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.core.Sort;
++import org.apache.calcite.rel.core.Uncollect;
+ import org.apache.calcite.rel.rules.CoreRules;
+ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -52,6 +53,7 @@ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.fun.SqlCountAggFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql2rel.RelDecorrelator.CorDef;
+ import org.apache.calcite.sql2rel.RelDecorrelator.Frame;
+ import org.apache.calcite.tools.RelBuilder;
+@@ -59,6 +61,7 @@ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.ReflectUtil;
+ import org.apache.calcite.util.ReflectiveVisitor;
++import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.mapping.Mappings;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -238,9 +241,9 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+     // as CorrelateUncollectMergeRule) can then apply.
+     preparedRel = preparedRel.accept(new CorrelateProjectExtractor(RelFactories.LOGICAL_BUILDER));
+ 
+-    // Merge each Correlate over an Uncollect into a generalized Uncollect
+-    // before the main pass: correlateElimination does not support Uncollect,
+-    // and one such Correlate would otherwise make the whole query bail out.
++    // Merge each Correlate over an Uncollect into an Uncollect with
++    // pass-through fields. Decorrelation of the Uncollect gives a larger plan:
++    // it computes the left input two times, and joins on the collection.
+     HepProgram uncollectProgram = HepProgram.builder()
+         .addRuleInstance(CoreRules.CORRELATE_UNCOLLECT_MERGE)
+         .build();
+@@ -752,6 +755,107 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+     return newSort;
+   }
+ 
++  /**
++   * Decorrelates an {@link Uncollect}. Uncollect expands each input row on its
++   * own, so the new Uncollect passes the values of D through, and each output
++   * row keeps the values of D of its input row.
++   *
++   * <p>For example, in
++   *
++   * <pre>{@code
++   * SELECT d.deptno,
++   *   (SELECT COUNT(*) FROM UNNEST(d.a) AS u(x)) AS c
++   * FROM (SELECT deptno, ARRAY[deptno] AS a FROM dept) AS d
++   * }</pre>
++   *
++   * <p>D has one column, the value of $cor0.A. Before the rewrite, the
++   * Uncollect and its input are:
++   *
++   * <pre>{@code
++   * Uncollect                                             -- the elements of A
++   *   LogicalProject(A=[$cor0.A])                         -- A
++   *     LogicalValues(tuples=[[{ 0 }]])
++   * }</pre>
++   *
++   * <p>After the rewrite:
++   *
++   * <pre>{@code
++   * 1 Uncollect(passthrough=[{1}], collectionFields=[{0}])  -- D, the elements of A
++   * 2   LogicalProject(A=[$1], A0=[$1])                     -- A, D
++   * 3     LogicalJoin(condition=[true], joinType=[inner])
++   * 4       LogicalValues(tuples=[[{ 0 }]])
++   * 5       LogicalAggregate(group=[{0}])                   -- D
++   * 6         LogicalProject(A=[ARRAY($0)])
++   * 7           LogicalTableScan(table=[[scott, DEPT]])
++   * }</pre>
++   *
++   * <p>An Uncollect with pass-through fields cannot expand a collection of
++   * type ANY, so an Uncollect of such a collection is not supported.
++   */
++  public RelNode unnestInternal(Uncollect uncollect, boolean allowEmptyOutputFromRewrite) {
++    for (int i : uncollect.getCollectionFieldIndices()) {
++      if (uncollect.getInput().getRowType().getFieldList().get(i).getType().getSqlTypeName()
++          == SqlTypeName.ANY) {
++        return unnestInternal((RelNode) uncollect, allowEmptyOutputFromRewrite);
++      }
++    }
++    // Produces lines 2-7: the decorrelated input. unnestInternal(Project) replaces
++    // $cor0.A with the column of D (lines 5-7, created by
++    // correlateElimination), and adds D. The Values has no correlation, so
++    // unnest joins it with D (line 3).
++    RelNode newInput = unnest(uncollect.getInput(), allowEmptyOutputFromRewrite);
++    UnnestedQuery inputInfo = requireNonNull(mapRelToUnnestedQuery.get(uncollect.getInput()));
++
++    // Line 2: the new input has the fields of the old input, in the same
++    // order, followed by D. Here these are the fields of the decorrelated
++    // input, so the plan keeps its Project.
++    builder.push(newInput);
++    final List<String> oldInputNames = uncollect.getInput().getRowType().getFieldNames();
++    final int oldInputCount = oldInputNames.size();
++    List<RexNode> newInputFields = new ArrayList<>();
++    for (int i = 0; i < oldInputCount; i++) {
++      newInputFields.add(builder.field(requireNonNull(inputInfo.oldToNewOutputs.get(i))));
++    }
++    for (CorDef corDef : corDefs) {
++      newInputFields.add(builder.field(requireNonNull(inputInfo.corDefOutputs.get(corDef))));
++    }
++    List<@Nullable String> newInputNames = new ArrayList<>(oldInputNames);
++    newInputNames.addAll(Collections.nCopies(corDefs.size(), null));
++    builder.project(newInputFields, newInputNames);
++    RelNode newUncollectInput = builder.build();
++
++    // the item aliases of an Uncollect are indexed by input field
++    List<String> itemAliases = uncollect.getItemAliases();
++    if (!itemAliases.isEmpty()) {
++      itemAliases = new ArrayList<>(itemAliases);
++      itemAliases.addAll(
++          Util.skip(newUncollectInput.getRowType().getFieldNames(), oldInputCount));
++    }
++    ImmutableBitSet corDefFields =
++        ImmutableBitSet.range(oldInputCount, oldInputCount + corDefs.size());
++    // Line 1
++    RelNode newUncollect =
++        Uncollect.create(uncollect.getTraitSet(), newUncollectInput, uncollect.withOrdinality,
++            itemAliases, uncollect.getPassthroughFieldIndices().union(corDefFields),
++            uncollect.getCollectionFieldIndices(), uncollect.expandStructFields,
++            uncollect.isOuter);
++
++    // D follows the old pass-through fields, and precedes the unnested fields
++    int passthroughCount = uncollect.getPassthroughFieldIndices().cardinality();
++    Map<Integer, Integer> oldToNewOutputs = new HashMap<>();
++    for (int i = 0; i < uncollect.getRowType().getFieldCount(); i++) {
++      oldToNewOutputs.put(i, i < passthroughCount ? i : i + corDefs.size());
++    }
++    TreeMap<CorDef, Integer> corDefOutputs = new TreeMap<>();
++    for (CorDef corDef : corDefs) {
++      corDefOutputs.put(corDef, passthroughCount + corDefOutputs.size());
++    }
++    UnnestedQuery unnestedQuery =
++        new UnnestedQuery(uncollect, newUncollect, corDefOutputs, oldToNewOutputs);
++    mapRelToUnnestedQuery.put(uncollect, unnestedQuery);
++    return newUncollect;
++  }
++
+   public RelNode unnestInternal(Correlate correlate, boolean allowEmptyOutputFromRewrite) {
+     // when nesting Correlate and there are still correlation, create a sub-decorrelator and merge
+     // this decorrelator's context to the sub-decorrelator.
+diff --git a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+index 3d8dc3a4c..0969b29ff 100644
+--- a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+@@ -2653,4 +2653,36 @@ public class RelDecorrelatorTest {
+         + "      LogicalValues(tuples=[[]])\n";
+     assertThat(decorrelateSql(sql), hasTree(planAfter));
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7969">[CALCITE-7969]
++   * Query with unnest of a column of the outer query cannot be
++   * decorrelated</a>. */
++  @Test void testDecorrelateUncollectOfOuterColumn() {
++    final String sql = "SELECT d.deptno,\n"
++        + "  (SELECT COUNT(*) FROM UNNEST(d.a) AS u(x)) AS c\n"
++        + "FROM (SELECT deptno, ARRAY[deptno, deptno * 2] AS a FROM dept) AS d";
++    // The Uncollect passes the outer column A through (as A1), so the
++    // sub-query can group by A, and join with the outer query on A.
++    final String planAfter = ""
++        + "LogicalProject(DEPTNO=[$0], C=[$3])\n"
++        + "  LogicalJoin(condition=[=($1, $2)], joinType=[left])\n"
++        + "    LogicalProject(DEPTNO=[$0], A=[ARRAY(CAST($0):INTEGER NOT NULL, *($0, 2))])\n"
++        + "      LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "    LogicalProject(A1=[$0], EXPR$0=[CASE(IS NOT NULL($2), $2, 0)])\n"
++        + "      LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])\n"
++        + "        LogicalAggregate(group=[{0}])\n"
++        + "          LogicalProject(A=[ARRAY(CAST($0):INTEGER NOT NULL, *($0, 2))])\n"
++        + "            LogicalTableScan(table=[[scott, DEPT]])\n"
++        + "        LogicalAggregate(group=[{0}], EXPR$0=[COUNT()])\n"
++        + "          LogicalProject(A1=[$0])\n"
++        + "            Uncollect(passthrough=[{1}], collectionFields=[{0}])\n"
++        + "              LogicalProject(A=[$1], A1=[$1])\n"
++        + "                LogicalJoin(condition=[true], joinType=[inner])\n"
++        + "                  LogicalValues(tuples=[[{ 0 }]])\n"
++        + "                  LogicalAggregate(group=[{0}])\n"
++        + "                    LogicalProject(A=[ARRAY(CAST($0):INTEGER NOT NULL, *($0, 2))])\n"
++        + "                      LogicalTableScan(table=[[scott, DEPT]])\n";
++    assertThat(decorrelateSql(sql), hasTree(planAfter));
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index c47016124..2d67e8c77 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -837,6 +837,23 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7969">[CALCITE-7969]
++   * Query with unnest of a column of the outer query cannot be
++   * decorrelated</a>.
++   * {@link CoreRules#CORRELATE_UNCOLLECT_MERGE} fires when one of the
++   * collections is a constant. The rule adds the constant to the left input as
++   * a new field. */
++  @Test void testCorrelateUncollectMergeConstantCollection() {
++    final String sql = "select t1.name, t2.a, t2.b\n"
++        + "from DEPT_NESTED_EXPANDED as t1,\n"
++        + "unnest(t1.admins, array[1, 2]) as t2(a, b)";
++    sql(sql)
++        .withPreRule(CoreRules.PROJECT_REMOVE)
++        .withRule(CoreRules.CORRELATE_UNCOLLECT_MERGE)
++        .check();
++  }
++
+   /** Tests that {@link CoreRules#CORRELATE_UNCOLLECT_MERGE} fires in
+    * PRESTO conformance, where each element stays a single ROW-typed column. The
+    * merged Uncollect inherits {@code expandStructFields=false}. */
+@@ -891,9 +908,10 @@ class RelOptRulesTest extends RelOptTestBase {
+   }
+ 
+   /** Tests that {@link CoreRules#CORRELATE_UNCOLLECT_MERGE} does not fire
+-   * when the Project between the Correlate and the Uncollect computes an
+-   * expression: the rule moves only field references above the merged
+-   * Uncollect. */
++   * when the Project between a LEFT Correlate and the Uncollect computes an
++   * expression. For an empty collection the Correlate gives NULL, but an
++   * expression over the NULL columns of the merged outer Uncollect can give a
++   * value (UPPER does not, but the rule does not check this). */
+   @Test void testCorrelateProjectUncollectMergeExpression() {
+     final String sql = "select *\n"
+         + "from DEPT_NESTED_EXPANDED as t1\n"
+@@ -904,6 +922,33 @@ class RelOptRulesTest extends RelOptTestBase {
+         .checkUnchanged();
+   }
+ 
++  /** As {@link #testCorrelateProjectUncollectMergeExpression()}, with an INNER
++   * Correlate. The merged Uncollect is not outer, so the rule fires, and the
++   * projection on top computes the expression. */
++  @Test void testCorrelateProjectUncollectMergeExpressionInner() {
++    final String sql = "select *\n"
++        + "from DEPT_NESTED_EXPANDED as t1,\n"
++        + "lateral (select upper(admin) as a\n"
++        + "  from unnest(t1.admins) as t2(admin)) as t3";
++    sql(sql)
++        .withRule(CoreRules.CORRELATE_UNCOLLECT_MERGE)
++        .check();
++  }
++
++  /** As {@link #testCorrelateProjectUncollectMergeExpressionInner()}, but the
++   * Project above the Uncollect reads the correlation variable. The rule does
++   * not fire: the merged plan would have no Correlate that defines the
++   * variable. */
++  @Test void testCorrelateProjectUncollectMergeCorrelatedExpression() {
++    final String sql = "select *\n"
++        + "from DEPT_NESTED_EXPANDED as t1,\n"
++        + "lateral (select t1.name as n, admin\n"
++        + "  from unnest(t1.admins) as t2(admin)) as t3";
++    sql(sql)
++        .withRule(CoreRules.CORRELATE_UNCOLLECT_MERGE)
++        .checkUnchanged();
++  }
++
+   /** Tests that {@link CoreRules#CORRELATE_UNCOLLECT_MERGE} merges nested
+    * Correlates. The merge of the inner Correlate gives an Uncollect with
+    * pass-through fields; a Project that renames its columns is between this
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index c40ae724e..3fc69f2eb 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -5713,6 +5713,19 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).withDynamicTable().ok();
+   }
+ 
++  /** As {@link #testDynamicSchemaUnnest()}, with the top-down general
++   * decorrelator. The collection has type ANY, so the decorrelator keeps the
++   * Correlate. */
++  @Test void testDynamicSchemaUnnestTopDownDecorrelate() {
++    final String sql = "select t1.c_nationkey, t3.fake_col3\n"
++        + "from SALES.CUSTOMER as t1,\n"
++        + "lateral (select t2 as fake_col3\n"
++        + "         from unnest(t1.fake_col) as t2) as t3";
++    sql(sql).withDynamicTable()
++        .withConfig(c -> c.withTopDownGeneralDecorrelationEnabled(true))
++        .ok();
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-7776">[CALCITE-7776]
+    * UNNEST WITH ORDINALITY over a column of type ANY has no ORDINALITY
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 69a834625..522509ae4 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -3311,6 +3311,25 @@ LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4]
+   LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], ADMIN=[$5])
+     Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{3}])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testCorrelateProjectUncollectMergeCorrelatedExpression">
++    <Resource name="sql">
++      <![CDATA[select *
++from DEPT_NESTED_EXPANDED as t1,
++lateral (select t1.name as n, admin
++  from unnest(t1.admins) as t2(admin)) as t3]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], N=[$5], ADMIN=[$6])
++  LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{1, 3}])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
++    LogicalProject(N=[$cor1.NAME], ADMIN=[$0])
++      Uncollect
++        LogicalProject(ADMINS=[$cor1.ADMINS])
++          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -3330,6 +3349,33 @@ LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4]
+       Uncollect
+         LogicalProject(ADMINS=[$cor0.ADMINS])
+           LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testCorrelateProjectUncollectMergeExpressionInner">
++    <Resource name="sql">
++      <![CDATA[select *
++from DEPT_NESTED_EXPANDED as t1,
++lateral (select upper(admin) as a
++  from unnest(t1.admins) as t2(admin)) as t3]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], A=[$5])
++  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{3}])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
++    LogicalProject(A=[UPPER($0)])
++      Uncollect
++        LogicalProject(ADMINS=[$cor0.ADMINS])
++          LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], A=[$5])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], A=[UPPER($5)])
++    Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{3}])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -3356,6 +3402,32 @@ LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4]
+   LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], ADMIN=[$5])
+     Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{3}], isOuter=[true])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testCorrelateUncollectMergeConstantCollection">
++    <Resource name="sql">
++      <![CDATA[select t1.name, t2.a, t2.b
++from DEPT_NESTED_EXPANDED as t1,
++unnest(t1.admins, array[1, 2]) as t2(a, b)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(NAME=[$1], A=[$5], B=[$6])
++  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{3}])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
++    Uncollect
++      LogicalProject(ADMINS=[$cor0.ADMINS], EXPR$1=[ARRAY(1, 2)])
++        LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(NAME=[$1], A=[$5], B=[$6])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], ADMINS0=[$6], EXPR$1=[$7])
++    Uncollect(passthrough=[{0, 1, 2, 3, 4, 5}], collectionFields=[{3, 5}])
++      LogicalProject(DEPTNO=[$0], NAME=[$1], EMPLOYEES=[$2], ADMINS=[$3], OFFICES=[$4], $f5=[ARRAY(1, 2)])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index d5b65779e..e5f9377f0 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -336,13 +336,9 @@ from dept_nested_expanded as d,
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(EMPNO=[$5], SKILLS=[$7], O=[$8])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(EMPNO=[$5.EMPNO], SKILLS=[$5.DETAIL.SKILLS], O=[$6])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], withOrdinality=[true], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(E=[$0.EMPNO], E1=[$0.ENAME], E2=[$0.DETAIL.SKILLS], O=[$1])
+-      Uncollect(withOrdinality=[true], expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -354,13 +350,9 @@ from dept_nested_expanded as d,
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], E=[ROW($5, $6, ROW($7))])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], E=[ROW($5.EMPNO, $5.ENAME, ROW($5.DETAIL.SKILLS))])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(EMPNO=[$0.EMPNO], ENAME=[$0.ENAME], SKILLS=[$0.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -381,13 +373,9 @@ LogicalProject(T=[$0])
+   <TestCase name="testAliasUnnestArrayPlanWithDoubleColumn">
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], E=[$5], EMPNO=[$6])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2, 3}])
++LogicalProject(DEPTNO=[$0], E=[$6], EMPNO=[$5.EMPNO])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2, 3}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(E=[$0], EMPNO=[$1.EMPNO], ENAME=[$1.ENAME], SKILLS=[$1.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(ADMINS=[$cor0.ADMINS], EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+     <Resource name="sql">
+@@ -399,13 +387,9 @@ from dept_nested_expanded as d CROSS JOIN
+   <TestCase name="testAliasUnnestArrayPlanWithDoubleColumnBigQuery">
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], E=[$5], EMPNO=[$6])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2, 3}])
++LogicalProject(DEPTNO=[$0], E=[$6], EMPNO=[$5.EMPNO])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2, 3}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(E=[$0], EMPNO=[$1.EMPNO], ENAME=[$1.ENAME], SKILLS=[$1.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(ADMINS=[$cor0.ADMINS], EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+     <Resource name="sql">
+@@ -417,13 +401,9 @@ from dept_nested_expanded as d CROSS JOIN
+   <TestCase name="testAliasUnnestArrayPlanWithSingleColumn">
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], EMPNO=[$5])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], EMPNO=[$5.EMPNO])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(EMPNO=[$0.EMPNO], ENAME=[$0.ENAME], SKILLS=[$0.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+     <Resource name="sql">
+@@ -435,13 +415,9 @@ from dept_nested_expanded as d,
+   <TestCase name="testAliasUnnestArrayPlanWithSingleColumnBigQuery">
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], EMPNO=[$5])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], EMPNO=[$5.EMPNO])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(EMPNO=[$0.EMPNO], ENAME=[$0.ENAME], SKILLS=[$0.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+     <Resource name="sql">
+@@ -458,13 +434,9 @@ from dept_nested_expanded as d,
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], EMPNO=[$5])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], EMPNO=[$5.EMPNO])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(EMPNO=[$0.EMPNO], ENAME=[$0.ENAME], SKILLS=[$0.DETAIL.SKILLS])
+-      Uncollect(expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -476,13 +448,9 @@ from dept_nested_expanded as d,
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], E=[ROW($5, $6, ROW($7))], O=[$8])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], E=[ROW($5.EMPNO, $5.ENAME, ROW($5.DETAIL.SKILLS))], O=[$6])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}], withOrdinality=[true], expandStructFields=[false])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(E=[$0.EMPNO], E1=[$0.ENAME], E2=[$0.DETAIL.SKILLS], O=[$1])
+-      Uncollect(withOrdinality=[true], expandStructFields=[false])
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -2465,6 +2433,24 @@ LogicalProject(C_NATIONKEY=[$1], FAKE_COL3=[$2])
+       Uncollect
+         LogicalProject(FAKE_COL=[$cor0.FAKE_COL])
+           LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testDynamicSchemaUnnestTopDownDecorrelate">
++    <Resource name="sql">
++      <![CDATA[select t1.c_nationkey, t3.fake_col3
++from SALES.CUSTOMER as t1,
++lateral (select t2 as fake_col3
++         from unnest(t1.fake_col) as t2) as t3]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(C_NATIONKEY=[$1], FAKE_COL3=[$2])
++  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++    LogicalTableScan(table=[[CATALOG, SALES, CUSTOMER]])
++    Uncollect
++      LogicalProject(FAKE_COL=[$cor0.FAKE_COL])
++        LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -11038,16 +11024,19 @@ from dept_nested as d outer apply
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], EMPNO_AVG=[$7])
+-  LogicalProject(DEPTNO=[$0], NAME=[$1], TYPE=[$2], DESC=[$3], A=[$4], B=[$5], EMPLOYEES=[$6], EMPNO_AVG=[$7])
+-    LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{6}])
+-      LogicalProject(DEPTNO=[$0], NAME=[$1], TYPE=[$2.TYPE], DESC=[$2.DESC], A=[$2.OTHERS.A], B=[$2.OTHERS.B], EMPLOYEES=[$3])
+-        LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
+-      LogicalAggregate(group=[{}], EMPNO_AVG=[AVG($0)])
+-        LogicalProject(EMPNO=[$0])
+-          Uncollect
+-            LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
++LogicalProject(DEPTNO=[$0], EMPNO_AVG=[$8])
++  LogicalJoin(condition=[=($6, $7)], joinType=[left])
++    LogicalProject(DEPTNO=[$0], NAME=[$1], TYPE=[$2.TYPE], DESC=[$2.DESC], A=[$2.OTHERS.A], B=[$2.OTHERS.B], EMPLOYEES=[$3])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
++    LogicalAggregate(group=[{0}], EMPNO_AVG=[AVG($1)])
++      LogicalProject(EMPLOYEES1=[$0], EMPNO=[$1])
++        Uncollect(passthrough=[{1}], collectionFields=[{0}])
++          LogicalProject(EMPLOYEES=[$1], EMPLOYEES1=[$1])
++            LogicalJoin(condition=[true], joinType=[inner])
+               LogicalValues(tuples=[[{ 0 }]])
++              LogicalAggregate(group=[{0}])
++                LogicalProject(EMPLOYEES=[$3])
++                  LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -11093,13 +11082,9 @@ from dept_nested as d,
+     <Resource name="plan">
+       <![CDATA[
+ LogicalProject(DEPTNO=[$0], EMPNO=[$7])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{6}])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4, 5, 6}], collectionFields=[{6}])
+     LogicalProject(DEPTNO=[$0], NAME=[$1], TYPE=[$2.TYPE], DESC=[$2.DESC], A=[$2.OTHERS.A], B=[$2.OTHERS.B], EMPLOYEES=[$3])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
+-    LogicalProject(EMPNO=[$0], ENAME=[$1], SKILLS=[$2.SKILLS])
+-      Uncollect
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -11112,13 +11097,9 @@ from dept_nested as d,
+     <Resource name="plan">
+       <![CDATA[
+ LogicalProject(DEPTNO=[$0], EMPNO=[$7])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{6}])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4, 5, 6}], collectionFields=[{6}])
+     LogicalProject(DEPTNO=[$0], NAME=[$1], TYPE=[$2.TYPE], DESC=[$2.DESC], A=[$2.OTHERS.A], B=[$2.OTHERS.B], EMPLOYEES=[$3])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
+-    LogicalProject(EMPNO=[$0], Y=[$1], Z=[$2.SKILLS])
+-      Uncollect
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -11130,13 +11111,9 @@ from dept_nested_expanded as d,
+     </Resource>
+     <Resource name="plan">
+       <![CDATA[
+-LogicalProject(DEPTNO=[$0], EMPNO=[$5], ENAME=[$6], DETAIL=[ROW($7)])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++LogicalProject(DEPTNO=[$0], EMPNO=[$5], ENAME=[$6], DETAIL=[ROW($7.SKILLS)])
++  Uncollect(passthrough=[{0, 1, 2, 3, 4}], collectionFields=[{2}])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED_EXPANDED]])
+-    LogicalProject(EMPNO=[$0], ENAME=[$1], SKILLS=[$2.SKILLS])
+-      Uncollect
+-        LogicalProject(EMPLOYEES=[$cor0.EMPLOYEES])
+-          LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/new-decorr.iq b/core/src/test/resources/sql/new-decorr.iq
+index 4a6caf614..30711b28c 100644
+--- a/core/src/test/resources/sql/new-decorr.iq
++++ b/core/src/test/resources/sql/new-decorr.iq
+@@ -211,12 +211,46 @@ SELECT TRUE IN (SELECT b FROM UNNEST(a) AS x1(b)) AS test FROM tb;
+ 
+ !if (use_new_decorr) {
+ EnumerableCalc(expr#0..1=[{inputs}], TEST=[$t1])
+-  EnumerableConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{0}], condition=[$1])
++  EnumerableHashJoin(condition=[AND(IS NOT DISTINCT FROM($0, $2), $1)], joinType=[left_mark])
+     EnumerableCollect(field=[x])
+       EnumerableValues(tuples=[[{ true }, { null }]])
++    EnumerableCalc(expr#0..1=[{inputs}], A=[$t1], A0=[$t0])
++      EnumerableUncollect(passthrough=[{1}], collectionFields=[{0}])
++        EnumerableCalc(expr#0=[{inputs}], A=[$t0], A0=[$t0])
++          EnumerableAggregate(group=[{0}])
++            EnumerableCollect(field=[x])
++              EnumerableValues(tuples=[[{ true }, { null }]])
++!plan
++!}
++
++# As above, with an ARRAY sub-query in the IN sub-query. The new decorrelator
++# does not decorrelate the Collect of the ARRAY sub-query, so the plan keeps an
++# EnumerableConditionalCorrelate.
++# Result validated with PostgreSQL 14 and DuckDB 2.0.
++SELECT d.deptno,
++  10 IN (SELECT x FROM UNNEST(ARRAY(SELECT e.deptno FROM emp e WHERE e.deptno = d.deptno)) AS u(x)) AS test
++FROM dept d;
+++--------+-------+
++| DEPTNO | TEST  |
+++--------+-------+
++|     10 | true  |
++|     20 | false |
++|     30 | false |
++|     40 | false |
+++--------+-------+
++(4 rows)
++
++!ok
++
++!if (use_new_decorr) {
++EnumerableConditionalCorrelate(correlation=[$cor0], joinType=[left_mark], requiredColumns=[{0}], condition=[=(10, $1)])
++  EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++    EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableCalc(expr#0=[{inputs}], expr#1=[CAST($t0):INTEGER], X=[$t1])
+     EnumerableUncollect
+-      EnumerableCalc(expr#0=[{inputs}], expr#1=[$cor0], expr#2=[$t1.A], A=[$t2])
+-        EnumerableValues(tuples=[[{ 0 }]])
++      EnumerableCollect(field=[x])
++        EnumerableCalc(expr#0..7=[{inputs}], expr#8=[$cor0], expr#9=[$t8.DEPTNO], expr#10=[=($t7, $t9)], DEPTNO=[$t7], $condition=[$t10])
++          EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ !}
+ 
+diff --git a/core/src/test/resources/sql/unnest.iq b/core/src/test/resources/sql/unnest.iq
+index 1697a5c37..cb47a5482 100644
+--- a/core/src/test/resources/sql/unnest.iq
++++ b/core/src/test/resources/sql/unnest.iq
+@@ -1712,4 +1712,201 @@ from "hr"."depts" as d, unnest(d."employees") as e;
+ 
+ !ok
+ 
++!use scott
++
++# [CALCITE-7969] Query with unnest of a column of the outer query cannot be decorrelated
++# Both decorrelators remove the Correlate: the Uncollect passes the outer
++# column A through, and the sub-query joins with the outer query on A.
++# Result validated with PostgreSQL 14 and DuckDB 2.0.
++SELECT d.deptno,
++  (SELECT COUNT(*) FROM UNNEST(d.a) AS u(x)) AS c
++FROM (SELECT deptno,
++        CASE WHEN deptno = 40 THEN NULL ELSE ARRAY[deptno, deptno * 2] END AS a
++      FROM dept) AS d;
+++--------+---+
++| DEPTNO | C |
+++--------+---+
++|     10 | 2 |
++|     20 | 2 |
++|     30 | 2 |
++|     40 | 0 |
+++--------+---+
++(4 rows)
++
++!ok
++!if (use_old_decorr) {
++EnumerableCalc(expr#0..3=[{inputs}], expr#4=[IS NULL($t3)], expr#5=[0:BIGINT], expr#6=[CASE($t4, $t5, $t3)], DEPTNO=[$t0], C=[$t6])
++  EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($1, $2)], joinType=[left])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], DEPTNO=[$t0], A=[$t10])
++      EnumerableTableScan(table=[[scott, DEPT]])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[IS NOT NULL($t2)], expr#4=[0], expr#5=[CASE($t3, $t2, $t4)], A1=[$t0], EXPR$0=[$t5])
++      EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])
++        EnumerableAggregate(group=[{0}])
++          EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], A=[$t10])
++            EnumerableTableScan(table=[[scott, DEPT]])
++        EnumerableAggregate(group=[{0}], EXPR$0=[COUNT()])
++          EnumerableUncollect(passthrough=[{1}], collectionFields=[{0}])
++            EnumerableCalc(expr#0=[{inputs}], A=[$t0], A1=[$t0])
++              EnumerableAggregate(group=[{0}])
++                EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], A=[$t10])
++                  EnumerableTableScan(table=[[scott, DEPT]])
++!plan
++!}
++!if (use_new_decorr) {
++EnumerableCalc(expr#0..3=[{inputs}], DEPTNO=[$t0], C=[$t3])
++  EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($1, $2)], joinType=[left])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], DEPTNO=[$t0], A=[$t10])
++      EnumerableTableScan(table=[[scott, DEPT]])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[IS NOT NULL($t2)], expr#4=[0], expr#5=[CASE($t3, $t2, $t4)], A=[$t0], $f2=[$t5])
++      EnumerableHashJoin(condition=[IS NOT DISTINCT FROM($0, $1)], joinType=[left])
++        EnumerableAggregate(group=[{0}])
++          EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], A=[$t10])
++            EnumerableTableScan(table=[[scott, DEPT]])
++        EnumerableAggregate(group=[{0}], EXPR$0=[COUNT()])
++          EnumerableUncollect(passthrough=[{1}], collectionFields=[{0}])
++            EnumerableCalc(expr#0=[{inputs}], A=[$t0], A0=[$t0])
++              EnumerableAggregate(group=[{0}])
++                EnumerableCalc(expr#0..2=[{inputs}], expr#3=[CAST($t0):INTEGER NOT NULL], expr#4=[40], expr#5=[=($t3, $t4)], expr#6=[null:INTEGER NOT NULL ARRAY], expr#7=[2], expr#8=[*($t0, $t7)], expr#9=[ARRAY($t3, $t8)], expr#10=[CASE($t5, $t6, $t9)], A=[$t10])
++                  EnumerableTableScan(table=[[scott, DEPT]])
++!plan
++!}
++
++# The sub-query joins the unnested values with a table.
++# Result validated with PostgreSQL 14 and DuckDB 2.0.
++SELECT d.deptno,
++  (SELECT COUNT(*) FROM UNNEST(d.a) AS u(x) JOIN dept e ON e.deptno = u.x) AS m
++FROM (SELECT deptno,
++        CASE WHEN deptno = 40 THEN NULL ELSE ARRAY[deptno, deptno * 2] END AS a
++      FROM dept) AS d;
+++--------+---+
++| DEPTNO | M |
+++--------+---+
++|     10 | 2 |
++|     20 | 2 |
++|     30 | 1 |
++|     40 | 0 |
+++--------+---+
++(4 rows)
++
++!ok
++
++# WITH ORDINALITY; the sub-query also uses the outer column DEPTNO.
++# Result validated with PostgreSQL 14 and DuckDB 2.0.
++SELECT d.deptno,
++  (SELECT SUM(o) FROM UNNEST(d.a) WITH ORDINALITY AS u(x, o)
++   WHERE x > d.deptno) AS s
++FROM (SELECT deptno,
++        CASE WHEN deptno = 40 THEN NULL ELSE ARRAY[deptno * 3, deptno, deptno * 2] END AS a
++      FROM dept) AS d;
+++--------+---+
++| DEPTNO | S |
+++--------+---+
++|     10 | 4 |
++|     20 | 4 |
++|     30 | 4 |
++|     40 |   |
+++--------+---+
++(4 rows)
++
++!ok
++
++# Two arrays of different lengths.
++# Result validated with PostgreSQL 14; DuckDB 2.0 rejects UNNEST of two arrays.
++SELECT d.deptno,
++  (SELECT COUNT(*) FROM UNNEST(d.a, d.b) AS u(x, y)) AS c
++FROM (SELECT deptno,
++        CASE WHEN deptno = 40 THEN NULL ELSE ARRAY[deptno, deptno * 2] END AS a,
++        CASE WHEN deptno = 10 THEN ARRAY[1, 2, 3] ELSE ARRAY[1] END AS b
++      FROM dept) AS d;
+++--------+---+
++| DEPTNO | C |
+++--------+---+
++|     10 | 3 |
++|     20 | 2 |
++|     30 | 2 |
++|     40 | 1 |
+++--------+---+
++(4 rows)
++
++!ok
++
++# LEFT JOIN UNNEST of a column of a LATERAL input that uses the outer query.
++# Both decorrelators first merge the inner Correlate into an Uncollect with
++# pass-through fields and isOuter.
++# Result validated with PostgreSQL 14 and DuckDB 2.0.
++SELECT d.deptno,
++  (SELECT COUNT(*)
++   FROM (SELECT e.empno,
++           CASE WHEN e.comm IS NULL THEN NULL ELSE ARRAY[e.empno, e.empno + 1] END AS arr
++         FROM emp e WHERE e.deptno = d.deptno) AS t
++   LEFT JOIN UNNEST(t.arr) AS u(x) ON TRUE) AS c
++FROM dept d;
+++--------+----+
++| DEPTNO | C  |
+++--------+----+
++|     10 |  3 |
++|     20 |  5 |
++|     30 | 10 |
++|     40 |  0 |
+++--------+----+
++(4 rows)
++
++!ok
++
++!use hr-presto
++
++# Item aliases (PRESTO conformance) and WITH ORDINALITY.
++# Result validated with PostgreSQL 14 and DuckDB 2.0, with an INTEGER array
++# of the same length in place of each array of employees.
++SELECT d."deptno",
++  (SELECT SUM(o) FROM UNNEST(d."employees") WITH ORDINALITY AS e("emp", o)) AS "s"
++FROM "hr"."depts" AS d;
+++--------+---+
++| deptno | s |
+++--------+---+
++|     10 | 3 |
++|     30 |   |
++|     40 | 1 |
+++--------+---+
++(3 rows)
++
++!ok
++
++# The sub-query reads a field of each unnested struct. In the decorrelated
++# plan the struct moves to a different column, so the field access must
++# move with it.
++# Result validated with DuckDB 2.0.
++SELECT d."name",
++  (SELECT MAX(e."emp"."empid") FROM UNNEST(d."employees") AS e("emp")) AS "m"
++FROM "hr"."depts" AS d;
+++-----------+-----+
++| name      | m   |
+++-----------+-----+
++| HR        | 200 |
++| Marketing |     |
++| Sales     | 150 |
+++-----------+-----+
++(3 rows)
++
++!ok
++
++# As above, with the field access in a WHERE clause.
++# Result validated with DuckDB 2.0.
++SELECT d."name",
++  (SELECT COUNT(*) FROM UNNEST(d."employees") AS e("emp")
++   WHERE e."emp"."salary" > 8000) AS "c"
++FROM "hr"."depts" AS d;
+++-----------+---+
++| name      | c |
+++-----------+---+
++| HR        | 0 |
++| Marketing | 0 |
++| Sales     | 1 |
+++-----------+---+
++(3 rows)
++
++!ok
++
++!use scott
++
+ # End unnest.iq

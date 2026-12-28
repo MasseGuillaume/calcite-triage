@@ -1,0 +1,285 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
+index 445ebdbe9..f6e6d97ce 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/TopDownGeneralDecorrelator.java
+@@ -317,13 +317,19 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+     }
+ 
+     final Correlate correlate = (Correlate) rel;
++    // For an inner Correlate whose left input does not reference the outer domain,
++    // only the right input needs to carry that domain.
++    final boolean omitLeftDomain = hasParent && correlate.getJoinType() == JoinRelType.INNER
++        && !requireNonNull(hasCorrelatedExpressions.get(correlate.getLeft()));
+     final RelNode newLeft;
+     if (hasParent) {
+       // if the current decorrelator has a parent, it means that the Correlate must have
+       // correlation from above.
+       assert hasCorrelatedExpressions.containsKey(correlate)
+           && hasCorrelatedExpressions.get(correlate);
+-      newLeft = unnest(correlate.getLeft(), allowEmptyOutputFromRewrite);
++      newLeft = omitLeftDomain
++          ? decorrelateQuery(correlate.getLeft(), builder)
++          : unnest(correlate.getLeft(), allowEmptyOutputFromRewrite);
+     } else {
+       // otherwise, start a new decorrelation for the left side.
+       newLeft = decorrelateQuery(correlate.getLeft(), builder);
+@@ -346,7 +352,24 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+       corDefOutputs.putAll(leftInfo.corDefOutputs);
+     }
+     leftInfo = new UnnestedQuery(correlate.getLeft(), newLeft, corDefOutputs, oldToNewOutputs);
+-    dedupFreeVarsNode = DedupFreeVarsNode.create(newLeft, leftInfo, corDefs, builder);
++    if (omitLeftDomain) {
++      // Include the outer domain when constructing the domain for the right input,
++      // even though the left input of the resulting join does not carry it.
++      RelNode domainInput = builder.push(newLeft).push(dedupFreeVarsNode.r)
++          .join(JoinRelType.INNER).build();
++      int offset = newLeft.getRowType().getFieldCount();
++      for (CorDef corDef : corDefs) {
++        if (!corDefOutputs.containsKey(corDef)) {
++          corDefOutputs.put(corDef, offset++);
++        }
++      }
++      UnnestedQuery domainInfo =
++          new UnnestedQuery(correlate.getLeft(), domainInput, corDefOutputs, oldToNewOutputs);
++      dedupFreeVarsNode = DedupFreeVarsNode.create(domainInput, domainInfo, corDefs, builder);
++      mapRelToUnnestedQuery.put(correlate.getLeft(), leftInfo);
++    } else {
++      dedupFreeVarsNode = DedupFreeVarsNode.create(newLeft, leftInfo, corDefs, builder);
++    }
+ 
+     // decorrelate right side
+     detectCorrelatedExpressions(correlate.getRight());
+@@ -374,7 +397,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+     builder.push(newLeft).push(newRight);
+     RexNode unnestedJoinCondition =
+         UnnestedQuery.createUnnestedJoinCondition(correlate.getCondition(), leftInfo, rightInfo,
+-            true, builder, corDefs);
++            true, builder, leftInfo.corDefOutputs.navigableKeySet());
+     RelNode unnestedRel = builder.join(correlate.getJoinType(), unnestedJoinCondition).build();
+ 
+     if (!hasParent) {
+@@ -1138,15 +1161,15 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+         unnestedJoinNode = builder.project(projects).build();
+         break;
+       case INNER:
+-        // when inner join, we can use either side that contains D for mapping.
+-        if (!leftUnnestedQuery.corDefOutputs.isEmpty()) {
+-          corDefOutputs.putAll(leftUnnestedQuery.corDefOutputs);
+-        } else if (!rightUnnestedQuery.corDefOutputs.isEmpty()) {
+-          rightUnnestedQuery.corDefOutputs.forEach((corDef, index) ->
+-              corDefOutputs.put(corDef, index + newLeftFieldCount));
+-        } else {
+-          throw new IllegalArgumentException("The UnnestInfo for both sides of Join/Correlate that "
+-              + "has correlation should not all be empty.");
++        // Each free variable can come from either side. A nested inner Correlate
++        // may carry outer variables only on the right.
++        for (CorDef corDef : corDefs) {
++          Integer index = leftUnnestedQuery.corDefOutputs.get(corDef);
++          if (index == null) {
++            int rightIndex = requireNonNull(rightUnnestedQuery.corDefOutputs.get(corDef));
++            index = rightIndex + newLeftFieldCount;
++          }
++          corDefOutputs.put(corDef, index);
+         }
+         break;
+       default:
+@@ -1163,7 +1186,7 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+      * @param rightInfo                 UnnestedQuery of the right side
+      * @param needNaturalJoinCondition  whether need to add the natural join condition for domain D
+      * @param builder                   RelBuilder
+-     * @param corDefs                   the CorDef in the current decorrelator context
++     * @param corDefs                   free variables to equate between the two inputs
+      * @return the new join condition
+      */
+     private static RexNode createUnnestedJoinCondition(
+@@ -1185,12 +1208,10 @@ public class TopDownGeneralDecorrelator implements ReflectiveVisitor {
+               requireNonNull(newIndex, "newIndex") + newLeftFieldCount));
+ 
+       TreeMap<CorDef, Integer> temporaryCorDefOutputs = new TreeMap<>();
+-      if (!leftInfo.corDefOutputs.isEmpty()) {
+-        temporaryCorDefOutputs.putAll(leftInfo.corDefOutputs);
+-      } else if (!rightInfo.corDefOutputs.isEmpty()) {
+-        rightInfo.corDefOutputs.forEach((corDef, index) ->
+-            temporaryCorDefOutputs.put(corDef, index + newLeftFieldCount));
+-      } else {
++      rightInfo.corDefOutputs.forEach((corDef, index) ->
++          temporaryCorDefOutputs.put(corDef, index + newLeftFieldCount));
++      temporaryCorDefOutputs.putAll(leftInfo.corDefOutputs);
++      if (temporaryCorDefOutputs.isEmpty()) {
+         throw new IllegalArgumentException("The UnnestInfo for both sides of Join/Correlate that "
+             + "has correlation should not all be empty.");
+       }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 307a4fc4e..5afa491ec 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -13024,6 +13024,26 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  /** Test case for <a href="https://issues.apache.org/jira/browse/CALCITE-7928">
++   * [CALCITE-7928] Excessive planning time for nested lateral joins with the
++   * top-down decorrelator</a>. */
++  @Test void testTopDownGeneralDecorrelateForNestedLateralJoin() {
++    final String sql = "with dept (deptno, dname) as (\n"
++        + "  values (10, 'ACCOUNTING'), (20, 'RESEARCH')),\n"
++        + "emp (empno, deptno, ename) as (\n"
++        + "  values (7369, 20, 'SMITH'), (7782, 10, 'CLARK'), (7499, 30, 'ALLEN'))\n"
++        + "select * from dept, (values 'A', 'M') as v (v)\n"
++        + "cross join lateral (select * from emp\n"
++        + "  where emp.deptno = dept.deptno\n"
++        + "  and position(v.v in emp.ename) > 0) as emp";
++
++    sql(sql)
++        .withRule(CoreRules.PROJECT_MERGE, CoreRules.PROJECT_REMOVE)
++        .withLateDecorrelate(true)
++        .withTopDownGeneralDecorrelate(true)
++        .check();
++  }
++
+   @Test void testTopDownGeneralDecorrelateForTwoLevelCorrelate() {
+     final String sql = "select empno from emp where "
+         + "exists(select * from emp_b where emp.ename = emp_b.ename and "
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 58fc9d5b9..a4a59d735 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -21701,6 +21701,56 @@ LogicalProject(JOB=[$0], PROFITMARGIN=[$2], count=[$1])
+       LogicalAggregate(group=[{2}], agg#0=[SUM($0)], agg#1=[SUM($1)])
+         LogicalProject(SAL=[$5], COMM=[$6], JOB=[$2])
+           LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTopDownGeneralDecorrelateForNestedLateralJoin">
++    <Resource name="sql">
++      <![CDATA[with dept (deptno, dname) as (
++  values (10, 'ACCOUNTING'), (20, 'RESEARCH')),
++emp (empno, deptno, ename) as (
++  values (7369, 20, 'SMITH'), (7782, 10, 'CLARK'), (7499, 30, 'ALLEN'))
++select * from dept, (values 'A', 'M') as v (v)
++cross join lateral (select * from emp
++  where emp.deptno = dept.deptno
++  and position(v.v in emp.ename) > 0) as emp]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], DNAME=[$1], V=[$2], EMPNO=[$3], DEPTNO0=[$4], ENAME=[$5])
++  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++    LogicalValues(tuples=[[{ 10, 'ACCOUNTING' }, { 20, 'RESEARCH  ' }]])
++    LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])
++      LogicalValues(tuples=[[{ 'A' }, { 'M' }]])
++      LogicalProject(EMPNO=[$0], DEPTNO=[$1], ENAME=[$2])
++        LogicalFilter(condition=[AND(=($1, $cor0.DEPTNO), >(POSITION($cor1.V, $2), 0))])
++          LogicalValues(tuples=[[{ 7369, 20, 'SMITH' }, { 7782, 10, 'CLARK' }, { 7499, 30, 'ALLEN' }]])
++]]>
++    </Resource>
++    <Resource name="planMid">
++      <![CDATA[
++LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++  LogicalValues(tuples=[[{ 10, 'ACCOUNTING' }, { 20, 'RESEARCH  ' }]])
++  LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])
++    LogicalValues(tuples=[[{ 'A' }, { 'M' }]])
++    LogicalFilter(condition=[AND(=($1, $cor0.DEPTNO), >(POSITION($cor1.V, $2), 0))])
++      LogicalValues(tuples=[[{ 7369, 20, 'SMITH' }, { 7782, 10, 'CLARK' }, { 7499, 30, 'ALLEN' }]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(EXPR$0=[$0], EXPR$1=[$1], V=[$2], EXPR$00=[$3], EXPR$10=[$4], EXPR$2=[$5])
++  LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $6)], joinType=[inner])
++    LogicalValues(tuples=[[{ 10, 'ACCOUNTING' }, { 20, 'RESEARCH  ' }]])
++    LogicalJoin(condition=[IS NOT DISTINCT FROM($0, $5)], joinType=[inner])
++      LogicalValues(tuples=[[{ 'A' }, { 'M' }]])
++      LogicalJoin(condition=[AND(=($1, $3), >(POSITION($4, $2), 0))], joinType=[inner])
++        LogicalValues(tuples=[[{ 7369, 20, 'SMITH' }, { 7782, 10, 'CLARK' }, { 7499, 30, 'ALLEN' }]])
++        LogicalProject(EXPR$0=[$1], V=[$0])
++          LogicalJoin(condition=[true], joinType=[inner])
++            LogicalValues(tuples=[[{ 'A' }, { 'M' }]])
++            LogicalProject(EXPR$0=[$0])
++              LogicalValues(tuples=[[{ 10, 'ACCOUNTING' }, { 20, 'RESEARCH  ' }]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/lateral.iq b/core/src/test/resources/sql/lateral.iq
+index d2f37adcc..8e4db3ecb 100644
+--- a/core/src/test/resources/sql/lateral.iq
++++ b/core/src/test/resources/sql/lateral.iq
+@@ -178,9 +178,6 @@ from dept,
+ # [CALCITE-7911] FROM a, b JOIN c is parsed incorrectly
+ # LATERAL on the right of a join sees the item on the left of the join (v)
+ # and the item before the ',' (dept). Same result on PostgreSQL 14.
+-# Note: this test can lead to CI timeout with the new decorrelator,
+-# so it is only enabled with the old one; to be investigated in CALCITE-7928.
+-!if (use_old_decorr) {
+ with dept (deptno, dname)
+     as (values (10, 'ACCOUNTING'), (20,'RESEARCH')),
+   emp (empno, deptno, ename)
+@@ -200,7 +197,6 @@ from dept,
+ (2 rows)
+ 
+ !ok
+-!}
+ 
+ # As above, with LEFT JOIN; a row of v that has no match in emp still appears
+ # once for each dept, with a null ENAME. Same result on PostgreSQL 14.
+@@ -275,6 +271,59 @@ from dept,
+ 
+ !ok
+ 
++# [CALCITE-7928] A nested inner LATERAL join need only carry the outer
++# correlation domain on its right. Preserve duplicates and NULL domain values.
++with dept (deptno) as (values (10), (10), (20), (cast(null as integer))),
++  emp (deptno, ename)
++    as (values (10, 'CLARK'), (20, 'SMITH'), (cast(null as integer), 'ADAMS'))
++select dept.deptno, v.v, emp.ename
++from dept,
++  (values ('A'), ('A'), ('M'), ('Z'), (cast(null as char(1)))) as v (v)
++  cross join lateral (select * from emp
++    where emp.deptno is not distinct from dept.deptno
++    and position(v.v in emp.ename) > 0) as emp
++order by dept.deptno, v.v, emp.ename;
+++--------+---+-------+
++| DEPTNO | V | ENAME |
+++--------+---+-------+
++|     10 | A | CLARK |
++|     10 | A | CLARK |
++|     10 | A | CLARK |
++|     10 | A | CLARK |
++|     20 | M | SMITH |
++|        | A | ADAMS |
++|        | A | ADAMS |
++|        | M | ADAMS |
+++--------+---+-------+
++(8 rows)
++
++!ok
++
++# As above, but equality predicates allow the right input to derive both
++# correlation keys directly from emp, without joining the domain.
++with dept (deptno) as (values (10), (cast(null as integer))),
++  emp (deptno, empno) as (values (10, 1), (10, cast(null as integer)),
++    (cast(null as integer), 1), (cast(null as integer), cast(null as integer)),
++    (20, 1), (10, 3))
++select dept.deptno, v.v, emp.deptno as emp_deptno, emp.empno
++from dept,
++  (values (1), (cast(null as integer))) as v (v)
++  cross join lateral (select * from emp
++    where emp.deptno is not distinct from dept.deptno
++    and emp.empno is not distinct from v.v) as emp
++order by dept.deptno, v.v;
+++--------+---+------------+-------+
++| DEPTNO | V | EMP_DEPTNO | EMPNO |
+++--------+---+------------+-------+
++|     10 | 1 |         10 |     1 |
++|     10 |   |         10 |       |
++|        | 1 |            |     1 |
++|        |   |            |       |
+++--------+---+------------+-------+
++(4 rows)
++
++!ok
++
+ # UNNEST applied to VALUES
+ with t (x, ys)
+   as (values (1, array [2,3]), (4, array [5]))

@@ -1,0 +1,175 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 80d554169..7c758c738 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -110,6 +110,7 @@ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CONCAT;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.COS;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.COT;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.COUNT;
++import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CUME_DIST;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CURRENT_CATALOG;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CURRENT_DATE;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CURRENT_PATH;
+@@ -183,6 +184,7 @@ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NTH_VALUE;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NTILE;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.OR;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.OVERLAY;
++import static org.apache.calcite.sql.fun.SqlStdOperatorTable.PERCENT_RANK;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.PI;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.PLUS;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.POSITION;
+@@ -457,6 +459,8 @@ public class RexImpTable {
+     aggMap.put(GROUPING_ID, grouping);
+     winAggMap.put(RANK, constructorSupplier(RankImplementor.class));
+     winAggMap.put(DENSE_RANK, constructorSupplier(DenseRankImplementor.class));
++    winAggMap.put(CUME_DIST, constructorSupplier(CumeDistImplementor.class));
++    winAggMap.put(PERCENT_RANK, constructorSupplier(PercentRankImplementor.class));
+     winAggMap.put(ROW_NUMBER, constructorSupplier(RowNumberImplementor.class));
+     winAggMap.put(FIRST_VALUE,
+         constructorSupplier(FirstValueImplementor.class));
+@@ -1473,6 +1477,47 @@ public class RexImpTable {
+     }
+   }
+ 
++  /** Implementor for the {@code PERCENT_RANK} windowed aggregate function. */
++  static class PercentRankImplementor extends StrictWinAggImplementor {
++    @Override protected void implementNotNullAdd(WinAggContext info,
++        WinAggAddContext add) {
++      Expression acc = add.accumulator().get(0);
++      Expression partitionRowCount =
++          Expressions.subtract(add.getPartitionRowCount(), Expressions.constant(1));
++      Expression zero = Expressions.constant(0);
++      add.currentBlock().add(
++          Expressions.ifThenElse(
++              Expressions.lessThanOrEqual(partitionRowCount, zero),
++              Expressions.statement(
++                  Expressions.assign(acc, zero)
++              ),
++              Expressions.statement(
++                  Expressions.assign(acc,
++                      Expressions.divide(
++                          Expressions.multiply(Expressions.constant(1.0), add.index()),
++                          partitionRowCount)))));
++      add.exitBlock();
++    }
++  }
++
++  /** Implementor for the {@code CUME_DIST} windowed aggregate function. */
++  static class CumeDistImplementor extends StrictWinAggImplementor {
++    @Override protected void implementNotNullAdd(WinAggContext info,
++        WinAggAddContext add) {
++      Expression acc = add.accumulator().get(0);
++      Expression partitionRowCount = add.getPartitionRowCount();
++      add.currentBlock().add(
++          Expressions.statement(
++              Expressions.assign(acc,
++                  Expressions.divide(
++                      Expressions.multiply(
++                          Expressions.constant(1.0),
++                          Expressions.add(add.endIndex(), Expressions.constant(1))),
++                          partitionRowCount))));
++      add.exitBlock();
++    }
++  }
++
+   /** Implementor for the {@code FIRST_VALUE} and {@code LAST_VALUE}
+    * windowed aggregate functions. */
+   static class FirstLastValueImplementor implements WinAggImplementor {
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/StrictWinAggImplementor.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/StrictWinAggImplementor.java
+index f2b079016..c97a891c3 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/StrictWinAggImplementor.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/StrictWinAggImplementor.java
+@@ -23,7 +23,9 @@ import java.util.List;
+ 
+ /**
+  * The base implementation of strict window aggregate function.
++ * @see org.apache.calcite.adapter.enumerable.RexImpTable.CumeDistImplementor
+  * @see org.apache.calcite.adapter.enumerable.RexImpTable.FirstLastValueImplementor
++ * @see org.apache.calcite.adapter.enumerable.RexImpTable.PercentRankImplementor
+  * @see org.apache.calcite.adapter.enumerable.RexImpTable.RankImplementor
+  * @see org.apache.calcite.adapter.enumerable.RexImpTable.RowNumberImplementor
+  */
+diff --git a/core/src/test/resources/sql/winagg.iq b/core/src/test/resources/sql/winagg.iq
+index cdec70b41..30cb29095 100644
+--- a/core/src/test/resources/sql/winagg.iq
++++ b/core/src/test/resources/sql/winagg.iq
+@@ -657,4 +657,57 @@ from emps order by emps."GENDER";
+ 
+ !ok
+ 
++# PERCENT_RANK
++select emp."DEPTNO", emp."GENDER", emp."ENAME",
++ percent_rank() over w1 as "percent_rank_w1",
++ percent_rank() over w2 as "percent_rank_w2",
++ percent_rank() over w3 as "percent_rank_w3"
++from emp
++  window w1 as (order by emp."DEPTNO"),
++  w2 as (partition by emp."DEPTNO" order by emp."ENAME"),
++  w3 as (partition by emp."GENDER" order by emp."DEPTNO")
++order by emp."DEPTNO", emp."GENDER";
+++--------+--------+-------+-----------------+-----------------+-----------------+
++| DEPTNO | GENDER | ENAME | percent_rank_w1 | percent_rank_w2 | percent_rank_w3 |
+++--------+--------+-------+-----------------+-----------------+-----------------+
++|     10 | F      | Jane  |             0.0 |             1.0 |             0.0 |
++|     10 | M      | Bob   |             0.0 |             0.0 |             0.0 |
++|     20 | M      | Eric  |            0.25 |             0.0 |             0.5 |
++|     30 | F      | Alice |           0.375 |             0.0 |             0.2 |
++|     30 | F      | Susan |           0.375 |             1.0 |             0.2 |
++|     50 | F      | Eve   |           0.625 |             1.0 |             0.6 |
++|     50 | M      | Adam  |           0.625 |             0.0 |             1.0 |
++|     60 | F      | Grace |           0.875 |             0.0 |             0.8 |
++|        | F      | Wilma |             1.0 |             0.0 |             1.0 |
+++--------+--------+-------+-----------------+-----------------+-----------------+
++(9 rows)
++
++!ok
++
++# CUME_DIST
++select emp."DEPTNO", emp."GENDER", emp."ENAME",
++ cume_dist() over w1 as "cume_dist_w1",
++ cume_dist() over w2 as "cume_dist_w2",
++ cume_dist() over w3 as "cume_dist_w3"
++from emp
++  window w1 as (order by emp."DEPTNO"),
++  w2 as (partition by emp."DEPTNO" order by emp."ENAME"),
++  w3 as (partition by emp."GENDER" order by emp."DEPTNO")
++order by emp."DEPTNO", emp."GENDER";
+++--------+--------+-------+--------------------+--------------+---------------------+
++| DEPTNO | GENDER | ENAME | cume_dist_w1       | cume_dist_w2 | cume_dist_w3        |
+++--------+--------+-------+--------------------+--------------+---------------------+
++|     10 | F      | Jane  | 0.2222222222222222 |          1.0 | 0.16666666666666666 |
++|     10 | M      | Bob   | 0.2222222222222222 |          0.5 |  0.3333333333333333 |
++|     20 | M      | Eric  | 0.3333333333333333 |          1.0 |  0.6666666666666666 |
++|     30 | F      | Alice | 0.5555555555555556 |          0.5 |                 0.5 |
++|     30 | F      | Susan | 0.5555555555555556 |          1.0 |                 0.5 |
++|     50 | F      | Eve   | 0.7777777777777778 |          1.0 |  0.6666666666666666 |
++|     50 | M      | Adam  | 0.7777777777777778 |          0.5 |                 1.0 |
++|     60 | F      | Grace | 0.8888888888888888 |          1.0 |  0.8333333333333334 |
++|        | F      | Wilma |                1.0 |          1.0 |                 1.0 |
+++--------+--------+-------+--------------------+--------------+---------------------+
++(9 rows)
++
++!ok
+ # End winagg.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index e76e7d6b9..4afe640d4 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -1535,6 +1535,8 @@ Not implemented:
+ | MIN(value) OVER window                    | Returns the minimum value of *value* across all values in *window*
+ | RANK() OVER window                        | Returns the rank of the current row with gaps; same as ROW_NUMBER of its first peer
+ | DENSE_RANK() OVER window                  | Returns the rank of the current row without gaps; this function counts peer groups
++| PERCENT_RANK() OVER window                | Returns the relative rank of a row R is defined as (RK–1)/(NR–1), where RK is defined to be the RANK of R and NR is defined to be the number of rows in the window partition of R. 
++| CUME_DIST() OVER window                   | Returns the relative rank of a row R is defined as NP/NR, where NP is defined to be the number of rows preceding or peer with R in the window ordering of the window partition of R and NR is defined to be the number of rows in the window partition of R. 
+ | ROW_NUMBER() OVER window                  | Returns the number of the current row within its partition, counting from 1
+ | FIRST_VALUE(value) OVER window            | Returns *value* evaluated at the row that is the first row of the window frame
+ | LAST_VALUE(value) OVER window             | Returns *value* evaluated at the row that is the last row of the window frame
+@@ -1549,8 +1551,6 @@ Not implemented:
+ * APPROX_COUNT_DISTINCT(value [, value ]*) OVER window
+ * FIRST_VALUE(value) IGNORE NULLS OVER window
+ * LAST_VALUE(value) IGNORE NULLS OVER window
+-* PERCENT_RANK(value) OVER window
+-* CUME_DIST(value) OVER window
+ * NTH_VALUE(value, nth) [ FROM { FIRST | LAST } ] IGNORE NULLS OVER window
+ 
+ ### Grouping functions

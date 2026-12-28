@@ -1,0 +1,210 @@
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexCall.java b/core/src/main/java/org/apache/calcite/rex/RexCall.java
+index 27d93189c..794013d38 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexCall.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexCall.java
+@@ -230,7 +230,7 @@ public class RexCall extends RexNode {
+     switch (getKind()) {
+     case IS_NOT_NULL:
+       return !operands.get(0).getType().isNullable()
+-          && RexSimplify.isSafeExpression(operands.get(0));
++          && RexSimplify.isSafe(operands.get(0));
+     case IS_NOT_TRUE:
+     case IS_FALSE:
+     case NOT:
+@@ -244,7 +244,7 @@ public class RexCall extends RexNode {
+       return requireNonNull(sarg, "sarg").isAll()
+           && (sarg.nullAs == RexUnknownAs.TRUE
+               || !operands.get(0).getType().isNullable())
+-          && RexSimplify.isSafeExpression(operands.get(0));
++          && RexSimplify.isSafe(operands.get(0));
+     default:
+       return false;
+     }
+@@ -258,7 +258,7 @@ public class RexCall extends RexNode {
+     switch (getKind()) {
+     case IS_NULL:
+       return !operands.get(0).getType().isNullable()
+-          && RexSimplify.isSafeExpression(operands.get(0));
++          && RexSimplify.isSafe(operands.get(0));
+     case IS_NOT_TRUE:
+     case IS_FALSE:
+     case NOT:
+@@ -272,7 +272,7 @@ public class RexCall extends RexNode {
+       return requireNonNull(sarg, "sarg").isNone()
+           && (sarg.nullAs == RexUnknownAs.FALSE
+               || !operands.get(0).getType().isNullable())
+-          && RexSimplify.isSafeExpression(operands.get(0));
++          && RexSimplify.isSafe(operands.get(0));
+     default:
+       return false;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+index 98fbbb781..8c891f9ab 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.IntervalSqlType;
+ import org.apache.calcite.sql.type.SqlTypeCoercionRule;
+ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -90,6 +91,8 @@ public class RexSimplify {
+   final RexUnknownAs defaultUnknownAs;
+   final boolean predicateElimination;
+   private final RexExecutor executor;
++  /** Lazily initialized, to be obtained with {@link #getSafeRexVisitor()}. */
++  private @Nullable SafeRexVisitor safeRexVisitor;
+ 
+   private static final Strong STRONG = new Strong();
+ 
+@@ -184,6 +187,14 @@ public class RexSimplify {
+             predicateElimination, paranoid, executor);
+   }
+ 
++  /** Gets the {@link SafeRexVisitor} (lazily initialized). */
++  private SafeRexVisitor getSafeRexVisitor() {
++    if (this.safeRexVisitor == null) {
++      this.safeRexVisitor = new SafeRexVisitor(this);
++    }
++    return this.safeRexVisitor;
++  }
++
+   /** Simplifies a boolean expression, always preserving its type and its
+    * nullability.
+    *
+@@ -1212,7 +1223,7 @@ public class RexSimplify {
+       // simplifies to "operand0 IS NOT NULL AND operand1 IS NOT NULL";
+       // this branch PRESERVES the operand subtrees, so it only
+       // needs SHALLOW safety of the outer operator
+-      if (!SafeRexVisitor.INSTANCE.isShallowSafe(a)) {
++      if (!this.getSafeRexVisitor().isShallowSafe(a)) {
+         return simplifiedResult;
+       }
+       final List<RexNode> operands = new ArrayList<>();
+@@ -1279,7 +1290,7 @@ public class RexSimplify {
+       return rexBuilder.makeLiteral(false);
+     case ANY:
+       // See symmetric comment in simplifyIsNotNull
+-      if (!SafeRexVisitor.INSTANCE.isShallowSafe(a)) {
++      if (!this.getSafeRexVisitor().isShallowSafe(a)) {
+         return simplifiedResult;
+       }
+       final List<RexNode> operands = new ArrayList<>();
+@@ -1543,17 +1554,28 @@ public class RexSimplify {
+   }
+ 
+   /**
+-   * Decides whether it is safe to flatten the given CASE part into ANDs/ORs.
++   * Visitor to analyze a given {@link RexNode} and decide whether
++   * it is safe to unwind, see {@link #isSafeExpression(RexNode)}.
+    */
+-  enum SafeRexVisitor implements RexVisitor<Boolean> {
+-    INSTANCE;
++  private static class SafeRexVisitor implements RexVisitor<Boolean> {
++
++    private static final SafeRexVisitor INSTANCE = new SafeRexVisitor();
+ 
+     @SuppressWarnings("ImmutableEnumChecker")
+     private final Set<SqlKind> safeOps;
+     @SuppressWarnings("ImmutableEnumChecker")
+     private final ImmutableSet<SqlOperator> safeOperators;
+ 
+-    SafeRexVisitor() {
++    // Optional RexSimplify, if present it can be used for simplifications during isSafe computation
++    private final @Nullable RexSimplify rexSimplify;
++
++    private SafeRexVisitor() {
++      this(null);
++    }
++
++    SafeRexVisitor(@Nullable RexSimplify rexSimplify) {
++      this.rexSimplify = rexSimplify;
++
+       ImmutableSet.Builder<SqlOperator> builder = ImmutableSet.builder();
+       builder.addAll(SqlStdOperatorTable.QUANTIFY_OPERATORS);
+       safeOperators = builder.build();
+@@ -1614,16 +1636,23 @@ public class RexSimplify {
+       SqlKind sqlKind = call.getKind();
+       SqlOperator sqlOperator = call.getOperator();
+ 
+-      if (SqlKind.CHECKED_ARITHMETIC.contains(sqlKind)) {
+-        // Checked arithmetic throws on overflow, so it is only safe when the
+-        // arithmetic is never performed, i.e. when an operand is NULL.
++      if (SqlKind.CHECKED_ARITHMETIC.contains(sqlKind)
++          || (SqlKind.BINARY_ARITHMETIC.contains(sqlKind)
++              && call.operands.stream().anyMatch(o -> o.getType() instanceof IntervalSqlType))) {
++        // Checked arithmetic and binary arithmetic on intervals can throw at runtime,
++        // so it is only safe when the arithmetic is never performed, i.e. when an operand is NULL
+         if (deep) {
+           boolean areOperandsSafe = RexVisitorImpl.visitArrayAnd(this, call.operands);
+           if (!areOperandsSafe) {
+             return false;
+           }
+         }
+-        return call.operands.stream().anyMatch(o -> RexUtil.isNullLiteral(o, true));
++        return call.operands.stream()
++            .anyMatch(
++                o -> RexUtil.isNullLiteral(
++                // Simplify operand as much as possible
++                this.rexSimplify == null ? o : this.rexSimplify.simplify(o),
++                true));
+       }
+ 
+       switch (sqlKind) {
+@@ -1734,7 +1763,16 @@ public class RexSimplify {
+   *
+   * <p>Checked arithmetic is unsafe too, because it throws on overflow
+   */
+-  static boolean isSafeExpression(RexNode r) {
++  private boolean isSafeExpression(RexNode r) {
++    return r.accept(this.getSafeRexVisitor());
++  }
++
++  /**
++   * Static equivalent of the method above, without any RexSimplify in the context
++   * (thus less powerful); to be used by classes on the same package that need to perform
++   * a "basic" isSafe computation without having a RexSimplify at hand.
++   */
++  static boolean isSafe(RexNode r) {
+     return r.accept(SafeRexVisitor.INSTANCE);
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+index 0dbbcd9cd..39bf4d7cb 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+@@ -3148,7 +3148,6 @@ class RexProgramTest extends RexProgramTestBase {
+         "<(CAST(?0.varchar0):INTEGER, 100)");
+   }
+ 
+-  @Disabled("[CALCITE-7746] Review operation safety on arithmetic on dates and intervals")
+   @Test void testSimplifyIsNotNullDistributesAcrossStrongOpWithIntervals() {
+     // Arithmetic on DATE and INTERVAL should be considered "unsafe" (since
+     // it can throw at runtime), so simplification should not be applied
+@@ -3168,6 +3167,14 @@ class RexProgramTest extends RexProgramTestBase {
+                 plus(
+                     plus(cast(vVarchar(), tDate(true)), interval(1, TimeUnit.MONTH)),
+                     interval(10, TimeUnit.DAY)))));
++
++    // If one operand is effectively NULL, the simplification can happen even with an INTERVAL
++    checkSimplify(
++        isNull(plus(cast(nullVarchar, tDate(true)), interval(1, TimeUnit.MONTH))),
++        "true");
++    checkSimplify(
++        isNull(plus(sub(vDate(), nullDate), interval(1, TimeUnit.MONTH))),
++        "true");
+   }
+ 
+   @Test void testPushNotIntoCase() {
+@@ -4956,6 +4963,9 @@ class RexProgramTest extends RexProgramTestBase {
+     checkSimplify(
+         rexBuilder.makeCall(SqlStdOperatorTable.CHECKED_PLUS, a, nullInt),
+         "null:INTEGER");
++    checkSimplify(
++        rexBuilder.makeCall(SqlStdOperatorTable.CHECKED_PLUS, a, plus(literal(1), nullInt)),
++        "null:INTEGER");
+   }
+ 
+   @Test void testSimplifyCastWithConstantReduction() {

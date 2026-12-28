@@ -1,0 +1,206 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index 0aef85baf..a99c70b7e 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -2611,6 +2611,12 @@ SqlNode PatternTerm() :
+             left = SqlStdOperatorTable.PATTERN_CONCAT.createCall(
+                 Span.of(left).end(right), left, right);
+         }
++    |
++        <FOLLOWED_BY>
++        right = PatternFactor() {
++            left = SqlStdOperatorTable.PATTERN_FOLLOWED_BY.createCall(
++                Span.of(left).end(right), left, right);
++        }
+     )*
+     {
+         return left;
+@@ -5556,6 +5562,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < FIRST_VALUE: "FIRST_VALUE">
+ |   < FLOAT: "FLOAT" >
+ |   < FLOOR: "FLOOR" >
++|   < FOLLOWED_BY: "->">
+ |   < FOLLOWING: "FOLLOWING" >
+ |   < FOR: "FOR" >
+ |   < FOREIGN: "FOREIGN" >
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 8d7c8aaaf..c116d2a4d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -272,6 +272,11 @@ public enum SqlKind {
+    */
+   PATTERN_CONCAT,
+ 
++  /**
++   * the followed by operator in a pattern expression within a match_recognize clause
++   */
++  PATTERN_FOLLOWED_BY,
++
+   // comparison operators
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 9b5273a69..56f2b61ba 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -2077,10 +2077,17 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   /** Operator to concatenate patterns within {@code MATCH_RECOGNIZE}.
+    *
+    * <p>If {@code p1} and {@code p2} are patterns then {@code p1 p2} is a
+-   * pattern that matches {@code p1} followed by {@code p2}. */
++   * pattern that matches {@code p1} next by {@code p2}. */
+   public static final SqlBinaryOperator PATTERN_CONCAT =
+       new SqlBinaryOperator("", SqlKind.PATTERN_CONCAT, 80, true, null, null, null);
+ 
++  /** Operator to concatenate patterns within {@code MATCH_RECOGNIZE}.
++   *
++   * <p>If {@code p1} and {@code p2} are patterns then {@code p1 -> p2} is a
++   * pattern that matches {@code p1} followed by {@code p2}. */
++  public static final SqlBinaryOperator PATTERN_FOLLOWED_BY =
++      new SqlBinaryOperator("->", SqlKind.PATTERN_FOLLOWED_BY, 80, true, null, null, null);
++
+   /** Operator to quantify patterns within {@code MATCH_RECOGNIZE}.
+    *
+    * <p>If {@code p} is a pattern then {@code p{3, 5}} is a
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index c131f8e73..59d35a593 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -796,7 +796,7 @@ public class RelBuilder {
+     return getRexBuilder().makePatternFieldRef(alpha, type, i);
+   }
+ 
+-  /** Creates a call that concatenates patterns;
++  /** Creates a call that concatenates patterns which should occur successively;
+    * for use in {@link #match}. */
+   public RexNode patternConcat(Iterable<? extends RexNode> nodes) {
+     final ImmutableList<RexNode> list = ImmutableList.copyOf(nodes);
+@@ -809,12 +809,31 @@ public class RelBuilder {
+         list);
+   }
+ 
+-  /** Creates a call that concatenates patterns;
++  /** Creates a call that concatenates patterns which should occur successively;
+    * for use in {@link #match}. */
+   public RexNode patternConcat(RexNode... nodes) {
+     return patternConcat(ImmutableList.copyOf(nodes));
+   }
+ 
++  /** Creates a call that concatenates patterns which may not occur successively;
++   * for use in {@link #match}. */
++  public RexNode patternFollowedBy(Iterable<? extends RexNode> nodes) {
++    final ImmutableList<RexNode> list = ImmutableList.copyOf(nodes);
++    if (list.size() > 2) {
++      // Convert into binary calls
++      return patternFollowedBy(patternFollowedBy(Util.skipLast(list)), Util.last(list));
++    }
++    final RelDataType t = getTypeFactory().createSqlType(SqlTypeName.NULL);
++    return getRexBuilder().makeCall(t, SqlStdOperatorTable.PATTERN_FOLLOWED_BY,
++                                    list);
++  }
++
++  /** Creates a call that concatenates patterns which may not occur successively;
++   * for use in {@link #match}. */
++  public RexNode patternFollowedBy(RexNode... nodes) {
++    return patternFollowedBy(ImmutableList.copyOf(nodes));
++  }
++
+   /** Creates a call that creates alternate patterns;
+    * for use in {@link #match}. */
+   public RexNode patternAlter(Iterable<? extends RexNode> nodes) {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index a17a15407..6c4552223 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -1894,7 +1894,7 @@ public class RelBuilderTest {
+     //     MEASURES
+     //       STRT.mgr as start_nw,
+     //       LAST(DOWN.mgr) as bottom_nw,
+-    //     PATTERN (STRT DOWN+ UP+) WITHIN INTERVAL '5' SECOND
++    //     PATTERN (STRT -> DOWN+ UP+) WITHIN INTERVAL '5' SECOND
+     //     DEFINE
+     //       DOWN as DOWN.mgr < PREV(DOWN.mgr),
+     //       UP as UP.mgr > PREV(UP.mgr)
+@@ -1904,9 +1904,10 @@ public class RelBuilderTest {
+     final RelDataType intType = typeFactory.createSqlType(SqlTypeName.INTEGER);
+ 
+     RexNode pattern = builder.patternConcat(
+-        builder.literal("STRT"),
+-        builder.patternQuantify(builder.literal("DOWN"), builder.literal(1),
+-            builder.literal(-1), builder.literal(false)),
++        builder.patternFollowedBy(
++            builder.literal("STRT"),
++            builder.patternQuantify(builder.literal("DOWN"), builder.literal(1),
++                builder.literal(-1), builder.literal(false))),
+         builder.patternQuantify(builder.literal("UP"), builder.literal(1),
+             builder.literal(-1), builder.literal(false)));
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index aebcece79..0be28f0e7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -2686,6 +2686,20 @@ public class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  @Test public void testMatchRecognizeFollowedBy() {
++    final String sql = "select *\n"
++        + "  from emp match_recognize\n"
++        + "  (\n"
++        + "    partition by job, sal\n"
++        + "    order by job asc, sal desc, empno\n"
++        + "    pattern (strt -> down+ up+)\n"
++        + "    define\n"
++        + "      down as down.mgr < PREV(down.mgr),\n"
++        + "      up as up.mgr > prev(up.mgr)\n"
++        + "  ) mr";
++    sql(sql).ok();
++  }
++
+   /**
+    * Visitor that checks that every {@link RelNode} in a tree is valid.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 570c7a067..0a75f71f7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -8476,6 +8476,7 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         + "$LiteralChain -\n"
+         + "+ pre\n"
+         + "- pre\n"
++        + "-> left\n"
+         + ". left\n"
+         + "FINAL pre\n"
+         + "RUNNING pre\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 6818e638d..29779cc1e 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -2572,6 +2572,27 @@ MATCH_RECOGNIZE (
+ LogicalProject(START_MGR=[$0], UP_DAYS=[$1], TOTAL_DAYS=[$2])
+   LogicalMatch(partition=[[]], order=[[]], outputFields=[[START_MGR, UP_DAYS, TOTAL_DAYS]], allRows=[false], after=[FLAG(SKIP TO NEXT ROW)], pattern=[(('STRT', PATTERN_QUANTIFIER('DOWN', 0, 1, false)), PATTERN_QUANTIFIER('UP', 1, -1, false))], isStrictStarts=[false], isStrictEnds=[false], subsets=[[]], patternDefinitions=[[<(PREV(DOWN.$3, 0), PREV(DOWN.$3, 1)), CASE(=(PREV(CLASSIFIER(), 1), 'STRT'), >(PREV(UP.$3, 0), 15), >(PREV(UP.$3, 0), 20))]], inputFields=[[EMPNO, ENAME, JOB, MGR, HIREDATE, SAL, COMM, DEPTNO, SLACKER]])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testMatchRecognizeFollowedBy">
++        <Resource name="sql">
++            <![CDATA[select *
++  from emp match_recognize
++  (
++    partition by job, sal
++    order by job asc, sal desc, empno
++    pattern (strt -> down+ up+)
++    define
++      down as down.mgr < PREV(down.mgr),
++      up as up.mgr > prev(up.mgr)
++  ) mr]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++  LogicalMatch(partition=[[$2, $5]], order=[[2, 5 DESC, 0]], outputFields=[[EMPNO, ENAME, JOB, MGR, HIREDATE, SAL, COMM, DEPTNO, SLACKER]], allRows=[false], after=[FLAG(SKIP TO NEXT ROW)], pattern=[(->('STRT', PATTERN_QUANTIFIER('DOWN', 1, -1, false)), PATTERN_QUANTIFIER('UP', 1, -1, false))], isStrictStarts=[false], isStrictEnds=[false], subsets=[[]], patternDefinitions=[[<(PREV(DOWN.$3, 0), PREV(DOWN.$3, 1)), >(PREV(UP.$3, 0), PREV(UP.$3, 1))]], inputFields=[[EMPNO, ENAME, JOB, MGR, HIREDATE, SAL, COMM, DEPTNO, SLACKER]])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>

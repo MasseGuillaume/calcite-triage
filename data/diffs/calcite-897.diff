@@ -1,0 +1,388 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
+index d013c2087..20cb02424 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindow.java
+@@ -35,6 +35,8 @@ import org.apache.calcite.plan.RelOptCost;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.prepare.CalcitePrepareImpl;
++import org.apache.calcite.rel.RelCollation;
++import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelFieldCollation;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.AggregateCall;
+@@ -73,6 +75,44 @@ public class EnumerableWindow extends Window implements EnumerableRel {
+     super(cluster, traits, child, constants, rowType, groups);
+   }
+ 
++  public static EnumerableWindow create(RelNode input, List<RexLiteral> constants,
++                                        RelDataType rowType, List<Group> groups) {
++    final RelOptCluster cluster = input.getCluster();
++    RelTraitSet traitSet = cluster.traitSet()
++        .replace(EnumerableConvention.INSTANCE)
++        .replaceIfs(RelCollationTraitDef.INSTANCE, () -> collations(input, groups));
++    return new EnumerableWindow(cluster, traitSet, input, constants, rowType, groups);
++
++  }
++
++  private static List<RelCollation> collations(RelNode input, List<Group> groups) {
++    boolean wipeOrder = false;
++    for (Group group : groups) {
++      if (!group.keys.isEmpty()) {
++        wipeOrder = true;
++        break;
++      }
++    }
++
++    if (wipeOrder) {
++      // wipe collations if input is shuffled by partitions.
++      return ImmutableList.of();
++    }
++
++    for (int i = groups.size() - 1; i >= 0; i--) {
++      Group group = groups.get(i);
++      RelCollation collation = group.orderKeys;
++      if (collation != null && !collation.getFieldCollations().isEmpty()) {
++        // take collation from the last group including order.
++        return ImmutableList.of(collation);
++      }
++    }
++
++    // otherwise take collations from input.
++    return input.getTraitSet()
++        .getTraits(RelCollationTraitDef.INSTANCE);
++  }
++
+   @Override public RelNode copy(RelTraitSet traitSet, List<RelNode> inputs) {
+     return new EnumerableWindow(getCluster(), traitSet, sole(inputs),
+         constants, rowType, groups);
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindowRule.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindowRule.java
+index a29547077..461966d0a 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindowRule.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableWindowRule.java
+@@ -17,7 +17,6 @@
+ package org.apache.calcite.adapter.enumerable;
+ 
+ import org.apache.calcite.plan.Convention;
+-import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.logical.LogicalWindow;
+@@ -34,14 +33,12 @@ class EnumerableWindowRule extends ConverterRule {
+ 
+   public RelNode convert(RelNode rel) {
+     final LogicalWindow winAgg = (LogicalWindow) rel;
+-    final RelTraitSet traitSet =
+-        winAgg.getTraitSet().replace(EnumerableConvention.INSTANCE);
+     final RelNode child = winAgg.getInput();
+     final RelNode convertedChild =
+         convert(child,
+             child.getTraitSet().replace(EnumerableConvention.INSTANCE));
+-    return new EnumerableWindow(rel.getCluster(), traitSet, convertedChild,
+-        winAgg.getConstants(), winAgg.getRowType(), winAgg.groups);
++    return EnumerableWindow.create(convertedChild, winAgg.getConstants(), winAgg.getRowType(),
++        winAgg.groups);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+index db5b85611..e395cf812 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalWindow.java
+@@ -17,10 +17,13 @@
+ package org.apache.calcite.rel.logical;
+ 
+ import org.apache.calcite.linq4j.Ord;
++import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollation;
++import org.apache.calcite.rel.RelCollationTraitDef;
++import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Window;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -255,8 +258,8 @@ public final class LogicalWindow extends Window {
+         };
+ 
+     final LogicalWindow window =
+-        LogicalWindow.create(traitSet, child, constants, intermediateRowType,
+-            groups);
++        LogicalWindow.create(child.getCluster().traitSetOf(Convention.NONE),
++            child, constants, intermediateRowType, groups);
+ 
+     // The order that the "over" calls occur in the groups and
+     // partitions may not match the order in which they occurred in the
+@@ -274,12 +277,24 @@ public final class LogicalWindow extends Window {
+       final RexInputRef ref = (RexInputRef) refToWindow.get(index);
+       projectList.add(ref);
+     }
+-
+-    return relBuilder.push(window)
++    RelNode sorted = requireSorted(window,
++        child.getTraitSet().getTraits(RelCollationTraitDef.INSTANCE));
++    return relBuilder.push(sorted)
+         .project(projectList, outRowType.getFieldNames())
+         .build();
+   }
+ 
++  private static RelNode requireSorted(LogicalWindow window, List<RelCollation> collations) {
++    if (collations == null || collations.isEmpty() || collations.size() != 1) {
++      return window;
++    }
++    RelCollation collation = collations.get(0);
++    if (Objects.equals(collation, RelCollations.EMPTY)) {
++      return window;
++    }
++    return LogicalSort.create(window, collation, null, null);
++  }
++
+   private static List<RexNode> toInputRefs(
+       final List<? extends RexNode> operands) {
+     return new AbstractList<RexNode>() {
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
+index 5c807f9fc..082185c3a 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdCollation.java
+@@ -113,6 +113,7 @@ public class RelMdCollation
+     return ImmutableList.of();
+   }
+ 
++  @Deprecated // to be removed before 2.0
+   public ImmutableList<RelCollation> collations(Window rel,
+       RelMetadataQuery mq) {
+     return ImmutableList.copyOf(window(mq, rel.getInput(), rel.groups));
+@@ -308,9 +309,10 @@ public class RelMdCollation
+    * from each of its windows. Assuming (quite reasonably) that the
+    * implementation does not re-order its input rows, then any collations of its
+    * input are preserved. */
++  @Deprecated // to be removed before 2.0
+   public static List<RelCollation> window(RelMetadataQuery mq, RelNode input,
+       ImmutableList<Window.Group> groups) {
+-    return mq.collations(input);
++    return ImmutableList.of();
+   }
+ 
+   /** Helper method to determine a
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
+index b85fd445a..d5b0f348a 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectToWindowRule.java
+@@ -196,30 +196,30 @@ public abstract class ProjectToWindowRule extends RelOptRule {
+   static class WindowedAggRelSplitter extends CalcRelSplitter {
+     private static final RelType[] REL_TYPES = {
+         new RelType("CalcRelType") {
+-            protected boolean canImplement(RexFieldAccess field) {
+-              return true;
+-            }
++          protected boolean canImplement(RexFieldAccess field) {
++            return true;
++          }
+ 
+-            protected boolean canImplement(RexDynamicParam param) {
+-              return true;
+-            }
++          protected boolean canImplement(RexDynamicParam param) {
++            return true;
++          }
+ 
+-            protected boolean canImplement(RexLiteral literal) {
+-              return true;
+-            }
++          protected boolean canImplement(RexLiteral literal) {
++            return true;
++          }
+ 
+-            protected boolean canImplement(RexCall call) {
+-              return !(call instanceof RexOver);
+-            }
++          protected boolean canImplement(RexCall call) {
++            return !(call instanceof RexOver);
++          }
+ 
+-            protected RelNode makeRel(RelOptCluster cluster,
+-                RelTraitSet traitSet, RelBuilder relBuilder, RelNode input,
+-                RexProgram program) {
+-              assert !program.containsAggs();
+-              program = program.normalize(cluster.getRexBuilder(), null);
+-              return super.makeRel(cluster, traitSet, relBuilder, input,
+-                  program);
+-            }
++          protected RelNode makeRel(RelOptCluster cluster,
++              RelTraitSet traitSet, RelBuilder relBuilder, RelNode input,
++              RexProgram program) {
++            assert !program.containsAggs();
++            program = program.normalize(cluster.getRexBuilder(), null);
++            return super.makeRel(cluster, traitSet, relBuilder, input,
++                program);
++          }
+         },
+         new RelType("WinAggRelType") {
+           protected boolean canImplement(RexFieldAccess field) {
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 3491b5360..2b3bd4ca0 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -6658,7 +6658,6 @@ public class JdbcTest {
+     connection.close();
+   }
+ 
+-
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2224">[CALCITE-2224]
+    * WITHIN GROUP clause for aggregate functions</a>. */
+@@ -6786,6 +6785,91 @@ public class JdbcTest {
+     }
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2648">[CALCITE-2648]
++   * Output collation of EnumerableWindow is not consistent with its implementation</a>. */
++  @Test public void testWindowWithOrder1() {
++    final String sql = "select x, count(*) over (partition by x) "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x";
++
++    CalciteAssert.that()
++        .query(sql)
++        .returns("X=20; EXPR$1=1\n"
++            + "X=35; EXPR$1=1\n");
++  }
++
++  @Test public void testWindowWithOrder2() {
++    final String sql = "select x, y, count(*) over (partition by x) "
++        + "from (values (20, 0), (35, 1)) as t(x, y) "
++        + "order by x";
++
++    CalciteAssert.that()
++        .query(sql)
++        .returns("X=20; Y=0; EXPR$2=1\n"
++            + "X=35; Y=1; EXPR$2=1\n");
++  }
++
++  @Test public void testWindowWithOrder3() {
++    final String sql = "select x, count(*) over () "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x";
++
++    CalciteAssert.that()
++        .query(sql)
++        .explainContains("PLAN=EnumerableWindow")
++        .returns("X=20; EXPR$1=2\n"
++            + "X=35; EXPR$1=2\n");
++  }
++
++  @Test public void testWindowWithOrder4() {
++    final String sql = "select x, count(*) over (order by x) "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x desc";
++
++    CalciteAssert.that()
++        .query(sql)
++        .explainContains("PLAN=EnumerableSort")
++        .returns("X=35; EXPR$1=2\n"
++            + "X=20; EXPR$1=1\n");
++  }
++
++  @Test public void testWindowWithOrder5() {
++    final String sql = "select x, count(*) over (order by x desc) "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x desc";
++
++    CalciteAssert.that()
++        .query(sql)
++        .explainContains("PLAN=EnumerableWindow")
++        .returns("X=35; EXPR$1=1\n"
++            + "X=20; EXPR$1=2\n");
++  }
++
++  @Test public void testWindowWithOrder6() {
++    final String sql = "select x, count(*) over (order by x), count(*) over (order by x desc) "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x desc";
++
++    CalciteAssert.that()
++        .query(sql)
++        .explainContains("PLAN=EnumerableWindow")
++        .returns("X=35; EXPR$1=2; EXPR$2=1\n"
++            + "X=20; EXPR$1=1; EXPR$2=2\n");
++  }
++
++  @Test public void testWindowWithOrder7() {
++    final String sql = "select x, count(*) over (order by x desc), count(*) over (order by x) "
++        + "from (values (20), (35)) as t(x) "
++        + "order by x desc";
++
++    CalciteAssert.that()
++        .query(sql)
++        .explainContains("PLAN=EnumerableSort")
++        .returns("X=35; EXPR$1=1; EXPR$2=2\n"
++            + "X=20; EXPR$1=2; EXPR$2=1\n");
++  }
++
+   private static String sums(int n, boolean c) {
+     final StringBuilder b = new StringBuilder();
+     for (int i = 0; i < n; i++) {
+diff --git a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+index 41b668478..290e274cf 100644
+--- a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+@@ -81,7 +81,6 @@ import com.google.common.base.Throwables;
+ import com.google.common.collect.ImmutableList;
+ 
+ import org.hamcrest.Matcher;
+-import org.junit.Ignore;
+ import org.junit.Test;
+ 
+ import java.util.ArrayList;
+@@ -481,9 +480,6 @@ public class PlannerTest {
+ 
+   /** Tests that outer order by is not removed since window function
+    * might reorder the rows in-between */
+-  @Ignore("Node [rel#22:Subset#3.ENUMERABLE.[2]] could not be implemented; planner state:\n"
+-      + "\n"
+-      + "Root: rel#22:Subset#3.ENUMERABLE.[2]")
+   @Test public void testDuplicateSortPlanWithOver() throws Exception {
+     runDuplicateSortCheck("select emp_cnt, empid+deptno from ( "
+         + "select empid, deptno, count(*) over (partition by deptno) emp_cnt from ( "
+@@ -492,14 +488,32 @@ public class PlannerTest {
+         + "   order by emps.deptno) "
+         + ")"
+         + "order by deptno",
+-        "EnumerableProject(EXPR$0=[$0])\n"
++        "EnumerableProject(emp_cnt=[$2], EXPR$1=[+($0, $1)], deptno=[$1])\n"
+         + "  EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+-        + "    EnumerableProject(EXPR$0=[+($0, $1)], deptno=[$1])\n"
+-        + "      EnumerableProject(empid=[$0], deptno=[$1], $2=[$2])\n"
+-        + "        EnumerableWindow(window#0=[window(partition {1} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT()])])\n"
+-        + "          EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+-        + "            EnumerableProject(empid=[$0], deptno=[$1])\n"
+-        + "              EnumerableTableScan(table=[[hr, emps]])\n");
++        + "    EnumerableWindow(window#0=[window(partition {1} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT()])])\n"
++        + "      EnumerableSort(sort0=[$1], dir0=[ASC])\n"
++        + "        EnumerableProject(empid=[$0], deptno=[$1])\n"
++        + "          EnumerableTableScan(table=[[hr, emps]])\n");
++  }
++
++  @Test public void testDuplicateSortPlanWithOver2() throws Exception {
++    runDuplicateSortCheck("select emp_cnt, empid+deptno, empid_2, emp_num from ( "
++        + "select empid, deptno, "
++        + "count(*) over (partition by deptno) emp_cnt, "
++        + "empid + 1 as empid_2, "
++        + "row_number() over (partition by deptno) emp_num from ( "
++        + "  select empid, deptno "
++        + "    from emps "
++        + "   order by emps.deptno) "
++        + ")"
++        + "order by deptno",
++        "EnumerableProject(emp_cnt=[$3], EXPR$1=[$1], empid_2=[$2], emp_num=[$4], deptno=[$0])\n"
++        + "  EnumerableSort(sort0=[$0], dir0=[ASC])\n"
++        + "    EnumerableWindow(window#0=[window(partition {0} order by [] range between UNBOUNDED PRECEDING and UNBOUNDED FOLLOWING aggs [COUNT()])], window#1=[window(partition {0} order by [] rows between UNBOUNDED PRECEDING and CURRENT ROW aggs [ROW_NUMBER()])])\n"
++        + "      EnumerableProject(deptno=[$1], $1=[+($0, $1)], $2=[+($0, 1)])\n"
++        + "        EnumerableSort(sort0=[$1], dir0=[ASC])\n"
++        + "          EnumerableProject(empid=[$0], deptno=[$1])\n"
++        + "            EnumerableTableScan(table=[[hr, emps]])\n");
+   }
+ 
+   @Test public void testDuplicateSortPlanWithRemovedOver() throws Exception {

@@ -1,0 +1,163 @@
+diff --git a/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java b/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
+index 5a7c159ce..2d600fd74 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
++++ b/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
+@@ -521,7 +521,7 @@ public class CalciteAssert {
+       try {
+         final String actual = Util.toLinux(toString(s));
+         final String maskedActual = Matchers.trimNodeIds(actual);
+-        assertThat(maskedActual, containsString(expected));
++        assertThat(maskedActual, Matchers.containsWithEpsilon(expected, 1e-9));
+       } catch (SQLException e) {
+         throw TestUtil.rethrow(e);
+       }
+diff --git a/testkit/src/main/java/org/apache/calcite/test/Matchers.java b/testkit/src/main/java/org/apache/calcite/test/Matchers.java
+index 64287f163..ca8e86c95 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/Matchers.java
++++ b/testkit/src/main/java/org/apache/calcite/test/Matchers.java
+@@ -50,6 +50,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.function.Function;
++import java.util.regex.MatchResult;
+ import java.util.regex.Pattern;
+ import java.util.stream.StreamSupport;
+ 
+@@ -62,6 +63,8 @@ import static org.hamcrest.CoreMatchers.equalTo;
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.Matchers.closeTo;
+ 
++import static java.lang.Double.parseDouble;
++
+ /**
+  * Matchers for testing SQL queries.
+  */
+@@ -69,6 +72,11 @@ public class Matchers {
+ 
+   private static final Pattern PATTERN = Pattern.compile(", id = [0-9]+");
+ 
++  /** Matches a number that has a decimal point, such as {@code 0.5} or
++   * {@code 7.0E16}. */
++  private static final Pattern DECIMAL_PATTERN =
++      Pattern.compile("[0-9]+\\.[0-9]+(?:E-?[0-9]+)?");
++
+   /** A small positive value. */
+   public static final double EPSILON = 1.0e-5;
+ 
+@@ -368,6 +376,57 @@ public class Matchers {
+     return compose(StringContains.containsString(value), Matchers::trimNodeIds);
+   }
+ 
++  /**
++   * Creates a matcher that matches a string that contains {@code value}, but
++   * compares the numbers that have a decimal point as numbers.
++   *
++   * <p>Use it for a plan with costs. The text of a {@code double} depends on the
++   * JDK: {@link Double#toString(double)} gives {@code 7.0048032234040472E16}
++   * before JDK 19, and {@code 7.004803223404047E16} from JDK 19.
++   *
++   * @param value   Expected string
++   * @param epsilon Maximum relative difference between two numbers
++   */
++  public static Matcher<String> containsWithEpsilon(String value, double epsilon) {
++    // Build a regular expression that has a group in place of each number
++    final List<Double> numbers = new ArrayList<>();
++    final StringBuilder regex = new StringBuilder();
++    final java.util.regex.Matcher m = DECIMAL_PATTERN.matcher(value);
++    int end = 0;
++    while (m.find()) {
++      regex.append(Pattern.quote(value.substring(end, m.start())))
++          .append('(').append(DECIMAL_PATTERN).append(')');
++      numbers.add(parseDouble(castNonNull(m.group())));
++      end = m.end();
++    }
++    regex.append(Pattern.quote(value.substring(end)));
++    final Pattern pattern = Pattern.compile(regex.toString());
++
++    return new CustomTypeSafeMatcher<String>("a string containing \"" + value
++        + "\", with numbers within a relative difference of " + epsilon) {
++      @Override protected boolean matchesSafely(String s) {
++        final java.util.regex.Matcher m = pattern.matcher(s);
++        while (m.find()) {
++          if (numbersAreClose(m)) {
++            return true;
++          }
++        }
++        return false;
++      }
++
++      private boolean numbersAreClose(MatchResult r) {
++        for (int i = 0; i < numbers.size(); i++) {
++          final double expected = numbers.get(i);
++          final double actual = parseDouble(castNonNull(r.group(i + 1)));
++          if (Math.abs(actual - expected) > epsilon * Math.abs(expected)) {
++            return false;
++          }
++        }
++        return true;
++      }
++    };
++  }
++
+   /**
+    * Creates a matcher that matches when the examined string is equal to the
+    * specified <code>operand</code> when all Windows-style line endings ("\r\n")
+diff --git a/testkit/src/test/java/org/apache/calcite/test/MatchersTest.java b/testkit/src/test/java/org/apache/calcite/test/MatchersTest.java
+new file mode 100644
+index 000000000..2e5e9aefc
+--- /dev/null
++++ b/testkit/src/test/java/org/apache/calcite/test/MatchersTest.java
+@@ -0,0 +1,53 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.junit.jupiter.api.Test;
++
++import static org.apache.calcite.test.Matchers.containsWithEpsilon;
++
++import static org.hamcrest.CoreMatchers.not;
++import static org.hamcrest.MatcherAssert.assertThat;
++
++/**
++ * Tests for {@link Matchers}.
++ */
++class MatchersTest {
++  /** Tests {@link Matchers#containsWithEpsilon(String, double)}. */
++  @Test void testContainsWithEpsilon() {
++    final String expected = "Sort(sort0=[$0]): cost = {7.0048032234040472E16 rows, 84006.35 cpu}";
++
++    // The same doubles, as JDK 19 prints them
++    final String jdk19 =
++        "PLAN=Sort(sort0=[$0]): cost = {7.004803223404047E16 rows, 84006.35 cpu}\n";
++    assertThat(jdk19, containsWithEpsilon(expected, 1e-9));
++
++    // The first number differs by 1 percent
++    final String otherCost =
++        "PLAN=Sort(sort0=[$0]): cost = {7.074851255638087E16 rows, 84006.35 cpu}\n";
++    assertThat(otherCost, not(containsWithEpsilon(expected, 1e-9)));
++    assertThat(otherCost, containsWithEpsilon(expected, 0.02));
++
++    // The numbers are equal, but the text between them differs
++    final String otherPlan =
++        "PLAN=Sort(sort0=[$1]): cost = {7.004803223404047E16 rows, 84006.35 cpu}\n";
++    assertThat(otherPlan, not(containsWithEpsilon(expected, 1e-9)));
++
++    // The second occurrence matches
++    assertThat("x=0.1 x=0.5", containsWithEpsilon("x=0.5", 1e-9));
++  }
++}

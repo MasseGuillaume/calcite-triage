@@ -1,0 +1,113 @@
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 06e27e361..ff1f52615 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -825,9 +825,10 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+     if (type.getComponentType() != null) {
+       final ColumnMetaData.AvaticaType componentType =
+           avaticaType(typeFactory, type.getComponentType(), null);
+-      final Type clazz = typeFactory.getJavaClass(type.getComponentType());
+       final ColumnMetaData.Rep rep =
+-          requireNonNull(ColumnMetaData.Rep.of(clazz));
++          type.getSqlTypeName() == SqlTypeName.MULTISET
++              ? ColumnMetaData.Rep.MULTISET
++              : ColumnMetaData.Rep.ARRAY;
+       return ColumnMetaData.array(componentType, typeName, rep);
+     } else {
+       int typeOrdinal = getTypeOrdinal(type);
+diff --git a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+index 4c15a1476..e89eef473 100644
+--- a/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
++++ b/core/src/test/java/org/apache/calcite/jdbc/CalciteRemoteDriverTest.java
+@@ -345,6 +345,22 @@ class CalciteRemoteDriverTest {
+         .returnsUnordered("EXPR$0=1; EXPR$1=a", "EXPR$0=null; EXPR$1=b");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7848">[CALCITE-7848]
++   * Array.getArray() throws ClassCastException for an ARRAY or MULTISET of
++   * INTEGER ARRAYs or MULTISETs</a>.
++   *
++   * <p>The remote service used to fail to execute a query that returns a
++   * collection of a numeric type such as INTEGER. */
++  @Test void testRemoteIntegerCollections() {
++    CalciteAssert.hr()
++        .with(CalciteRemoteDriverTest::getRemoteConnection)
++        .query("select array[1, 2] as a,\n"
++            + "  array[array[1, 2], array[3, 4]] as aa,\n"
++            + "  multiset[1, 2] as m")
++        .returns("A=[1, 2]; AA=[[1, 2], [3, 4]]; M=[1, 2]\n");
++  }
++
+   /** Same query as {@link #testRemoteExecuteQuery()}, run without the test
+    * infrastructure. */
+   @Test void testRemoteExecuteQuery2() throws Exception {
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index d975c5a56..fb3d5da7f 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -2492,6 +2492,64 @@ public class JdbcTest {
+         .returnsUnordered("A=[10, 20, 10, 10]");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-3557">[CALCITE-3557]
++   * ResultSet.getObject throws ClassCastException when accessing a MULTISET or
++   * ARRAY value inside a MULTISET</a>. */
++  @ParameterizedTest(name = "{0}")
++  @MethodSource("collectionOrMapInMultisetArguments")
++  void testCollectionOrMapInMultiset(String sql, String expected) {
++    CalciteAssert.that()
++        .query(sql)
++        .returns(expected);
++  }
++
++  static Stream<Arguments> collectionOrMapInMultisetArguments() {
++    return Stream.of(
++        arguments("select multiset[array[1, 2], array[3, 4]]",
++            "EXPR$0=[[1, 2], [3, 4]]\n"),
++        arguments("select multiset[map[1, 2], map[3, 4]]",
++            "EXPR$0=[{1=2}, {3=4}]\n"),
++        arguments("select multiset[multiset[1, 2], multiset[3, 4]]",
++            "EXPR$0=[[1, 2], [3, 4]]\n"),
++        arguments("select multiset[multiset[array[1, 2]]]",
++            "EXPR$0=[[[1, 2]]]\n"),
++        arguments("select multiset[multiset[multiset[1, 2]]]",
++            "EXPR$0=[[[1, 2]]]\n"),
++        arguments("select multiset[multiset[multiset[multiset[1, 2]]]]",
++            "EXPR$0=[[[[1, 2]]]]\n"));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7848">[CALCITE-7848]
++   * Array.getArray() throws ClassCastException for an ARRAY or MULTISET of
++   * INTEGER ARRAYs or MULTISETs</a>. */
++  @ParameterizedTest
++  @ValueSource(strings = {
++      "select array[array[1, 2], array[3, 4]]",
++      "select array[multiset[1, 2], multiset[3, 4]]",
++      "select multiset[array[1, 2], array[3, 4]]",
++      "select multiset[multiset[1, 2], multiset[3, 4]]",
++  })
++  void testGetArrayOfNestedCollection(String sql) {
++    CalciteAssert.that()
++        .query(sql)
++        .returns(resultSet -> {
++          try {
++            assertTrue(resultSet.next());
++            final Object[] outer =
++                (Object[]) ((Array) resultSet.getObject(1)).getArray();
++            assertThat(outer, arrayWithSize(2));
++            assertArrayEquals(new int[] {1, 2},
++                (int[]) ((Array) outer[0]).getArray());
++            assertArrayEquals(new int[] {3, 4},
++                (int[]) ((Array) outer[1]).getArray());
++          } catch (SQLException e) {
++            throw new RuntimeException(e);
++          }
++        });
++  }
++
+   @Test void testArrayElement() {
+     CalciteAssert.that()
+         .with(CalciteAssert.Config.REGULAR)

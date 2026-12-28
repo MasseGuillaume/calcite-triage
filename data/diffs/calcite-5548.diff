@@ -1,0 +1,1098 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index 92369ac88..d1935ce30 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -72,7 +72,6 @@ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexExecutor;
+-import org.apache.calcite.rex.RexExecutorImpl;
+ import org.apache.calcite.rex.RexFieldAccess;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexLiteral;
+@@ -81,6 +80,7 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexShuttle;
++import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexSqlStandardConvertletTable;
+ import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexToSqlNodeConverter;
+@@ -4342,9 +4342,7 @@ public abstract class RelOptUtil {
+    * also deduced predicates.
+    *
+    * <p>The method is cautious: It may sometimes return {@code true} when the
+-   * actual answer is {@code false}. In particular, it does this when there
+-   * is no executor, or the executor is not a sub-class of
+-   * {@link RexExecutorImpl}.
++   * actual answer is {@code false}.
+    */
+   private static boolean containsNullableFields(RelNode r) {
+     final RexBuilder rexBuilder = r.getCluster().getRexBuilder();
+@@ -4368,14 +4366,10 @@ public abstract class RelOptUtil {
+       // declared NULL are really NOT NULL.
+       return true;
+     }
+-    final RexExecutor executor = r.getCluster().getPlanner().getExecutor();
+-    if (!(executor instanceof RexExecutorImpl)) {
+-      // Cannot proceed without an executor.
+-      return true;
+-    }
+-    final RexImplicationChecker checker =
+-        new RexImplicationChecker(rexBuilder, executor,
+-            rowType);
++    final RexExecutor executor =
++        Util.first(r.getCluster().getPlanner().getExecutor(), RexUtil.EXECUTOR);
++    final RexSimplify simplify =
++        new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, executor);
+     final RexNode first =
+         RexUtil.composeConjunction(rexBuilder, predicates.pulledUpPredicates);
+     final RexNode second = RexUtil.composeConjunction(rexBuilder, list);
+@@ -4385,7 +4379,7 @@ public abstract class RelOptUtil {
+     // and second: "mgr IS NOT NULL"
+     // and ask whether first implies second.
+     // It does, so we have no nullable columns.
+-    return !checker.implies(first, second);
++    return !simplify.definitelyImplies(first, second);
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+index dc1a9afb4..4ed23a9a0 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
++++ b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+@@ -16,35 +16,11 @@
+  */
+ package org.apache.calcite.plan;
+ 
+-import org.apache.calcite.DataContext;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexBuilder;
+-import org.apache.calcite.rex.RexCall;
+-import org.apache.calcite.rex.RexExecutable;
+ import org.apache.calcite.rex.RexExecutor;
+-import org.apache.calcite.rex.RexExecutorImpl;
+-import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexSimplify;
+-import org.apache.calcite.rex.RexUtil;
+-import org.apache.calcite.rex.RexVisitorImpl;
+-import org.apache.calcite.runtime.PairList;
+-import org.apache.calcite.sql.SqlKind;
+-import org.apache.calcite.sql.SqlOperator;
+-import org.apache.calcite.util.Pair;
+-import org.apache.calcite.util.trace.CalciteLogger;
+-
+-import com.google.common.collect.ImmutableList;
+-import com.google.common.collect.ImmutableSet;
+-import com.google.common.collect.Sets;
+-
+-import org.jspecify.annotations.Nullable;
+-import org.slf4j.LoggerFactory;
+-
+-import java.util.HashMap;
+-import java.util.List;
+-import java.util.Map;
+-import java.util.Set;
+ 
+ import static java.util.Objects.requireNonNull;
+ 
+@@ -60,11 +36,12 @@ import static java.util.Objects.requireNonNull;
+  * <li>(x = 10) &rArr; (x IS NOT NULL)
+  * <li>(x &gt; 10 AND y = 20) &rArr; (x &gt; 5)
+  * </ul>
++ *
++ * @deprecated Use {@link RexSimplify#definitelyImplies(RexNode, RexNode)}, which this
++ * class now calls.
+  */
++@Deprecated // to be removed before 2.0
+ public class RexImplicationChecker {
+-  private static final CalciteLogger LOGGER =
+-      new CalciteLogger(LoggerFactory.getLogger(RexImplicationChecker.class));
+-
+   final RexBuilder builder;
+   final RexExecutor executor;
+   final RelDataType rowType;
+@@ -91,491 +68,7 @@ public class RexImplicationChecker {
+    * it doesn't know if implication holds
+    */
+   public boolean implies(RexNode first, RexNode second) {
+-    // Validation
+-    if (!validate(first, second)) {
+-      return false;
+-    }
+-
+-    LOGGER.debug("Checking if {} => {}", first.toString(), second.toString());
+-
+-    // Get DNF
+-    RexNode firstDnf = RexUtil.toDnf(builder, first);
+-    RexNode secondDnf = RexUtil.toDnf(builder, second);
+-
+-    // Check Trivial Cases
+-    if (firstDnf.isAlwaysFalse()
+-        || secondDnf.isAlwaysTrue()) {
+-      return true;
+-    }
+-
+-    // Decompose DNF into a list of conditions, each of which is a conjunction.
+-    // For example,
+-    //   (x > 10 AND y > 30) OR (z > 90)
+-    // is converted to list of 2 conditions:
+-    //   (x > 10 AND y > 30)
+-    //   z > 90
+-    //
+-    // Similarly, decompose CNF into a list of conditions, each of which is a
+-    // disjunction.
+-    List<RexNode> firsts = RelOptUtil.disjunctions(firstDnf);
+-    List<RexNode> seconds = RelOptUtil.disjunctions(secondDnf);
+-
+-    for (RexNode f : firsts) {
+-      // Check if f implies at least
+-      // one of the conjunctions in list secondDnfs.
+-      // If f could not imply even one conjunction in
+-      // secondDnfs, then final implication may be false.
+-      if (!impliesAny(f, seconds)) {
+-        LOGGER.debug("{} does not imply {}", first, second);
+-        return false;
+-      }
+-    }
+-
+-    LOGGER.debug("{} implies {}", first, second);
+-    return true;
+-  }
+-
+-  /** Returns whether the predicate {@code first} implies (&rArr;)
+-   * at least one predicate in {@code seconds}. */
+-  private boolean impliesAny(RexNode first, List<RexNode> seconds) {
+-    for (RexNode second : seconds) {
+-      if (impliesConjunction(first, second)) {
+-        return true;
+-      }
+-    }
+-    return false;
+-  }
+-
+-  /** Returns whether the predicate {@code first} implies {@code second} (both
+-   * may be conjunctions). */
+-  private boolean impliesConjunction(RexNode first, RexNode second) {
+-    if (implies2(first, second)) {
+-      return true;
+-    }
+-    switch (first.getKind()) {
+-    case AND:
+-      for (RexNode f : RelOptUtil.conjunctions(first)) {
+-        if (implies2(f, second)) {
+-          return true;
+-        }
+-      }
+-      break;
+-    default:
+-      break;
+-    }
+-    return false;
+-  }
+-
+-  /** Returns whether the predicate {@code first} (not a conjunction)
+-   * implies {@code second}. */
+-  private boolean implies2(RexNode first, RexNode second) {
+-    if (second.isAlwaysFalse()) { // f cannot imply s
+-      return false;
+-    }
+-
+-    // E.g. "x is null" implies "x is null".
+-    if (first.equals(second)) {
+-      return true;
+-    }
+-
+-    // Several things imply "IS NOT NULL"
+-    switch (second.getKind()) {
+-    case IS_NOT_NULL:
+-      // Suppose we know that first is strong in second; that is,
+-      // the if second is null, then first will be null.
+-      // Then, first being not null implies that second is not null.
+-      //
+-      // For example, first is "x > y", second is "x".
+-      // If we know that "x > y" is not null, we know that "x" is not null.
+-      final RexNode operand = ((RexCall) second).getOperands().get(0);
+-      final Strong strong = new Strong() {
+-        @Override public boolean isNull(RexNode node) {
+-          return node.equals(operand)
+-              || super.isNull(node);
+-        }
+-      };
+-      if (strong.isNull(first)) {
+-        return true;
+-      }
+-      break;
+-    default:
+-      break;
+-    }
+-
+-    // VisitorDataContext supplies input values but no parameter bindings.
+-    // Evaluating an unbound parameter as NULL cannot prove an implication
+-    // that must hold for every binding.
+-    if (RexUtil.containsDynamicParam(second)) {
+-      return false;
+-    }
+-
+-    // The executor cannot evaluate a sub-query or a correlation variable
+-    if (RexUtil.SubQueryFinder.find(second) != null
+-        || RexUtil.containsCorrelation(second)) {
+-      return false;
+-    }
+-
+-    final InputUsageFinder firstUsageFinder = new InputUsageFinder(builder);
+-    final InputUsageFinder secondUsageFinder = new InputUsageFinder(builder);
+-
+-    RexUtil.apply(firstUsageFinder, ImmutableList.of(), first);
+-    RexUtil.apply(secondUsageFinder, ImmutableList.of(), second);
+-
+-    // Check Support
+-    if (!checkSupport(firstUsageFinder, secondUsageFinder)) {
+-      LOGGER.warn("Support for checking {} => {} is not there", first, second);
+-      return false;
+-    }
+-
+-    ImmutableList.Builder<Set<Pair<RexInputRef, @Nullable RexNode>>> usagesBuilder =
+-        ImmutableList.builder();
+-    for (Map.Entry<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> entry
+-        : firstUsageFinder.usageMap.entrySet()) {
+-      ImmutableSet.Builder<Pair<RexInputRef, @Nullable RexNode>> usageBuilder =
+-          ImmutableSet.builder();
+-      if (!entry.getValue().usageList.isEmpty()) {
+-        entry.getValue().usageList.rightList().forEach(v ->
+-            usageBuilder.add(Pair.of(entry.getKey(), v)));
+-        usagesBuilder.add(usageBuilder.build());
+-      }
+-    }
+-
+-    final Set<List<Pair<RexInputRef, @Nullable RexNode>>> usages =
+-        Sets.cartesianProduct(usagesBuilder.build());
+-
+-    for (List<Pair<RexInputRef, @Nullable RexNode>> usageList : usages) {
+-      // Get the literals from first conjunction and executes second conjunction
+-      // using them.
+-      //
+-      // E.g., for
+-      //   x > 30 &rArr; x > 10,
+-      // we will replace x by 30 in second expression and execute it i.e.,
+-      //   30 > 10
+-      //
+-      // If it's true then we infer implication.
+-      final DataContext dataValues =
+-          VisitorDataContext.of(rowType, usageList);
+-
+-      if (!isSatisfiable(second, dataValues)) {
+-        return false;
+-      }
+-    }
+-
+-    return true;
+-  }
+-
+-  private boolean isSatisfiable(RexNode second, @Nullable DataContext dataValues) {
+-    if (dataValues == null) {
+-      return false;
+-    }
+-
+-    ImmutableList<RexNode> constExps = ImmutableList.of(second);
+-    final RexExecutable exec = RexExecutorImpl.getExecutable(builder, constExps, rowType);
+-
+-    @Nullable Object[] result;
+-    exec.setDataContext(dataValues);
+-    try {
+-      result = exec.execute();
+-    } catch (Exception e) {
+-      // TODO: CheckSupport should not allow this exception to be thrown
+-      // Need to monitor it and handle all the cases raising them.
+-      LOGGER.warn("Exception thrown while checking if => {}: {}", second, e.getMessage());
+-      return false;
+-    }
+-    return result != null
+-        && result.length == 1
+-        && result[0] instanceof Boolean
+-        && (Boolean) result[0];
+-  }
+-
+-  /**
+-   * Looks at the usage of variables in first and second conjunction to decide
+-   * whether this kind of expression is currently supported for proving first
+-   * implies second.
+-   *
+-   * <ol>
+-   * <li>Variables should be used only once in both the conjunction against
+-   * given set of operations only: &gt;, &lt;, &le;, &ge;, =; &ne;.
+-   *
+-   * <li>All the variables used in second condition should be used even in the
+-   * first.
+-   *
+-   * <li>If operator used for variable in first is op1 and op2 for second, then
+-   * we support these combination for conjunction (op1, op2) then op1, op2
+-   * belongs to one of the following sets:
+-   *
+-   * <ul>
+-   *    <li>(&lt;, &le;) X (&lt;, &le;) <i>note: X represents cartesian product</i>
+-   *    <li>(&gt; / &ge;) X (&gt;, &ge;)
+-   *    <li>(=) X (&gt;, &ge;, &lt;, &le;, =, &ne;)
+-   *    <li>(&ne;, =)
+-   * </ul>
+-   *
+-   * <li>We support at most 2 operators to be be used for a variable in first
+-   * and second usages.
+-   *
+-   * </ol>
+-   *
+-   * @return whether input usage pattern is supported
+-   */
+-  private boolean checkSupport(InputUsageFinder firstUsageFinder,
+-      InputUsageFinder secondUsageFinder) {
+-    final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> firstUsageMap =
+-        firstUsageFinder.usageMap;
+-    final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> secondUsageMap =
+-        secondUsageFinder.usageMap;
+-
+-    for (Map.Entry<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> entry
+-        : secondUsageMap.entrySet()) {
+-      final InputRefUsage<SqlOperator, @Nullable RexNode> secondUsage =
+-          entry.getValue();
+-      final PairList<SqlOperator, @Nullable RexNode> secondUsageList =
+-          secondUsage.usageList;
+-      final int secondLen = secondUsageList.size();
+-
+-      if (secondUsage.usageCount != secondLen || secondLen > 2) {
+-        return false;
+-      }
+-
+-      final InputRefUsage<SqlOperator, @Nullable RexNode> firstUsage =
+-          firstUsageMap.get(entry.getKey());
+-
+-      if (firstUsage == null
+-          || firstUsage.usageList.size() != firstUsage.usageCount
+-          || firstUsage.usageCount > 2) {
+-        return false;
+-      }
+-
+-      final PairList<SqlOperator, @Nullable RexNode> firstUsageList =
+-          firstUsage.usageList;
+-      final int firstLen = firstUsageList.size();
+-
+-      final SqlKind fKind = firstUsageList.get(0).getKey().getKind();
+-      final SqlKind sKind = secondUsageList.get(0).getKey().getKind();
+-      final SqlKind fKind2 =
+-          firstLen == 2 ? firstUsageList.get(1).getKey().getKind() : null;
+-      final SqlKind sKind2 =
+-          secondLen == 2 ? secondUsageList.get(1).getKey().getKind() : null;
+-
+-      // The first parameter of isEquivalentOp is declared @Nullable, so that a caller can
+-      // pass a kind that was not found; here both kinds are known to be present
+-      if (firstLen == 2 && secondLen == 2
+-          && fKind2 != null && sKind2 != null
+-          && !(isEquivalentOp(fKind, sKind) && isEquivalentOp(fKind2, sKind2))
+-          && !(isEquivalentOp(fKind, sKind2) && isEquivalentOp(fKind2, sKind))) {
+-        return false;
+-      } else if (firstLen == 1 && secondLen == 1
+-          && fKind != SqlKind.EQUALS && !isSupportedUnaryOperators(sKind)
+-          && !isEquivalentOp(fKind, sKind)) {
+-        return false;
+-      } else if (firstLen == 1 && secondLen == 2 && fKind != SqlKind.EQUALS) {
+-        return false;
+-      } else if (firstLen == 2 && secondLen == 1) {
+-        // Allow only cases like
+-        // x < 30 and x < 40 implies x < 70
+-        // x > 30 and x < 40 implies x < 70
+-        // But disallow cases like
+-        // x > 30 and x > 40 implies x < 70
+-        //noinspection ConstantConditions
+-        if (fKind2 != null && !isOppositeOp(fKind, fKind2) && !isSupportedUnaryOperators(sKind)
+-            && !(isEquivalentOp(fKind, fKind2) && isEquivalentOp(fKind, sKind))) {
+-          return false;
+-        }
+-        // Both endpoints of [10, 30] satisfy x <> 20, but 20 does not.
+-        // Require the excluded value to violate at least one bound.
+-        if (sKind == SqlKind.NOT_EQUALS
+-            && !certainlyExcludes(firstUsageList, secondUsageList.right(0))) {
+-          return false;
+-        }
+-      }
+-    }
+-
+-    return true;
+-  }
+-
+-  /** Returns whether {@code value} is proved to violate one of {@code bounds}.
+-   * False means the value may still lie inside. */
+-  private boolean certainlyExcludes(PairList<SqlOperator, @Nullable RexNode> bounds,
+-      @Nullable RexNode value) {
+-    if (value == null) {
+-      return false;
+-    }
+-    final RexSimplify simplify =
+-        new RexSimplify(builder, RelOptPredicateList.EMPTY, executor);
+-    return bounds.anyMatch((op, bound) -> bound != null
+-        && simplify.simplify(builder.makeCall(op, value, bound)).isAlwaysFalse());
+-  }
+-
+-  private static boolean isSupportedUnaryOperators(SqlKind kind) {
+-    switch (kind) {
+-    case IS_NOT_NULL:
+-    case IS_NULL:
+-      return true;
+-    default:
+-      return false;
+-    }
+-  }
+-
+-  private static boolean isEquivalentOp(@Nullable SqlKind fKind, SqlKind sKind) {
+-    switch (sKind) {
+-    case GREATER_THAN:
+-    case GREATER_THAN_OR_EQUAL:
+-      if (!(fKind == SqlKind.GREATER_THAN)
+-          && !(fKind == SqlKind.GREATER_THAN_OR_EQUAL)) {
+-        return false;
+-      }
+-      break;
+-    case LESS_THAN:
+-    case LESS_THAN_OR_EQUAL:
+-      if (!(fKind == SqlKind.LESS_THAN)
+-          && !(fKind == SqlKind.LESS_THAN_OR_EQUAL)) {
+-        return false;
+-      }
+-      break;
+-    default:
+-      return false;
+-    }
+-
+-    return true;
+-  }
+-
+-  private static boolean isOppositeOp(SqlKind fKind, SqlKind sKind) {
+-    switch (sKind) {
+-    case GREATER_THAN:
+-    case GREATER_THAN_OR_EQUAL:
+-      if (!(fKind == SqlKind.LESS_THAN)
+-          && !(fKind == SqlKind.LESS_THAN_OR_EQUAL)) {
+-        return false;
+-      }
+-      break;
+-    case LESS_THAN:
+-    case LESS_THAN_OR_EQUAL:
+-      if (!(fKind == SqlKind.GREATER_THAN)
+-          && !(fKind == SqlKind.GREATER_THAN_OR_EQUAL)) {
+-        return false;
+-      }
+-      break;
+-    default:
+-      return false;
+-    }
+-    return true;
+-  }
+-
+-  private static boolean validate(RexNode first, RexNode second) {
+-    return first instanceof RexCall && second instanceof RexCall;
+-  }
+-
+-  /**
+-   * Visitor that builds a usage map of inputs used by an expression.
+-   *
+-   * <p>E.g: for x &gt; 10 AND y &lt; 20 AND x = 40, usage map is as follows:
+-   * <ul>
+-   * <li>key: x value: {(&gt;, 10),(=, 40), usageCount = 2}
+-   * <li>key: y value: {(&gt;, 20), usageCount = 1}
+-   * </ul>
+-   */
+-  private static class InputUsageFinder extends RexVisitorImpl<@Nullable Void> {
+-    final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> usageMap =
+-        new HashMap<>();
+-    final RexBuilder builder;
+-
+-    InputUsageFinder(RexBuilder builder) {
+-      super(true);
+-      this.builder = builder;
+-    }
+-
+-    @Override public Void visitInputRef(RexInputRef inputRef) {
+-      InputRefUsage<SqlOperator, @Nullable RexNode> inputRefUse = getUsageMap(inputRef);
+-      inputRefUse.usageCount++;
+-      return null;
+-    }
+-
+-    @Override public Void visitCall(RexCall call) {
+-      switch (call.getOperator().getKind()) {
+-      case GREATER_THAN:
+-      case GREATER_THAN_OR_EQUAL:
+-      case LESS_THAN:
+-      case LESS_THAN_OR_EQUAL:
+-      case EQUALS:
+-      case NOT_EQUALS:
+-        updateBinaryOpUsage(call);
+-        break;
+-      case IS_NULL:
+-      case IS_NOT_NULL:
+-        updateUnaryOpUsage(call);
+-        break;
+-      case NOT:
+-        return visitNot(call);
+-      default:
+-      }
+-      return super.visitCall(call);
+-    }
+-
+-    /** Rewrites {@code NOT(a = b)} to its positive form {@code a <> b}; for anything
+-     * else, leaves the usage unrecorded so {@code checkSupport()} declines rather
+-     * than guess. */
+-    private @Nullable Void visitNot(RexCall call) {
+-      final RexNode operand = call.getOperands().get(0);
+-      if (operand instanceof RexCall) {
+-        final RexNode negated = RexUtil.negate(builder, (RexCall) operand);
+-        if (negated != null) {
+-          return negated.accept(this);
+-        }
+-      }
+-      return null;
+-    }
+-
+-    private void updateUnaryOpUsage(RexCall call) {
+-      final List<RexNode> operands = call.getOperands();
+-      RexNode first = RexUtil.removeCast(operands.get(0));
+-
+-      if (first.isA(SqlKind.INPUT_REF)) {
+-        updateUsage(call.getOperator(), (RexInputRef) first, null);
+-      }
+-    }
+-
+-    private void updateBinaryOpUsage(RexCall call) {
+-      final List<RexNode> operands = call.getOperands();
+-      RexNode first = RexUtil.removeCast(operands.get(0));
+-      RexNode second = RexUtil.removeCast(operands.get(1));
+-
+-      if (first.isA(SqlKind.INPUT_REF)
+-          && second.isA(SqlKind.LITERAL)) {
+-        updateUsage(call.getOperator(), (RexInputRef) first, second);
+-      }
+-
+-      if (first.isA(SqlKind.LITERAL)
+-          && second.isA(SqlKind.INPUT_REF)) {
+-        updateUsage(requireNonNull(call.getOperator().reverse()),
+-            (RexInputRef) second, first);
+-      }
+-    }
+-
+-    private void updateUsage(SqlOperator op, RexInputRef inputRef,
+-        @Nullable RexNode literal) {
+-      final InputRefUsage<SqlOperator, @Nullable RexNode> inputRefUse =
+-          getUsageMap(inputRef);
+-      inputRefUse.usageList.add(op, literal);
+-    }
+-
+-    private InputRefUsage<SqlOperator, @Nullable RexNode> getUsageMap(RexInputRef rex) {
+-      InputRefUsage<SqlOperator, @Nullable RexNode> inputRefUse = usageMap.get(rex);
+-      if (inputRefUse == null) {
+-        inputRefUse = new InputRefUsage<>();
+-        usageMap.put(rex, inputRefUse);
+-      }
+-
+-      return inputRefUse;
+-    }
+-  }
+-
+-  /**
+-   * Usage of a {@link RexInputRef} in an expression.
+-   *
+-   * @param <T1> left type
+-   * @param <T2> right type */
+-  private static class InputRefUsage<T1 extends @Nullable Object, T2 extends @Nullable Object> {
+-    private final PairList<T1, T2> usageList = PairList.of();
+-    private int usageCount = 0;
++    return new RexSimplify(builder, RelOptPredicateList.EMPTY, executor)
++        .definitelyImplies(first, second);
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+index c08c28827..7a578603c 100644
+--- a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
++++ b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+@@ -1172,8 +1172,7 @@ public class SubstitutionVisitor {
+             // Compensate the residual filtering condition.
+             compenCond = shuttle.apply(splitted);
+           }
+-        } else if (implies(
+-            call.getCluster(), queryCond, targetCond, query.getInput().rowType)) {
++        } else if (call.getSimplify().definitelyImplies(queryCond, targetCond)) {
+           // Fail to split filtering condition, but implies that target contains
+           // all lines of query, thus just set compensating filtering condition
+           // as the filtering condition of query.
+@@ -1824,16 +1823,6 @@ public class SubstitutionVisitor {
+     };
+   }
+ 
+-  /** Check if condition cond0 implies cond1. */
+-  private static boolean implies(
+-      RelOptCluster cluster, RexNode cond0, RexNode cond1, RelDataType rowType) {
+-    RexExecutor rexImpl =
+-        Util.first(cluster.getPlanner().getExecutor(), RexUtil.EXECUTOR);
+-    RexImplicationChecker rexImplicationChecker =
+-        new RexImplicationChecker(cluster.getRexBuilder(), rexImpl, rowType);
+-    return rexImplicationChecker.implies(cond0, cond1);
+-  }
+-
+   /** Check if join condition only references RexInputRef. */
+   private static boolean referenceByMapping(
+       RexNode joinCondition, List<RexNode>... projectsOfInputs) {
+@@ -2151,8 +2140,8 @@ public class SubstitutionVisitor {
+       return false;
+     }
+ 
+-    return implies(rel0.cluster, ((MutableFilter) rel0).condition,
+-        ((MutableFilter) rel).condition, rel.rowType);
++    return simplify.definitelyImplies(((MutableFilter) rel0).condition,
++        ((MutableFilter) rel).condition);
+   }
+ 
+   /** Returns whether two relational expressions have the same row-type. */
+diff --git a/core/src/main/java/org/apache/calcite/plan/VisitorDataContext.java b/core/src/main/java/org/apache/calcite/plan/VisitorDataContext.java
+index 545c24921..196293488 100644
+--- a/core/src/main/java/org/apache/calcite/plan/VisitorDataContext.java
++++ b/core/src/main/java/org/apache/calcite/plan/VisitorDataContext.java
+@@ -46,7 +46,12 @@ import static java.util.Objects.requireNonNull;
+ 
+ /**
+  * DataContext for evaluating a RexExpression.
++ *
++ * @deprecated Calcite no longer uses this class. To prove that one condition
++ * implies another, use
++ * {@link org.apache.calcite.rex.RexSimplify#definitelyImplies(RexNode, RexNode)}.
+  */
++@Deprecated // to be removed before 2.0
+ public class VisitorDataContext implements DataContext {
+   private static final CalciteLogger LOGGER =
+       new CalciteLogger(LoggerFactory.getLogger(VisitorDataContext.class.getName()));
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
+index ab6ff2b93..4b9ce9fca 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java
+@@ -20,7 +20,6 @@ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptPredicateList;
+ import org.apache.calcite.plan.RelOptUtil;
+-import org.apache.calcite.plan.RexImplicationChecker;
+ import org.apache.calcite.plan.Strong;
+ import org.apache.calcite.plan.volcano.RelSubset;
+ import org.apache.calcite.rel.RelNode;
+@@ -497,8 +496,8 @@ public class RelMdPredicates
+     final RexExecutor executor =
+         Util.first(intersect.getCluster().getPlanner().getExecutor(), RexUtil.EXECUTOR);
+ 
+-    final RexImplicationChecker rexImplicationChecker =
+-        new RexImplicationChecker(rexBuilder, executor, intersect.getRowType());
++    final RexSimplify simplify =
++        new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, executor);
+ 
+     Set<RexNode> finalPredicates = new HashSet<>();
+ 
+@@ -510,14 +509,14 @@ public class RelMdPredicates
+ 
+       for (RexNode pred : info.pulledUpPredicates) {
+         if (finalPredicates.stream().anyMatch(
+-            finalPred -> rexImplicationChecker.implies(finalPred, pred))) {
++            finalPred -> simplify.definitelyImplies(finalPred, pred))) {
+           // There's already a stricter predicate in finalPredicates,
+           // thus no need to count this one.
+           continue;
+         }
+         // Remove looser predicate and add this one into finalPredicates
+         finalPredicates = finalPredicates.stream()
+-            .filter(finalPred -> !rexImplicationChecker.implies(pred, finalPred))
++            .filter(finalPred -> !simplify.definitelyImplies(pred, finalPred))
+             .collect(Collectors.toSet());
+         finalPredicates.add(pred);
+       }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+index 8b8ab8edb..f054a4178 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexSimplify.java
+@@ -271,6 +271,48 @@ public class RexSimplify {
+     return simplified;
+   }
+ 
++  /** Returns whether {@code first} implies {@code second}: each row for which
++   * {@code first} is TRUE makes {@code second} TRUE.
++   *
++   * <p>A result of false means that the implication is not proved. It can
++   * still hold. The predicates of this {@code RexSimplify} are assumed TRUE.
++   *
++   * @param first  Condition that is assumed TRUE
++   * @param second Condition to prove TRUE
++   */
++  public boolean definitelyImplies(RexNode first, RexNode second) {
++    switch (second.getKind()) {
++    case AND:
++      // first => (a AND b) holds exactly when first => a and first => b
++      return RelOptUtil.conjunctions(second).stream()
++          .allMatch(e -> definitelyImplies(first, e));
++    case OR:
++      // first => a is enough to prove first => (a OR b)
++      if (RelOptUtil.disjunctions(second).stream()
++          .anyMatch(e -> definitelyImplies(first, e))) {
++        return true;
++      }
++      break;
++    default:
++      break;
++    }
++    // (a OR b) => second holds exactly when a => second and b => second
++    if (first.getKind() == SqlKind.OR
++        && RelOptUtil.disjunctions(first).stream()
++            .allMatch(e -> definitelyImplies(e, second))) {
++      return true;
++    }
++    // "(second) IS NOT TRUE" rewritten as "(NOT (second)) OR ((second) IS NULL)",
++    // which simplification can reduce
++    final RexNode secondNotTrue =
++        rexBuilder.makeCall(SqlStdOperatorTable.OR,
++            rexBuilder.makeCall(SqlStdOperatorTable.NOT, second),
++            rexBuilder.makeCall(SqlStdOperatorTable.IS_NULL, second));
++    final RexNode refutation =
++        rexBuilder.makeCall(SqlStdOperatorTable.AND, first, secondNotTrue);
++    return simplifyUnknownAsFalse(refutation).isAlwaysFalse();
++  }
++
+   /** Internal method to simplify an expression.
+    *
+    * <p>Unlike the public {@link #simplify(RexNode)}
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index 0d75ac825..ae46cd47e 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.sql2rel;
+ 
+ import org.apache.calcite.avatica.util.DateTimeUtils;
+ import org.apache.calcite.avatica.util.TimeUnit;
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+@@ -81,6 +82,7 @@ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.implicit.TypeCoercion;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+ 
+@@ -1402,6 +1404,29 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+     return exprs;
+   }
+ 
++  /** Returns the type in which to compare operands of the given types, as
++   * {@link TypeCoercion#commonTypeForBinaryComparison} chooses it for their
++   * SQL types, or null. For example, a Java {@code float} compares as REAL.
++   * Returns null if type coercion is disabled. */
++  private static @Nullable RelDataType commonComparisonType(
++      SqlRexContext cx, List<RelDataType> types) {
++    if (!cx.getValidator().config().typeCoercionEnabled()) {
++      return null;
++    }
++    final TypeCoercion typeCoercion = cx.getValidator().getTypeCoercion();
++    final RelDataTypeFactory typeFactory = cx.getTypeFactory();
++    RelDataType commonType = JavaTypeFactoryImpl.toSql(typeFactory, types.get(0));
++    for (RelDataType type : Util.skip(types)) {
++      commonType =
++          typeCoercion.commonTypeForBinaryComparison(commonType,
++              JavaTypeFactoryImpl.toSql(typeFactory, type));
++      if (commonType == null) {
++        return null;
++      }
++    }
++    return commonType;
++  }
++
+   private static @Nullable RelDataType consistentType(SqlRexContext cx,
+       SqlOperandTypeChecker.Consistency consistency, List<RelDataType> types) {
+     switch (consistency) {
+@@ -1412,6 +1437,10 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+         // All arguments are of same family. No need for explicit casts.
+         return null;
+       }
++      final RelDataType commonType = commonComparisonType(cx, types);
++      if (commonType != null) {
++        return commonType;
++      }
+       final List<RelDataType> nonCharacterTypes = new ArrayList<>();
+       for (RelDataType type : types) {
+         if (type.getFamily() != SqlTypeFamily.CHARACTER) {
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 8a31d6be1..547f6108b 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -5919,6 +5919,22 @@ public class JdbcTest {
+             "should fail with 'not a number' sql error while converting text to number");
+   }
+ 
++  /** A comparison of a Java-typed column with a literal of another type must
++   * use the type that the validator chooses for the equivalent SQL type.
++   * "salary" is a Java {@code float}, that is, REAL; the validator compares
++   * REAL with DECIMAL as REAL. */
++  @Test void testCompareJavaFloatAsSqlReal() {
++    // CAST(11500.0000001 AS REAL) is 11500, so the employee whose salary is
++    // 11500 satisfies neither condition
++    final String sqlReal = "select count(*) as c\n"
++        + "from (select cast(\"salary\" as real) as s from \"hr\".\"emps\")\n"
++        + "where s < 11500.0000001";
++    final String javaFloat = "select count(*) as c from \"hr\".\"emps\"\n"
++        + "where \"salary\" < 11500.0000001";
++    CalciteAssert.hr().query(sqlReal).returns("C=3\n");
++    CalciteAssert.hr().query(javaFloat).returns("C=3\n");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1015">[CALCITE-1015]
+    * OFFSET 0 causes AssertionError</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+index dc9a709f4..71dbc32f1 100644
+--- a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+@@ -16,7 +16,6 @@
+  */
+ package org.apache.calcite.test;
+ import org.apache.calcite.avatica.util.TimeUnitRange;
+-import org.apache.calcite.plan.RexImplicationChecker;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+@@ -37,6 +36,8 @@ import com.google.common.collect.ImmutableList;
+ 
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.List;
++
+ import static org.apache.calcite.test.RexImplicationCheckerFixtures.Fixture;
+ 
+ import static org.hamcrest.CoreMatchers.is;
+@@ -44,7 +45,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.Matchers.hasToString;
+ 
+ /**
+- * Unit tests for {@link RexImplicationChecker}.
++ * Unit tests for {@link RexSimplify#definitelyImplies}.
+  */
+ public class RexImplicationCheckerTest {
+   //~ Instance fields --------------------------------------------------------
+@@ -67,7 +68,8 @@ public class RexImplicationCheckerTest {
+     f.checkImplies(iGe30, iGt10);
+     f.checkImplies(iEq30, iGt10);
+     f.checkNotImplies(iGt10, iEq30);
+-    f.checkNotImplies(iGt10, iNe10);
++    // i > 10 excludes 10; i >= 10 does not
++    f.checkImplies(iGt10, iNe10);
+     f.checkNotImplies(iGe10, iNe10);
+     // identity
+     f.checkImplies(iGt10, iGt10);
+@@ -90,7 +92,8 @@ public class RexImplicationCheckerTest {
+     f.checkImplies(iEq10, iLt30);
+     f.checkNotImplies(iLt30, iEq10);
+     f.checkNotImplies(iLt10, iEq10);
+-    f.checkNotImplies(iLt10, iNe10);
++    // i < 10 excludes 10; i <= 10 does not
++    f.checkImplies(iLt10, iNe10);
+     f.checkNotImplies(iLe10, iNe10);
+     // identity
+     f.checkImplies(iLt10, iLt10);
+@@ -155,6 +158,58 @@ public class RexImplicationCheckerTest {
+     f.checkNotImplies(f.not(iGt10AndLt30), iLe10);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8042">[CALCITE-8042]
++   * RexImplicationChecker infers bounds from comparisons that need not
++   * hold</a>. */
++  @Test void testComparisonInsideCase() {
++    final Fixture f = new Fixture();
++    final RexNode iGt5 = f.gt(f.i, f.literal(5));
++    final RexNode iGt10 = f.gt(f.i, f.literal(10));
++    // "CASE WHEN i > 20 THEN 0 ELSE 1 END = 1" is TRUE for i = 5 and
++    // FALSE for i = 30, so "i > 20" is not a bound of it
++    final RexNode caseEq1 =
++        f.eq(
++            f.rexBuilder.makeCall(SqlStdOperatorTable.CASE,
++                f.gt(f.i, f.literal(20)), f.literal(0), f.literal(1)),
++            f.literal(1));
++    // i = 30 satisfies "i > 10" and not the CASE predicate
++    f.checkNotImplies(iGt10, caseEq1);
++    // i = 5 satisfies the CASE predicate and not "i > 10"
++    f.checkNotImplies(caseEq1, iGt10);
++    // "i > 10" is a conjunct, so it holds
++    f.checkImplies(f.and(iGt10, caseEq1), iGt5);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8042">[CALCITE-8042]
++   * RexImplicationChecker infers bounds from comparisons that need not
++   * hold</a>. A comparison tested by a boolean operator is a bound. */
++  @Test void testComparisonUnderBooleanTest() {
++    final Fixture f = new Fixture();
++    final RexNode iGt5 = f.gt(f.i, f.literal(5));
++    final RexNode iGt10 = f.gt(f.i, f.literal(10));
++    final RexNode iLt15 = f.lt(f.i, f.literal(15));
++    final RexNode trueLiteral = f.rexBuilder.makeLiteral(true);
++    final RexNode falseLiteral = f.rexBuilder.makeLiteral(false);
++
++    // Each of these is TRUE only when "i > 10" is TRUE
++    f.checkImplies(f.eq(iGt10, trueLiteral), iGt5);
++    f.checkImplies(
++        f.rexBuilder.makeCall(SqlStdOperatorTable.IS_TRUE, iGt10), iGt5);
++
++    // Each of these is TRUE only when "i <= 10" is TRUE; i = 0 satisfies
++    // them and not "i > 5"
++    final List<RexNode> iLe10Forms =
++        ImmutableList.of(f.eq(falseLiteral, iGt10),
++            f.rexBuilder.makeCall(SqlStdOperatorTable.IS_FALSE, iGt10),
++            f.not(iGt10));
++    for (RexNode iLe10 : iLe10Forms) {
++      f.checkImplies(iLe10, iLt15);
++      f.checkNotImplies(iLe10, iGt5);
++    }
++  }
++
+   // Simple Tests for DataTypes
+   @Test void testSimpleDec() {
+     final Fixture f = new Fixture();
+@@ -213,15 +268,13 @@ public class RexImplicationCheckerTest {
+     final Fixture f = new Fixture();
+     final RelDataType rowType = f.typeFactory.builder()
+         .add("c", SqlTypeName.CHAR, 3).nullable(true).build();
+-    final RexImplicationChecker checker =
+-        new RexImplicationChecker(f.rexBuilder, f.executor, rowType);
+     final RexNode c = RexInputRef.of(0, rowType);
+     final RexNode abc = f.charLiteral("abc");
+     final RexNode leAaa = f.le(c, f.charLiteral("aaa"));
+     final RexNode leAbc = f.le(c, abc);
+-    assertThat(checker.implies(leAbc, leAaa), is(false));
+-    assertThat(checker.implies(leAaa, leAbc), is(true));
+-    assertThat(checker.implies(f.eq(c, abc), f.ne(c, abc)), is(false));
++    f.checkNotImplies(leAbc, leAaa);
++    f.checkImplies(leAaa, leAbc);
++    f.checkNotImplies(f.eq(c, abc), f.ne(c, abc));
+   }
+ 
+   @Test void testSimpleString() {
+diff --git a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+index 813624b8f..1993bf6a5 100644
+--- a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+@@ -90,6 +90,7 @@ import org.apache.calcite.sql2rel.SqlToRelConverter;
+ import org.apache.calcite.sql2rel.StandardConvertletTable;
+ import org.apache.calcite.test.CalciteAssert;
+ import org.apache.calcite.test.RelBuilderTest;
++import org.apache.calcite.test.schemata.hr.HrSchema;
+ import org.apache.calcite.test.schemata.tpch.TpchSchema;
+ import org.apache.calcite.util.Optionality;
+ import org.apache.calcite.util.Smalls;
+@@ -185,6 +186,27 @@ class PlannerTest {
+         + "    LogicalTableScan(table=[[hr, emps]])\n");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8042">[CALCITE-8042]
++   * RexImplicationChecker infers bounds from comparisons that need not
++   * hold</a>. Converting a comparison to relational algebra works when type
++   * coercion is disabled. */
++  @Test void testComparisonWithoutTypeCoercion() throws Exception {
++    final SchemaPlus hr = Frameworks.createRootSchema(true)
++        .add("hr", new ReflectiveSchema(new HrSchema()));
++    final FrameworkConfig config = Frameworks.newConfigBuilder()
++        .defaultSchema(hr)
++        .sqlValidatorConfig(
++            SqlValidator.Config.DEFAULT.withTypeCoercionEnabled(false))
++        .build();
++
++    try (Planner planner = Frameworks.getPlanner(config)) {
++      final String sql =
++          "select * from \"emps\" where \"salary\" < 11500.0000001";
++      planner.rel(planner.validate(planner.parse(sql)));
++    }
++  }
++
+   private String toString(RelNode rel) {
+     return Util.toLinux(
+         RelOptUtil.dumpPlan("", rel, SqlExplainFormat.TEXT,
+diff --git a/core/src/test/resources/log4j2-test.xml b/core/src/test/resources/log4j2-test.xml
+index d051a3981..7e5b9473b 100644
+--- a/core/src/test/resources/log4j2-test.xml
++++ b/core/src/test/resources/log4j2-test.xml
+@@ -30,7 +30,6 @@
+     <!-- [CALCITE-2519] Silence ERROR logs from CalciteException, SqlValidatorException during tests -->
+     <logger name="org.apache.calcite.runtime.CalciteException" level="FATAL"/>
+     <logger name="org.apache.calcite.sql.validate.SqlValidatorException" level="ERROR"/>
+-    <logger name="org.apache.calcite.plan.RexImplicationChecker" level="FATAL"/>
+     <logger name="org.apache.calcite.test.SqlOperatorTest" level="FATAL"/>
+     <!-- [CALCITE-4858] Silence anything but errors -->
+     <logger name="org.apache.calcite.plan.VisitorDataContext" level="ERROR"/>
+diff --git a/server/src/test/resources/log4j2-test.xml b/server/src/test/resources/log4j2-test.xml
+index 243251d79..0d1da3969 100644
+--- a/server/src/test/resources/log4j2-test.xml
++++ b/server/src/test/resources/log4j2-test.xml
+@@ -29,6 +29,5 @@
+     </Root>
+ 
+     <logger name="hsqldb.db" level="WARN"/>
+-    <logger name="org.apache.calcite.plan.RexImplicationChecker" level="ERROR"/>
+   </Loggers>
+ </Configuration>
+diff --git a/testkit/src/main/java/org/apache/calcite/test/RexImplicationCheckerFixtures.java b/testkit/src/main/java/org/apache/calcite/test/RexImplicationCheckerFixtures.java
+index ed663da31..aab559655 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/RexImplicationCheckerFixtures.java
++++ b/testkit/src/main/java/org/apache/calcite/test/RexImplicationCheckerFixtures.java
+@@ -19,7 +19,6 @@ package org.apache.calcite.test;
+ import org.apache.calcite.DataContexts;
+ import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.plan.RelOptPredicateList;
+-import org.apache.calcite.plan.RexImplicationChecker;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+@@ -46,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ /**
+- * Fixtures for verifying {@link RexImplicationChecker}.
++ * Fixtures for verifying {@link RexSimplify#definitelyImplies}.
+  */
+ public interface RexImplicationCheckerFixtures {
+   /** Contains all the nourishment a test case could possibly need.
+@@ -84,7 +83,6 @@ public interface RexImplicationCheckerFixtures {
+     public final RexNode t; // a field of Java type "Time"
+     public final RexNode str; // a field of Java type "String"
+ 
+-    public final RexImplicationChecker checker;
+     public final RelDataType rowType;
+     public final RexExecutorImpl executor;
+     public final RexSimplify simplify;
+@@ -140,7 +138,6 @@ public interface RexImplicationCheckerFixtures {
+       simplify =
+           new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, executor)
+               .withParanoid(true);
+-      checker = new RexImplicationChecker(rexBuilder, executor, rowType);
+     }
+ 
+     public RexInputRef ref(int i, RelDataType type) {
+@@ -241,13 +238,18 @@ public interface RexImplicationCheckerFixtures {
+       return rexBuilder.makeCast(type, exp, true, false);
+     }
+ 
++    // Paranoid mode cannot enumerate values of every type in this row
++    private boolean implies(RexNode node1, RexNode node2) {
++      return simplify.withParanoid(false).definitelyImplies(node1, node2);
++    }
++
+     void checkImplies(RexNode node1, RexNode node2) {
+-      assertTrue(checker.implies(node1, node2),
++      assertTrue(implies(node1, node2),
+           () -> node1 + " does not imply " + node2 + " when it should");
+     }
+ 
+     void checkNotImplies(RexNode node1, RexNode node2) {
+-      assertFalse(checker.implies(node1, node2),
++      assertFalse(implies(node1, node2),
+           () -> node1 + " does implies " + node2 + " when it should not");
+     }
+   }

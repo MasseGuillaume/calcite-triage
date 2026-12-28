@@ -1,0 +1,472 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 7af554ea8..840f4c441 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -202,6 +202,7 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.MAX_BY;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.MD5;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.MIN_BY;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.MONTHNAME;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.NAMED_STRUCT;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.OFFSET;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.ORDINAL;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.PARSE_DATE;
+@@ -797,6 +798,8 @@ public class RexImpTable {
+       map.put(ARRAY_VALUE_CONSTRUCTOR, value);
+       defineMethod(ARRAY, BuiltInMethod.ARRAYS_AS_LIST.method, NullPolicy.NONE);
+ 
++      map.put(NAMED_STRUCT, new NamedStructImplementor());
++
+       // ITEM operator
+       map.put(ITEM, new ItemImplementor());
+       // BigQuery array subscript operators
+@@ -2562,6 +2565,32 @@ public class RexImpTable {
+     }
+   }
+ 
++  /** Implementor for {@link org.apache.calcite.sql.fun.SqlLibraryOperators.NAMED_STRUCT}. */
++  private static class NamedStructImplementor extends MethodImplementor {
++
++    NamedStructImplementor() {
++      super(BuiltInMethod.ARRAY.method, NullPolicy.STRICT, false);
++    }
++
++    @Override Expression implementSafe(RexToLixTranslator translator,
++        RexCall call, List<Expression> argValueList) {
++
++      assert argValueList.size() % 2 == 0;
++
++      final List<Expression> newOperands = new ArrayList<>(argValueList.size() / 2);
++
++      int i = 0;
++      for (Expression exp : argValueList) {
++        if (i % 2 == 1) {
++          newOperands.add(exp);
++        }
++        i += 1;
++      }
++
++      return super.implementSafe(translator, call, newOperands);
++    }
++  }
++
+   /** Implementor for a function that generates calls to a given method. */
+   private static class MethodImplementor extends AbstractRexCallImplementor {
+     protected final Method method;
+@@ -3304,22 +3333,66 @@ public class RexImpTable {
+ 
+     @Override Expression implementSafe(final RexToLixTranslator translator,
+         final RexCall call, final List<Expression> argValueList) {
++
++      assert argValueList.size() == 2;
++      assert call.getOperands().size() == 2;
++
++      final RexNode expression = call.getOperands().get(0);
++      final RexNode field = call.getOperands().get(1);
++
++      final SqlTypeName expressionType = expression.getType().getSqlTypeName();
++      final SqlTypeName fieldType = field.getType().getSqlTypeName();
++
++      final Expression expression0 = argValueList.get(0);
++      final Type expressionPhysicalType = expression0.getType();
++
+       final AbstractRexCallImplementor implementor =
+-          getImplementor(call.getOperands().get(0).getType().getSqlTypeName());
++          getImplementor(expressionType, expressionPhysicalType, fieldType);
++
++      if (isRowStructFieldAccess(expressionType, expressionPhysicalType, fieldType)) {
++        final BlockBuilder blockBuilder = translator.getBlockBuilder();
++
++        final Expression allFields =
++            blockBuilder.append("allFields", Expressions.new_(ArrayList.class),
++                false);
++
++        for (String fieldName : expression.getType().getFieldNames()) {
++          blockBuilder.add(
++              Expressions.statement(
++                  Expressions.call(allFields, BuiltInMethod.COLLECTION_ADD.method,
++                      Expressions.constant(fieldName))));
++        }
++
++        argValueList.add(allFields);
++      }
++
+       return implementor.implementSafe(translator, call, argValueList);
+     }
+ 
++    // Struct can have a physical type backed by a Java Class or a ROW
++    private boolean isRowStructFieldAccess(SqlTypeName expressionType,
++        Type expressionPhysicalType, SqlTypeName fieldType) {
++      return expressionType == SqlTypeName.ROW
++          && (fieldType == SqlTypeName.CHAR || fieldType == SqlTypeName.VARCHAR)
++          && expressionPhysicalType == Object[].class;
++    }
++
+     // This helper returns the appropriate implementor based on the collection type.
+     // Arrays use the specific ArrayItemImplementor while maps and other collection types
+     // use the general MethodImplementor.
+-    private AbstractRexCallImplementor getImplementor(SqlTypeName sqlTypeName) {
+-      switch (sqlTypeName) {
++    private AbstractRexCallImplementor getImplementor(SqlTypeName expressionType,
++        Type expressionPhysicalType, SqlTypeName fieldType) {
++      switch (expressionType) {
+       case ARRAY:
+         return new ArrayItemImplementor();
+       case MAP:
+         return new MethodImplementor(BuiltInMethod.MAP_ITEM.method, nullPolicy, false);
+       default:
+-        return new MethodImplementor(BuiltInMethod.ANY_ITEM.method, nullPolicy, false);
++        if (isRowStructFieldAccess(expressionType, expressionPhysicalType, fieldType)) {
++          return new MethodImplementor(BuiltInMethod.STRUCT_ITEM.method, nullPolicy, false);
++        } else {
++          return new MethodImplementor(BuiltInMethod.ANY_ITEM.method, nullPolicy, false);
++        }
+       }
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 1b267bc59..7dd359ec9 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -705,6 +705,15 @@ public interface CalciteResource {
+   @BaseMessage("Function ''{0}'' should all be of type map, but it is ''{1}''")
+   ExInst<SqlValidatorException> typesShouldAllBeMap(String funcName, String type);
+ 
++  @BaseMessage("NAMED_STRUCT requires an even number for arguments")
++  ExInst<SqlValidatorException> namedStructRequiresEvenNumberOfArgs();
++
++  @BaseMessage("NAMED_STRUCT key is not a string literal, found type ''{0}''")
++  ExInst<SqlValidatorException> namedStructRequiresLiteralStringKeysGotOtherType(String tpe);
++
++  @BaseMessage("NAMED_STRUCT key is not a string literal, got an expression")
++  ExInst<SqlValidatorException> namedStructRequiresLiteralStringKeysGotExpression();
++
+   @BaseMessage("Incompatible types")
+   ExInst<SqlValidatorException> incompatibleTypes();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index ee2516a46..ec1b45077 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -3858,6 +3858,23 @@ public class SqlFunctions {
+     return arrayItem(list, item, offset, safe);
+   }
+ 
++  /** As {@link #arrayItem} method, but allows array to be nullable. */
++  public static @Nullable Object structItemOptional(@Nullable Object object,
++      @Nullable String field, @Nullable List allFields) {
++    if (object == null) {
++      return null;
++    }
++    if (field == null) {
++      return null;
++    }
++    if (allFields == null) {
++      return null;
++    }
++    int index = allFields.indexOf(field);
++
++    return structAccess(object, index, field);
++  }
++
+   /** As {@link #mapItem} method, but allows map to be nullable. */
+   public static @Nullable Object mapItemOptional(@Nullable Map map,
+       Object item) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/NamedStructUtils.java b/core/src/main/java/org/apache/calcite/sql/fun/NamedStructUtils.java
+new file mode 100644
+index 000000000..80f08b8fb
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/NamedStructUtils.java
+@@ -0,0 +1,106 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.sql.SqlBasicFunction;
++import org.apache.calcite.sql.SqlCallBinding;
++import org.apache.calcite.sql.SqlOperandCountRange;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlOperatorBinding;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
++import org.apache.calcite.util.NlsString;
++import org.apache.calcite.util.Static;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Utilities to register NAMED_STRUCT function.
++ */
++public class NamedStructUtils {
++
++  private NamedStructUtils() {
++    throw new UnsupportedOperationException("This is a utility class and cannot be instantiated");
++  }
++
++  public static SqlBasicFunction create() {
++    return SqlBasicFunction.create(
++      "NAMED_STRUCT",
++      NamedStructUtils::returnType,
++      OPERAND_TYPE_CHECKER);
++  }
++
++  private static RelDataType returnType(SqlOperatorBinding operatorBinding) {
++    final List<String> keys = new ArrayList<String>();
++    final List<RelDataType> values = new ArrayList<RelDataType>();
++    int i = 0;
++    for (RelDataType type : operatorBinding.collectOperandTypes()) {
++      if (i % 2 == 0) {
++        Object key = operatorBinding.getOperandLiteralValue(i, Object.class);
++        if (key == null) {
++          throw operatorBinding.newError(
++            Static.RESOURCE.namedStructRequiresLiteralStringKeysGotExpression());
++        }
++        if (key instanceof NlsString) {
++          keys.add(((NlsString) key).getValue());
++        } else {
++          String tpe = key.getClass().getSimpleName();
++          throw operatorBinding.newError(
++            Static.RESOURCE.namedStructRequiresLiteralStringKeysGotOtherType(tpe));
++        }
++
++      } else {
++        values.add(type);
++      }
++      i++;
++    }
++    final RelDataTypeFactory typeFactory = operatorBinding.getTypeFactory();
++    return typeFactory.createStructType(values, keys);
++  }
++
++  private static final SqlOperandTypeChecker TWO_OR_MORE =
++      OperandTypes.variadic(SqlOperandCountRanges.from(2));
++
++  private static final SqlOperandTypeChecker OPERAND_TYPE_CHECKER =
++      new SqlOperandTypeChecker() {
++        @Override public boolean checkOperandTypes(
++            SqlCallBinding callBinding,
++            boolean throwOnFailure) {
++          final boolean isRangeOk = TWO_OR_MORE.checkOperandTypes(callBinding, throwOnFailure);
++          final int operandCount = callBinding.operands().size();
++          final boolean isEvenNumberOfArgs = operandCount % 2 != 0;
++
++          if (throwOnFailure && isEvenNumberOfArgs) {
++            throw callBinding.newError(Static.RESOURCE.namedStructRequiresEvenNumberOfArgs());
++          }
++
++          return isRangeOk && isEvenNumberOfArgs;
++        }
++
++        @Override public SqlOperandCountRange getOperandCountRange() {
++          return TWO_OR_MORE.getOperandCountRange();
++        }
++
++        @Override public String getAllowedSignatures(SqlOperator op, String opName) {
++          return opName + "(...)";
++        }
++      };
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index 58fbaab72..45379efb1 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -954,6 +954,10 @@ public abstract class SqlLibraryOperators {
+           .withOperandTypeInference(InferTypes.RETURN_TYPE)
+           .withKind(SqlKind.CONCAT_WS_MSSQL);
+ 
++  /** The "NAMED_STRUCT( {name1, value1} [, ...] )" function (Spark).*/
++  @LibraryOperator(libraries = {SPARK})
++  public static final SqlFunction NAMED_STRUCT = NamedStructUtils.create();
++
+   private static RelDataType arrayReturnType(SqlOperatorBinding opBinding) {
+     RelDataType type =
+         opBinding.getOperandCount() > 0
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 1b49de90b..60c2ce9f5 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -347,6 +347,7 @@ public enum BuiltInMethod {
+       int.class, boolean.class),
+   MAP_ITEM(SqlFunctions.class, "mapItemOptional", Map.class, Object.class),
+   ANY_ITEM(SqlFunctions.class, "itemOptional", Object.class, Object.class),
++  STRUCT_ITEM(SqlFunctions.class, "structItemOptional", Object.class, String.class, List.class),
+   UPPER(SqlFunctions.class, "upper", String.class),
+   LOWER(SqlFunctions.class, "lower", String.class),
+   ASCII(SqlFunctions.class, "ascii", String.class),
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index ca9003edf..82b9e3b30 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -229,6 +229,9 @@ PersonalitySupportsLabels=Personality does not support labels
+ DuplicateNameInColumnList=Duplicate name ''{0}'' in column list
+ RequireAtLeastOneArg=Require at least 1 argument
+ MapRequiresTwoOrMoreArgs=Map requires at least 2 arguments
++NamedStructRequiresEvenNumberOfArgs=NAMED_STRUCT requires an even number for arguments
++NamedStructRequiresLiteralStringKeysGotOtherType=NAMED_STRUCT key is not a string literal, found type ''{0}''
++NamedStructRequiresLiteralStringKeysGotExpression=NAMED_STRUCT key is not a string literal, got an expression
+ MapRequiresEvenArgCount=Map requires an even number of arguments
+ TypesShouldAllBeMap=Function ''{0}'' should all be of type map, but it is ''{1}''
+ IncompatibleTypes=Incompatible types
+diff --git a/core/src/test/resources/sql/spark.iq b/core/src/test/resources/sql/spark.iq
+new file mode 100644
+index 000000000..b1b837e16
+--- /dev/null
++++ b/core/src/test/resources/sql/spark.iq
+@@ -0,0 +1,49 @@
++# spark.iq - Queries involving Apache Spark
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to you under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++!use spark_scott
++!set outputformat mysql
++
++# -----------------------------------------------------------------------------
++# [CALCITE-5701] - Add support for Apache Spark NAMED_STRUCT function
++
++select named_struct('k1', 1, 'k2', 2) as my_struct;
++MY_STRUCT STRUCT NOT NULL
++!type
+++-----------+
++| MY_STRUCT |
+++-----------+
++| {1, 2}    |
+++-----------+
++(1 row)
++
++!ok
++
++select named_struct('k1', 'foo', 'k2', 2)['k1'] as my_value;
++MY_VALUE CHAR(3) NOT NULL
++!type
+++----------+
++| MY_VALUE |
+++----------+
++| foo      |
+++----------+
++(1 row)
++
++!ok
++
++# End spark.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 3f5052db8..df6ced2e2 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2762,6 +2762,7 @@ BigQuery's type system uses confusingly different names for types and functions:
+ | s | STR_TO_MAP(string [, stringDelimiter [, keyValueDelimiter]]) | Returns a map after splitting the *string* into key/value pairs using delimiters. Default delimiters are ',' for *stringDelimiter* and ':' for *keyValueDelimiter*. Note that calcite is using the LAST_WIN strategy
+ | b m p | MD5(string)                                | Calculates an MD5 128-bit checksum of *string* and returns it as a hex string
+ | m | MONTHNAME(date)                                | Returns the name, in the connection's locale, of the month in *datetime*; for example, it returns '二月' for both DATE '2020-02-10' and TIMESTAMP '2020-02-10 10:10:10'
++| s | NAMED_STRUCT(name_1, value_1 [, name_i, value_i]*) | Creates a struct with the given field names and values
+ | o | NVL(value1, value2)                            | Returns *value1* if *value1* is not null, otherwise *value2*
+ | b | OFFSET(index)                                  | When indexing an array, wrapping *index* in `OFFSET` returns the value at the 0-based *index*; throws error if *index* is out of bounds
+ | b | ORDINAL(index)                                 | Similar to `OFFSET` except *index* begins at 1
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/test/AbstractSqlTester.java b/testkit/src/main/java/org/apache/calcite/sql/test/AbstractSqlTester.java
+index 02d32c9ec..3f4d90c5f 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/test/AbstractSqlTester.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/test/AbstractSqlTester.java
+@@ -326,7 +326,7 @@ public abstract class AbstractSqlTester implements SqlTester, AutoCloseable {
+    * @return Query that evaluates a scalar expression
+    */
+   protected String buildQuery2(SqlTestFactory factory, String expression) {
+-    if (expression.matches("(?i).*(percentile_(cont|disc)|convert|sort_array)\\(.*")) {
++    if (expression.matches("(?i).*(percentile_(cont|disc)|convert|sort_array|named_struct)\\(.*")) {
+       // PERCENTILE_CONT requires its argument to be a literal,
+       // so converting its argument to a column will cause false errors.
+       // Similarly, MSSQL-style CONVERT.
+diff --git a/testkit/src/main/java/org/apache/calcite/test/QuidemTest.java b/testkit/src/main/java/org/apache/calcite/test/QuidemTest.java
+index 60bcd15c9..e98f1a5f2 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/QuidemTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/QuidemTest.java
+@@ -285,6 +285,11 @@ public abstract class QuidemTest {
+         return CalciteAssert.that()
+             .with(CalciteAssert.Config.JDBC_SCOTT)
+             .connect();
++      case "spark_scott":
++        return CalciteAssert.that()
++            .with(CalciteConnectionProperty.FUN, "spark")
++            .with(CalciteAssert.Config.SCOTT)
++            .connect();
+       case "post":
+         return CalciteAssert.that()
+             .with(CalciteAssert.Config.REGULAR)
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index c7f1126ee..ef40563b5 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -8810,6 +8810,45 @@ public class SqlOperatorTest {
+         "17357000", "BIGINT NOT NULL");
+   }
+ 
++  @Test void testNamedStruct() {
++    final SqlOperatorFixture f = fixture().withLibrary(SqlLibrary.SPARK);
++    f.setFor(SqlLibraryOperators.NAMED_STRUCT, VmName.EXPAND);
++
++    f.checkFails(
++        "^named_struct()^",
++        "Invalid number of arguments to function 'NAMED_STRUCT'. Was expecting 2 arguments",
++        false);
++
++    f.checkFails(
++        "^named_struct('k1', 1, 'k2')^",
++        "named_struct requires an even number for arguments",
++        false);
++
++    f.checkType(
++        "named_struct('k', 1)",
++        "RecordType(INTEGER NOT NULL k) NOT NULL");
++
++    f.checkType(
++        "named_struct('k1', 1, 'k2', 2)",
++        "RecordType(INTEGER NOT NULL k1, INTEGER NOT NULL k2) NOT NULL");
++
++    f.checkFails(
++        "^named_struct('k1', 1, 2, 3)^",
++        "named_struct key is not a string literal, found type 'BigDecimal'",
++        false);
++
++    // named_struct keys can be expression that can constant fold to a string
++    // in Apache Spark, we do not support it for simplicity
++    // scala> spark.sql("select named_struct('k' || '1', 1) as s").printSchema
++    // root
++    //  |-- s: struct (nullable = false)
++    //  |    |-- k1: integer (nullable = false)
++    f.checkFails(
++        "^named_struct('k1', 1, 'k' || '1', 2)^",
++        "named_struct key is not a string literal, got an expression",
++        false);
++  }
++
+   @Test void testArrayValueConstructor() {
+     final SqlOperatorFixture f = fixture();
+     f.setFor(SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, VmName.EXPAND);

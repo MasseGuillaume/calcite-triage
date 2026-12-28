@@ -1,0 +1,564 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
+index b08a46212..6590b5725 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/AggregateReduceFunctionsRule.java
+@@ -62,31 +62,34 @@ import java.util.function.IntPredicate;
+  * <p>Rewrites:
+  * <ul>
+  *
+- * <li>AVG(x) &rarr; SUM(x) / COUNT(x)
++ * <li>{@code AVG(x)} &rarr; {@code SUM(x) / COUNT(x)}
+  *
+- * <li>STDDEV_POP(x) &rarr; SQRT(
++ * <li>{@code STDDEV_POP(x)} &rarr; {@code SQRT(
+  *     (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
+- *    / COUNT(x))
++ *    / COUNT(x))}
+  *
+- * <li>STDDEV_SAMP(x) &rarr; SQRT(
++ * <li>{@code STDDEV_SAMP(x)} &rarr; {@code SQRT(
+  *     (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
+- *     / CASE COUNT(x) WHEN 1 THEN NULL ELSE COUNT(x) - 1 END)
++ *     / CASE COUNT(x) WHEN 1 THEN NULL ELSE COUNT(x) - 1 END)}
+  *
+- * <li>VAR_POP(x) &rarr; (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
+- *     / COUNT(x)
++ * <li>{@code VAR_POP(x)} &rarr; {@code (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
++ *     / COUNT(x)}
+  *
+- * <li>VAR_SAMP(x) &rarr; (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
+- *        / CASE COUNT(x) WHEN 1 THEN NULL ELSE COUNT(x) - 1 END
++ * <li>{@code VAR_SAMP(x)} &rarr; {@code (SUM(x * x) - SUM(x) * SUM(x) / COUNT(x))
++ *        / CASE COUNT(x) WHEN 1 THEN NULL ELSE COUNT(x) - 1 END}
+  *
+- * <li>COVAR_POP(x, y) &rarr; (SUM(x * y) - SUM(x, y) * SUM(y, x)
+- *     / REGR_COUNT(x, y)) / REGR_COUNT(x, y)
++ * <li>{@code COVAR_POP(x, y)} &rarr; {@code (SUM(x * y) - SUM(x, y) * SUM(y, x)
++ *     / REGR_COUNT(x, y)) / REGR_COUNT(x, y)}
+  *
+- * <li>COVAR_SAMP(x, y) &rarr; (SUM(x * y) - SUM(x, y) * SUM(y, x) / REGR_COUNT(x, y))
+- *     / CASE REGR_COUNT(x, y) WHEN 1 THEN NULL ELSE REGR_COUNT(x, y) - 1 END
++ * <li>{@code COVAR_SAMP(x, y)} &rarr; {@code (SUM(x * y) - SUM(x, y) * SUM(y, x)
++ *    / REGR_COUNT(x, y))
++ *    / CASE REGR_COUNT(x, y) WHEN 1 THEN NULL ELSE REGR_COUNT(x, y) - 1 END}
+  *
+- * <li>REGR_SXX(x, y) &rarr; REGR_COUNT(x, y) * VAR_POP(y)
++ * <li>{@code EXISTS_AGG(x)} &rarr; {@code COUNT(x) > 0}
+  *
+- * <li>REGR_SYY(x, y) &rarr; REGR_COUNT(x, y) * VAR_POP(x)
++ * <li>{@code REGR_SXX(x, y)} &rarr; {@code REGR_COUNT(x, y) * VAR_POP(y)}
++ *
++ * <li>{@code REGR_SYY(x, y)} &rarr; {@code REGR_COUNT(x, y) * VAR_POP(x)}
+  *
+  * </ul>
+  *
+@@ -111,7 +114,7 @@ public class AggregateReduceFunctionsRule
+   private static boolean isValid(SqlKind function) {
+     return SqlKind.AVG_AGG_FUNCTIONS.contains(function)
+         || SqlKind.COVAR_AVG_AGG_FUNCTIONS.contains(function)
+-        || function == SqlKind.SUM;
++        || function == SqlKind.SUM || function == SqlKind.EXISTS_AGG;
+   }
+ 
+   private final Set<SqlKind> functionsToReduce;
+@@ -260,6 +263,10 @@ public class AggregateReduceFunctionsRule
+         //     / CASE COUNT(x) WHEN 1 THEN NULL ELSE COUNT(x) - 1 END)
+         return reduceCovariance(oldAggRel, oldCall, false, newCalls,
+             aggCallMapping, inputExprs);
++      case EXISTS_AGG:
++        // replace original EXISTS_AGG(x) with
++        // COUNT(x) > 0
++        return reduceExistsAgg(oldAggRel, oldCall, newCalls, aggCallMapping, inputExprs);
+       case REGR_SXX:
+         // replace original REGR_SXX(x, y) with
+         // REGR_COUNT(x, y) * VAR_POP(y)
+@@ -402,6 +409,39 @@ public class AggregateReduceFunctionsRule
+     return rexBuilder.makeCast(oldCall.getType(), divideRef);
+   }
+ 
++  private static RexNode reduceExistsAgg(
++      Aggregate oldAggRel,
++      AggregateCall oldCall,
++      List<AggregateCall> newCalls,
++      Map<AggregateCall, RexNode> aggCallMapping,
++      @SuppressWarnings("unused") List<RexNode> inputExprs) {
++    final int nGroups = oldAggRel.getGroupCount();
++    final RexBuilder rexBuilder = oldAggRel.getCluster().getRexBuilder();
++    final AggregateCall count =
++        AggregateCall.create(
++            SqlStdOperatorTable.COUNT,
++            oldCall.isDistinct(),
++            oldCall.isApproximate(),
++            oldCall.ignoreNulls(),
++            oldCall.getArgList(),
++            oldCall.filterArg,
++            oldCall.distinctKeys,
++            oldCall.collation,
++            oldAggRel.getGroupCount(),
++            oldAggRel.getInput(),
++            null,
++            null);
++    RexNode countRef =
++        rexBuilder.addAggCall(count,
++            nGroups,
++            newCalls,
++            aggCallMapping,
++            oldAggRel.getInput()::fieldIsNullable);
++
++    return rexBuilder.makeCall(SqlStdOperatorTable.GREATER_THAN, countRef,
++        rexBuilder.makeExactLiteral(BigDecimal.ZERO));
++  }
++
+   private static RexNode reduceSum(
+       Aggregate oldAggRel,
+       AggregateCall oldCall,
+@@ -841,6 +881,7 @@ public class AggregateReduceFunctionsRule
+             .addAll(SqlKind.AVG_AGG_FUNCTIONS)
+             .addAll(SqlKind.COVAR_AVG_AGG_FUNCTIONS)
+             .add(SqlKind.SUM)
++            .add(SqlKind.EXISTS_AGG)
+             .build();
+ 
+     @Override default AggregateReduceFunctionsRule toRule() {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlCall.java b/core/src/main/java/org/apache/calcite/sql/SqlCall.java
+index c98cf363a..d6a0825e0 100755
+--- a/core/src/main/java/org/apache/calcite/sql/SqlCall.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlCall.java
+@@ -231,6 +231,26 @@ public abstract class SqlCall extends SqlNode {
+     return false;
+   }
+ 
++  /**
++   * Returns whether it is the function {@code EXISTS_AGG(*)}.
++   *
++   * @return true if function call to EXISTS_AGG(*)
++   */
++  public boolean isExistsAggStar() {
++    SqlOperator sqlOperator = getOperator();
++    if (sqlOperator.getName().equals("EXISTS_AGG")
++        && operandCount() == 1) {
++      final SqlNode parm = operand(0);
++      if (parm instanceof SqlIdentifier) {
++        SqlIdentifier id = (SqlIdentifier) parm;
++        if (id.isStar() && id.names.size() == 1) {
++          return true;
++        }
++      }
++    }
++    return false;
++  }
++
+   @Pure
+   public @Nullable SqlLiteral getFunctionQuantifier() {
+     return null;
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index ae6885281..2c54f1391 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -874,6 +874,9 @@ public enum SqlKind {
+   /** The {@code BIT_XOR} aggregate function. */
+   BIT_XOR,
+ 
++  /** The {@code EXISTS_AGG} aggregate function. */
++  EXISTS_AGG,
++
+   /** The {@code ROW_NUMBER} window function. */
+   ROW_NUMBER,
+ 
+@@ -1084,7 +1087,7 @@ public enum SqlKind {
+           CUME_DIST, JSON_ARRAYAGG, JSON_OBJECTAGG, BIT_AND, BIT_OR, BIT_XOR,
+           LISTAGG, STRING_AGG, ARRAY_AGG, ARRAY_CONCAT_AGG, GROUP_CONCAT, COUNTIF,
+           PERCENTILE_CONT, PERCENTILE_DISC,
+-          INTERSECTION, ANY_VALUE);
++          INTERSECTION, ANY_VALUE, EXISTS_AGG);
+ 
+   /**
+    * Category consisting of all DML operators.
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlExistsAggFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlExistsAggFunction.java
+new file mode 100644
+index 000000000..c9dbe6e0a
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlExistsAggFunction.java
+@@ -0,0 +1,77 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.SqlAggFunction;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlSyntax;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorScope;
++import org.apache.calcite.util.Optionality;
++
++/**
++ * Definition of the SQL <code>EXISTS_AGG</code> aggregation function.
++ *
++ * <p><code>EXISTS_AGG</code> is an aggregator which returns whether count is greater than zero.
++ *
++ * <p>Examples:
++ * <ul>
++ * <li>{@code EXISTS_AGG(*)} equals to {@code COUNT(*) > 0}
++ * <li>{@code EXISTS_AGG(COLUMN)} equals to {@code COUNT(COLUMN) > 0}
++ * </ul>
++ * */
++public class SqlExistsAggFunction extends SqlAggFunction {
++
++  public SqlExistsAggFunction() {
++    super(
++        "EXISTS_AGG",
++        null,
++        SqlKind.EXISTS_AGG,
++        ReturnTypes.BOOLEAN,
++        null,
++        OperandTypes.ONE_OR_MORE,
++        SqlFunctionCategory.SYSTEM,
++        false,
++        false,
++        Optionality.FORBIDDEN);
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override public SqlSyntax getSyntax() {
++    return SqlSyntax.FUNCTION_STAR;
++  }
++
++  @Override public RelDataType deriveType(
++      SqlValidator validator,
++      SqlValidatorScope scope,
++      SqlCall call) {
++    // Check for EXISTS_AGG(*) function.
++    if (call.isExistsAggStar()) {
++      return validator.getTypeFactory().createSqlType(
++          SqlTypeName.BOOLEAN);
++    }
++    return super.deriveType(validator, scope, call);
++  }
++
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 6c920aeb3..814fae261 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -1130,6 +1130,12 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   public static final SqlAggFunction BIT_XOR =
+       new SqlBitOpAggFunction(SqlKind.BIT_XOR);
+ 
++  /**
++   * <code>EXISTS_AGG</code> aggregate function.
++   */
++  public static final SqlAggFunction EXISTS_AGG =
++      new SqlExistsAggFunction();
++
+   //-------------------------------------------------------------
+   // WINDOW Aggregate Functions
+   //-------------------------------------------------------------
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+index 556c2c739..74526a93d 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+@@ -5636,6 +5636,28 @@ public abstract class SqlOperatorBaseTest {
+     tester.checkNull("exp(cast(null as double))");
+   }
+ 
++  @Test void testExistsAggFunc() {
++    tester.setFor(SqlStdOperatorTable.COUNT, VM_EXPAND);
++    tester.checkType("exists_agg(*)", "BOOLEAN NOT NULL");
++    tester.checkType("exists_agg('name')", "BOOLEAN NOT NULL");
++    tester.checkType("exists_agg(1)", "BOOLEAN NOT NULL");
++    tester.checkType("exists_agg(null)", "BOOLEAN NOT NULL");
++    tester.checkType("EXISTS_AGG(DISTINCT 'x')", "BOOLEAN NOT NULL");
++    tester.checkFails(
++        "^EXISTS_AGG()^",
++        "Invalid number of arguments to function 'EXISTS_AGG'. Was expecting 1 arguments",
++        false);
++    tester.checkType("exists_agg(1, 2)", "BOOLEAN NOT NULL");
++    tester.checkType("exists_agg(1, 2, 'x', 'y')", "BOOLEAN NOT NULL");
++
++    final String[] values = {"0", "CAST(null AS INTEGER)"};
++    tester.checkAgg("EXISTS_AGG(*)", values, true, 0d);
++    tester.checkAgg("EXISTS_AGG(x)", values, true, 0d);
++    tester.checkAgg("EXISTS_AGG(CASE x WHEN 0 THEN NULL ELSE -1 END)", values, true, 0d);
++    tester.checkAgg("EXISTS_AGG(CASE x WHEN 0 THEN NULL ELSE NULL END)", values, false, 0d);
++    tester.checkAgg("EXISTS_AGG(DISTINCT x)", values, true, 0d);
++  }
++
+   @Test void testModFunc() {
+     tester.setFor(SqlStdOperatorTable.MOD);
+     tester.checkScalarExact("mod(4,2)", "0");
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 93e28931b..8b9f93798 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -5469,6 +5469,13 @@ class RelOptRulesTest extends RelOptTestBase {
+         .checkUnchanged();
+   }
+ 
++  @Test void testReduceExistsAgg() {
++    String sql = "select name, exists_agg(deptno)"
++        + " from sales.dept group by name";
++    sql(sql).withRule(CoreRules.AGGREGATE_REDUCE_FUNCTIONS)
++        .check();
++  }
++
+   private Sql checkSubQuery(String sql) {
+     return sql(sql)
+         .withRule(CoreRules.PROJECT_SUB_QUERY_TO_CORRELATE,
+@@ -6184,6 +6191,16 @@ class RelOptRulesTest extends RelOptTestBase {
+     sql(sql).withRule(rule).check();
+   }
+ 
++  @Test void testNoReduceExistsAgg() {
++    final RelOptRule rule = AggregateReduceFunctionsRule.Config.DEFAULT
++        .withOperandFor(LogicalAggregate.class)
++        .withFunctionsToReduce(EnumSet.noneOf(SqlKind.class))
++        .toRule();
++    String sql = "select name, exists_agg(deptno)"
++        + " from sales.dept group by name";
++    sql(sql).withRule(rule).checkUnchanged();
++  }
++
+   @Test void testNoReduceAverage() {
+     final RelOptRule rule = AggregateReduceFunctionsRule.Config.DEFAULT
+         .withOperandFor(LogicalAggregate.class)
+@@ -6236,10 +6253,11 @@ class RelOptRulesTest extends RelOptTestBase {
+         .withOperandFor(LogicalAggregate.class)
+         .withFunctionsToReduce(
+             EnumSet.of(SqlKind.AVG, SqlKind.SUM, SqlKind.STDDEV_POP,
+-                SqlKind.STDDEV_SAMP, SqlKind.VAR_POP, SqlKind.VAR_SAMP))
++                SqlKind.STDDEV_SAMP, SqlKind.VAR_POP, SqlKind.VAR_SAMP,
++                SqlKind.EXISTS_AGG))
+         .toRule();
+     final String sql = "select name, stddev_pop(deptno), avg(deptno),"
+-        + " stddev_samp(deptno), var_pop(deptno), var_samp(deptno)\n"
++        + " stddev_samp(deptno), var_pop(deptno), var_samp(deptno), exists_agg(deptno)\n"
+         + "from sales.dept group by name";
+     sql(sql).withRule(rule).check();
+   }
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index a99fa4652..095eb16f4 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -5404,6 +5404,25 @@ LogicalAggregate(group=[{0}], EXPR$1=[MAX($0)], EXPR$2=[AVG($1)], EXPR$3=[MIN($0
+ LogicalAggregate(group=[{0}], EXPR$1=[MAX($0)], EXPR$2=[AVG($1)], EXPR$3=[MIN($0)])
+   LogicalProject(NAME=[$1], DEPTNO=[$0])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testNoReduceExistsAgg">
++    <Resource name="sql">
++      <![CDATA[select name, exists_agg(deptno) from sales.dept group by name]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0}], EXPR$1=[EXISTS_AGG($1)])
++  LogicalProject(NAME=[$1], DEPTNO=[$0])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalAggregate(group=[{0}], EXPR$1=[EXISTS_AGG($1)])
++  LogicalProject(NAME=[$1], DEPTNO=[$0])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -9654,19 +9673,19 @@ LogicalAggregate(group=[{0}], EXPR$1=[SUM($1)])
+   </TestCase>
+   <TestCase name="testReduceAllAggregateFunctions">
+     <Resource name="sql">
+-      <![CDATA[select name, stddev_pop(deptno), avg(deptno), stddev_samp(deptno), var_pop(deptno), var_samp(deptno)
++      <![CDATA[select name, stddev_pop(deptno), avg(deptno), stddev_samp(deptno), var_pop(deptno), var_samp(deptno), exists_agg(deptno)
+ from sales.dept group by name]]>
+     </Resource>
+     <Resource name="planBefore">
+       <![CDATA[
+-LogicalAggregate(group=[{0}], EXPR$1=[STDDEV_POP($1)], EXPR$2=[AVG($1)], EXPR$3=[STDDEV_SAMP($1)], EXPR$4=[VAR_POP($1)], EXPR$5=[VAR_SAMP($1)])
++LogicalAggregate(group=[{0}], EXPR$1=[STDDEV_POP($1)], EXPR$2=[AVG($1)], EXPR$3=[STDDEV_SAMP($1)], EXPR$4=[VAR_POP($1)], EXPR$5=[VAR_SAMP($1)], EXPR$6=[EXISTS_AGG($1)])
+   LogicalProject(NAME=[$1], DEPTNO=[$0])
+     LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+     <Resource name="planAfter">
+       <![CDATA[
+-LogicalProject(NAME=[$0], EXPR$1=[CAST(POWER(/(-($1, /(*($2, $2), $3)), $3), 0.5:DECIMAL(2, 1))):INTEGER NOT NULL], EXPR$2=[CAST(/($2, $3)):INTEGER NOT NULL], EXPR$3=[CAST(POWER(/(-($1, /(*($2, $2), $3)), CASE(=($3, 1), null:BIGINT, -($3, 1))), 0.5:DECIMAL(2, 1))):INTEGER NOT NULL], EXPR$4=[CAST(/(-($1, /(*($2, $2), $3)), $3)):INTEGER NOT NULL], EXPR$5=[CAST(/(-($1, /(*($2, $2), $3)), CASE(=($3, 1), null:BIGINT, -($3, 1)))):INTEGER NOT NULL])
++LogicalProject(NAME=[$0], EXPR$1=[CAST(POWER(/(-($1, /(*($2, $2), $3)), $3), 0.5:DECIMAL(2, 1))):INTEGER NOT NULL], EXPR$2=[CAST(/($2, $3)):INTEGER NOT NULL], EXPR$3=[CAST(POWER(/(-($1, /(*($2, $2), $3)), CASE(=($3, 1), null:BIGINT, -($3, 1))), 0.5:DECIMAL(2, 1))):INTEGER NOT NULL], EXPR$4=[CAST(/(-($1, /(*($2, $2), $3)), $3)):INTEGER NOT NULL], EXPR$5=[CAST(/(-($1, /(*($2, $2), $3)), CASE(=($3, 1), null:BIGINT, -($3, 1)))):INTEGER NOT NULL], EXPR$6=[>($3, 0)])
+   LogicalAggregate(group=[{0}], agg#0=[$SUM0($2)], agg#1=[$SUM0($1)], agg#2=[COUNT()])
+     LogicalProject(NAME=[$0], DEPTNO=[$1], $f2=[*($1, $1)])
+       LogicalProject(NAME=[$1], DEPTNO=[$0])
+@@ -10510,6 +10529,26 @@ LogicalProject(ENAME=[$1])
+ LogicalProject(ENAME=[$1])
+   LogicalCalc(expr#0..8=[{inputs}], expr#9=[10:BIGINT], expr#10=[*($t5, $t9)], expr#11=[100.0:DECIMAL(4, 1)], expr#12=[Reinterpret($t11)], expr#13=[>($t10, $t12)], proj#0..8=[{exprs}], $condition=[$t13])
+     LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testReduceExistsAgg">
++    <Resource name="sql">
++      <![CDATA[select name, exists_agg(deptno) from sales.dept group by name]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalAggregate(group=[{0}], EXPR$1=[EXISTS_AGG($1)])
++  LogicalProject(NAME=[$1], DEPTNO=[$0])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(NAME=[$0], EXPR$1=[>($1, 0)])
++  LogicalAggregate(group=[{0}], agg#0=[COUNT()])
++    LogicalProject(NAME=[$1], DEPTNO=[$0])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/agg.iq b/core/src/test/resources/sql/agg.iq
+index c3eb0a4f4..3c5e11f72 100644
+--- a/core/src/test/resources/sql/agg.iq
++++ b/core/src/test/resources/sql/agg.iq
+@@ -3349,4 +3349,108 @@ order by ename, deptno;
+ 
+ !ok
+ 
++!use scott
++
++# [CALCITE-4763] Add EXISTS_AGG aggregate function
++# EXISTS_AGG that returns whether count is greater than zero
++
++# EXISTS_AGG includes partially null rows
++select EXISTS_AGG(comm) as e
++from "scott".emp;
+++------+
++| E    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
++# EXISTS_AGG includes fully null rows
++select EXISTS_AGG(comm) as e
++from "scott".emp where deptno <> 30;
+++-------+
++| E     |
+++-------+
++| false |
+++-------+
++(1 row)
++
++!ok
++
++# EXISTS_AGG aggregation star includes fully null rows
++select EXISTS_AGG(*) as e
++from "scott".emp where deptno <> 30;
+++------+
++| E    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
++# EXISTS_AGG with GROUP BY includes partially null rows
++select comm, EXISTS_AGG(comm) as e
++from "scott".emp
++group by comm;
+++---------+-------+
++| COMM    | E     |
+++---------+-------+
++|    0.00 | true  |
++| 1400.00 | true  |
++|  300.00 | true  |
++|  500.00 | true  |
++|         | false |
+++---------+-------+
++(5 rows)
++
++!ok
++
++# composite EXISTS_AGG
++select exists_agg(deptno, ename, deptno) as e from "scott".emp;
+++------+
++| E    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
++# composite EXISTS_AGG includes all null columns
++select exists_agg(mgr, comm) as e from "scott".emp where sal = 5000;
+++-------+
++| E     |
+++-------+
++| false |
+++-------+
++(1 row)
++
++!ok
++
++# EXISTS_AGG with DISTINCT and GROUP BY
++select distinct deptno, exists_agg(*) as e from "scott".emp group by deptno;
+++--------+------+
++| DEPTNO | E    |
+++--------+------+
++|     10 | true |
++|     20 | true |
++|     30 | true |
+++--------+------+
++(3 rows)
++
++!ok
++
++# EXISTS_AGG with DISTINCT and GROUP BY
++select distinct exists_agg(*) as e from "scott".emp group by deptno;
+++------+
++| E    |
+++------+
++| true |
+++------+
++(1 row)
++
++!ok
++
+ # End agg.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 269ea88a8..c20a4b389 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -1836,6 +1836,8 @@ and `LISTAGG`).
+ | COVAR_POP(numeric1, numeric2)                 | Returns the population covariance of the pair (*numeric1*, *numeric2*) across all input values
+ | COVAR_SAMP(numeric1, numeric2)                | Returns the sample covariance of the pair (*numeric1*, *numeric2*) across all input values
+ | EVERY(condition)                              | Returns TRUE if all of the values of *condition* are TRUE
++| EXISTS_AGG(*)                                 | Returns whether count of input rows is greater than zero
++| EXISTS_AGG( [ ALL &#124; DISTINCT ] value [, value ]*) | Returns whether count of input rows is greater than zero for which *value* is not null (wholly not null if *value* is composite)
+ | FUSION(multiset)                              | Returns the multiset union of *multiset* across all input values
+ | INTERSECTION(multiset)                        | Returns the multiset intersection of *multiset* across all input values
+ | LISTAGG( [ ALL &#124; DISTINCT ] value [, separator]) | Returns values concatenated into a string, delimited by separator (default ',')

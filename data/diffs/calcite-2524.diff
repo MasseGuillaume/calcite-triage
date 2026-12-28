@@ -1,0 +1,913 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index dd2103502..79293f3ff 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -84,6 +84,7 @@ import org.apache.calcite.sql.SqlNodeList;
+ import org.apache.calcite.sql.SqlNumericLiteral;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOrderBy;
++import org.apache.calcite.sql.SqlPartitionBy;
+ import org.apache.calcite.sql.SqlPivot;
+ import org.apache.calcite.sql.SqlPostfixOperator;
+ import org.apache.calcite.sql.SqlPrefixOperator;
+@@ -2339,10 +2340,53 @@ void CompoundIdentifierType(List<SqlNode> list, List<SqlNode> extendList) :
+     }
+ }
+ 
++SqlNode SetSemanticsWindowTVF(SqlIdentifier wtfName, SqlFunctionCategory routineType) :
++{
++    final Span s;
++    SqlIdentifier name = null;
++    SqlNode tableRef;
++    SqlNode first;
++    SqlNodeList partitionList = SqlNodeList.EMPTY;
++    final ExprContext firstExprContext = ExprContext.ACCEPT_ALL;
++    final List<SqlNode> list = new ArrayList<SqlNode>();
++    SqlNode call;
++}
++{
++    { s = span(); }
++    <LPAREN>
++    [
++        [
++            LOOKAHEAD(2) name = SimpleIdentifier() <NAMED_ARGUMENT_ASSIGNMENT>
++        ]
++        tableRef = OrderedQueryOrExpr(firstExprContext)
++        [
++            <PARTITION> <BY>
++            partitionList = SimpleIdentifierOrList()
++        ]
++        {
++            first = new SqlPartitionBy(s.pos(), tableRef, partitionList);
++            if (name != null) {
++                first = SqlStdOperatorTable.ARGUMENT_ASSIGNMENT.createCall(
++                     Span.of(name, first).pos(), first, name);
++            }
++            list.add(first);
++        }
++        (
++            <COMMA>
++            Arg(list, ExprContext.ACCEPT_CURSOR)
++        )*
++    ]
++    <RPAREN>
++    {
++        return call = createCall(wtfName, s.end(this), routineType, null, list);
++    }
++}
++
+ SqlNode TableFunctionCall(SqlParserPos pos) :
+ {
+     SqlNode call;
+     SqlFunctionCategory funcType = SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION;
++    final Span s;
+ }
+ {
+     [
+@@ -2351,7 +2395,16 @@ SqlNode TableFunctionCall(SqlParserPos pos) :
+             funcType = SqlFunctionCategory.USER_DEFINED_TABLE_SPECIFIC_FUNCTION;
+         }
+     ]
+-    call = NamedRoutineCall(funcType, ExprContext.ACCEPT_CURSOR)
++    (
++        {
++            s = span();
++        }
++        // Currenly, only session window table function requires input to be set semantics
++        <SESSION>
++        call = SetSemanticsWindowTVF(new SqlIdentifier(Collections.singletonList("SESSION"), s.pos()), funcType)
++    |
++        call = NamedRoutineCall(funcType, ExprContext.ACCEPT_CURSOR)
++    )
+     {
+         return SqlStdOperatorTable.COLLECTION_TABLE.createCall(pos, call);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 7f9d54f86..d5a86daf2 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -971,4 +971,8 @@ public interface CalciteResource {
+   @BaseMessage("No operator for ''{0}'' with kind: ''{1}'', syntax: ''{2}'' during JSON deserialization")
+   ExInst<CalciteException> noOperator(String name, String kind, String syntax);
+ 
++  @BaseMessage("Different partition keys for a session window table function: the partition keys defined in partition-by clause: ''{0}'', the partition keys defined in key descriptor: ''{1}''")
++  ExInst<SqlValidatorException> differentPartitionKeysForSessionWTF(String partitionKeysInClause,
++      String partitionKeysInDescriptor);
++
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlHopTableFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlHopTableFunction.java
+index 8c616b0f5..65e9be8ad 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlHopTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlHopTableFunction.java
+@@ -32,7 +32,7 @@ import com.google.common.collect.ImmutableList;
+  */
+ public class SqlHopTableFunction extends SqlWindowTableFunction {
+   public SqlHopTableFunction() {
+-    super(SqlKind.HOP.name(), new OperandMetadataImpl());
++    super(SqlKind.HOP.name(), new OperandMetadataImpl(), InputSemantics.ROW);
+   }
+ 
+   /** Operand type checker for HOP. */
+@@ -40,11 +40,15 @@ public class SqlHopTableFunction extends SqlWindowTableFunction {
+     OperandMetadataImpl() {
+       super(
+           ImmutableList.of(PARAM_DATA, PARAM_TIMECOL, PARAM_SLIDE,
+-              PARAM_SIZE, PARAM_OFFSET), 4);
++              PARAM_SIZE, PARAM_OFFSET), 4,
++          InputSemantics.ROW);
+     }
+ 
+     @Override public boolean checkOperandTypes(SqlCallBinding callBinding,
+         boolean throwOnFailure) {
++      if (!checkInputTableSemantic(callBinding)) {
++        return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
++      }
+       if (!checkTableAndDescriptorOperands(callBinding, 1)) {
+         return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
+       }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlPartitionBy.java b/core/src/main/java/org/apache/calcite/sql/SqlPartitionBy.java
+new file mode 100644
+index 000000000..c0deca72a
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlPartitionBy.java
+@@ -0,0 +1,121 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeField;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorScope;
++import org.apache.calcite.util.ImmutableNullableList;
++import org.apache.calcite.util.Static;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++import java.util.List;
++
++/**
++ * Parse tree node that represents an {@code PARTITION BY} clause on input of Window Table Function.
++ */
++public class SqlPartitionBy extends SqlCall {
++  static final SqlSpecialOperator OPERATOR = new Operator(SqlKind.OTHER_FUNCTION);
++
++  public SqlNode tableRef;
++  public final SqlNodeList partitionList;
++
++  //~ Constructors -----------------------------------------------------------
++
++  public SqlPartitionBy(
++      SqlParserPos pos,
++      SqlNode tableRef,
++      SqlNodeList partitionList) {
++    super(pos);
++    this.tableRef = tableRef;
++    this.partitionList = partitionList;
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override public SqlKind getKind() {
++    return SqlKind.OTHER_FUNCTION;
++  }
++
++  @Override public SqlOperator getOperator() {
++    return OPERATOR;
++  }
++
++  @SuppressWarnings("nullness")
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableNullableList.of(tableRef, partitionList);
++  }
++
++  @SuppressWarnings("assignment.type.incompatible")
++  @Override public void setOperand(int i, @Nullable SqlNode operand) {
++    switch (i) {
++    case 0:
++      tableRef = operand;
++      break;
++    default:
++      super.setOperand(i, operand);
++    }
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    tableRef.unparse(writer, leftPrec, 0);
++    writer.keyword("PARTITION BY");
++    final SqlWriter.Frame frame = writer.startList("(", ")");
++    // force parentheses if there is more than one axis
++    final int leftPrec1 = partitionList.size() > 1 ? 1 : 0;
++    partitionList.unparse(writer, leftPrec1, 0);
++    writer.endList(frame);
++  }
++
++  /** Sql partition-by operator. */
++  static class Operator extends SqlSpecialOperator {
++    Operator(SqlKind kind) {
++      super(kind.name(), kind);
++    }
++
++    @Override public RelDataType deriveType(
++        SqlValidator validator,
++        SqlValidatorScope scope,
++        SqlCall call) {
++      final List<SqlNode> operands = call.getOperandList();
++      assert operands.size() == 2;
++      final SqlNode table = operands.get(0);
++      final SqlNode partitionKeys = operands.get(1);
++      RelDataType tableType = validator.deriveType(scope, table);
++      assert tableType != null;
++      SqlNodeList nodeList = (SqlNodeList) partitionKeys;
++      for (int i = 0; i < nodeList.size(); i++) {
++        SqlNode node = nodeList.get(i);
++        final String partitionKeyName = node.toString();
++        final RelDataTypeField partitionKeyType =
++            tableType.getField(partitionKeyName, false, false);
++        if (partitionKeyType == null) {
++          throw SqlUtil.newContextException(node.getParserPosition(),
++              Static.RESOURCE.unknownField(partitionKeyName));
++        }
++      }
++      return tableType;
++    }
++
++    @Override public boolean argumentMustBeScalar(int ordinal) {
++      return false;
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlSessionTableFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlSessionTableFunction.java
+index c031dea21..9ebabc1d4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlSessionTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlSessionTableFunction.java
+@@ -22,6 +22,11 @@ import org.apache.calcite.sql.validate.SqlValidator;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
++import java.util.List;
++import java.util.stream.Collectors;
++
++import static org.apache.calcite.util.Static.RESOURCE;
++
+ /**
+  * SqlSessionTableFunction implements an operator for per-key sessionization. It allows
+  * four parameters:
+@@ -36,18 +41,23 @@ import com.google.common.collect.ImmutableList;
+  */
+ public class SqlSessionTableFunction extends SqlWindowTableFunction {
+   public SqlSessionTableFunction() {
+-    super(SqlKind.SESSION.name(), new OperandMetadataImpl());
++    super(SqlKind.SESSION.name(), new OperandMetadataImpl(), InputSemantics.SET);
+   }
+ 
+   /** Operand type checker for SESSION. */
+   private static class OperandMetadataImpl extends AbstractOperandMetadata {
+     OperandMetadataImpl() {
+-      super(ImmutableList.of(PARAM_DATA, PARAM_TIMECOL, PARAM_KEY, PARAM_SIZE),
+-          3);
++      super(
++          ImmutableList.of(PARAM_DATA, PARAM_TIMECOL, PARAM_KEY, PARAM_SIZE),
++          3,
++          InputSemantics.SET);
+     }
+ 
+     @Override public boolean checkOperandTypes(SqlCallBinding callBinding,
+         boolean throwOnFailure) {
++      if (!checkInputTableSemantic(callBinding)) {
++        return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
++      }
+       if (!checkTableAndDescriptorOperands(callBinding, 1)) {
+         return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
+       }
+@@ -61,8 +71,10 @@ public class SqlSessionTableFunction extends SqlWindowTableFunction {
+       if (operand2.getKind() == SqlKind.DESCRIPTOR) {
+         final SqlNode operand0 = callBinding.operand(0);
+         final RelDataType type = validator.getValidatedNodeType(operand0);
++        List<SqlNode> partitionKeysInDescriptor = ((SqlCall) operand2).getOperandList();
+         validateColumnNames(
+-            validator, type.getFieldNames(), ((SqlCall) operand2).getOperandList());
++            validator, type.getFieldNames(), partitionKeysInDescriptor);
++        validateNoPartitionKeysConflict(callBinding, partitionKeysInDescriptor);
+       } else if (!SqlTypeUtil.isInterval(type2)) {
+         return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
+       }
+@@ -79,5 +91,37 @@ public class SqlSessionTableFunction extends SqlWindowTableFunction {
+       return opName + "(TABLE table_name, DESCRIPTOR(timecol), "
+           + "DESCRIPTOR(key) optional, datetime interval)";
+     }
++
++    /**
++     * If partition-by clause and partition key descriptor both appear for a session window,
++     * validate they must be equals with each other.
++     *
++     * @param callBinding            The call binding
++     * @param partitionKeysInDescriptor partition keys which are defined in descriptor operand.
++     */
++    private void validateNoPartitionKeysConflict(SqlCallBinding callBinding,
++        List<SqlNode> partitionKeysInDescriptor) {
++      if (partitionKeysInDescriptor.isEmpty()) {
++        return;
++      }
++      SqlPartitionBy sqlPartitionBy = (SqlPartitionBy) callBinding.operand(0);
++      if (sqlPartitionBy.partitionList.isEmpty()) {
++        return;
++      }
++      List<String> partitionKeyNamesInClause = parsePartitionKeyNames(
++          sqlPartitionBy.partitionList);
++      List<String> partitionKeyNamesInDescriptor = parsePartitionKeyNames(
++          partitionKeysInDescriptor);
++      if (!partitionKeyNamesInClause.equals(partitionKeyNamesInDescriptor)) {
++        throw SqlUtil.newContextException(sqlPartitionBy.partitionList.getParserPosition(),
++            RESOURCE.differentPartitionKeysForSessionWTF(partitionKeyNamesInClause.toString(),
++                partitionKeyNamesInDescriptor.toString()));
++      }
++    }
++
++    private List<String> parsePartitionKeyNames(List<SqlNode> partitionKeyNodes) {
++      return partitionKeyNodes.stream().map(
++          node -> ((SqlIdentifier) node).getSimple()).collect(Collectors.toList());
++    }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlTumbleTableFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlTumbleTableFunction.java
+index 58e29208b..0b7667c47 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlTumbleTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlTumbleTableFunction.java
+@@ -31,7 +31,7 @@ import com.google.common.collect.ImmutableList;
+  */
+ public class SqlTumbleTableFunction extends SqlWindowTableFunction {
+   public SqlTumbleTableFunction() {
+-    super(SqlKind.TUMBLE.name(), new OperandMetadataImpl());
++    super(SqlKind.TUMBLE.name(), new OperandMetadataImpl(), InputSemantics.ROW);
+   }
+ 
+   /** Operand type checker for TUMBLE. */
+@@ -39,11 +39,15 @@ public class SqlTumbleTableFunction extends SqlWindowTableFunction {
+     OperandMetadataImpl() {
+       super(
+           ImmutableList.of(PARAM_DATA, PARAM_TIMECOL, PARAM_SIZE, PARAM_OFFSET),
+-          3);
++          3,
++          InputSemantics.ROW);
+     }
+ 
+     @Override public boolean checkOperandTypes(SqlCallBinding callBinding,
+         boolean throwOnFailure) {
++      if (!checkInputTableSemantic(callBinding)) {
++        return throwValidationSignatureErrorOrReturnFalse(callBinding, throwOnFailure);
++      }
+       // There should only be three operands, and number of operands are checked before
+       // this call.
+       if (!checkTableAndDescriptorOperands(callBinding, 1)) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlWindowTableFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlWindowTableFunction.java
+index 3647dad6a..420ba8de8 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlWindowTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlWindowTableFunction.java
+@@ -64,6 +64,9 @@ public class SqlWindowTableFunction extends SqlFunction
+   /** The slide interval, only used for HOP window. */
+   protected static final String PARAM_SLIDE = "SLIDE";
+ 
++  /** Input of Window TableFunction has to be either row semantics or set semantics. */
++  protected final InputSemantics inputSemantics;
++
+   /**
+    * Type-inference strategy whereby the row type of a table function call is a
+    * ROW, which is combined from the row type of operand #0 (which is a TABLE)
+@@ -78,9 +81,13 @@ public class SqlWindowTableFunction extends SqlFunction
+       SqlWindowTableFunction::inferRowType;
+ 
+   /** Creates a window table function with a given name. */
+-  public SqlWindowTableFunction(String name, SqlOperandMetadata operandMetadata) {
++  public SqlWindowTableFunction(
++      String name,
++      SqlOperandMetadata operandMetadata,
++      InputSemantics inputSemantics) {
+     super(name, SqlKind.OTHER_FUNCTION, ReturnTypes.CURSOR, null,
+         operandMetadata, SqlFunctionCategory.SYSTEM);
++    this.inputSemantics = inputSemantics;
+   }
+ 
+   @Override public @Nullable SqlOperandMetadata getOperandTypeChecker() {
+@@ -119,13 +126,15 @@ public class SqlWindowTableFunction extends SqlFunction
+       implements SqlOperandMetadata {
+     final List<String> paramNames;
+     final int mandatoryParamCount;
++    final InputSemantics inputSemantics;
+ 
+     AbstractOperandMetadata(List<String> paramNames,
+-        int mandatoryParamCount) {
++        int mandatoryParamCount, InputSemantics inputSemantics) {
+       this.paramNames = ImmutableList.copyOf(paramNames);
+       this.mandatoryParamCount = mandatoryParamCount;
+       Preconditions.checkArgument(mandatoryParamCount >= 0
+           && mandatoryParamCount <= paramNames.size());
++      this.inputSemantics = inputSemantics;
+     }
+ 
+     @Override public SqlOperandCountRange getOperandCountRange() {
+@@ -244,5 +253,53 @@ public class SqlWindowTableFunction extends SqlFunction
+         }
+       });
+     }
++
++    /**
++     * Checks whether input table satisfy requirement of input semantics.
++     * Based on SQL standard 2016 Polymorphic Table Functions:
++     * the input with row semantics may not be partitioned.
++     * the input with set semantics may be partitioned on one or more columns.
++     *
++     * @param callBinding The call binding
++     * @return true if validation passes
++     */
++    boolean checkInputTableSemantic(SqlCallBinding callBinding) {
++      boolean isValid;
++      switch (inputSemantics) {
++      case SET:
++        // First operand of Window Table Function with set semantics must be `SqlPartitionBy`.
++        // Even if without partitioning column, the node is still wrapped as `SqlPartitionBy` be
++        // empty partitionList.
++        isValid = callBinding.operand(0) instanceof SqlPartitionBy;
++        break;
++      case ROW:
++        isValid = !(callBinding.operand(0) instanceof SqlPartitionBy);
++        break;
++      default:
++        throw new IllegalStateException("Unknown input semantics: " + inputSemantics);
++      }
++      return isValid;
++    }
++  }
++
++  /**
++   * Input of Window TableFunction has to be either row semantics or set semantics.
++   */
++  enum InputSemantics {
++    /**
++     * Row semantics means that the the result of the Window TableFunction is decided on a
++     * row-by-row basis.
++     * As an extreme example, the DBMS could atomize the input table into individual rows, and
++     * send each single row to a different virtual processor.
++     */
++    ROW,
++
++    /**
++     * Set semantics means that the outcome of the Window TableFunction depends on how the data
++     * is partitioned.
++     * A partition may not be split across virtual processors, nor may a virtual processor handle
++     * more than one partition.
++     */
++    SET
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index dc8d53a0a..2d9a51d95 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -49,6 +49,8 @@ import org.apache.calcite.sql.SqlNodeList;
+ import org.apache.calcite.sql.SqlNumericLiteral;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOperatorBinding;
++import org.apache.calcite.sql.SqlPartitionBy;
++import org.apache.calcite.sql.SqlSessionTableFunction;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.SqlWindowTableFunction;
+ import org.apache.calcite.sql.fun.SqlArrayValueConstructor;
+@@ -753,6 +755,38 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+     return cx.getRexBuilder().makeCall(returnType, fun, exprs);
+   }
+ 
++  public RexNode convertSessionWindowFunction(
++      SqlRexContext cx,
++      SqlSessionTableFunction fun,
++      SqlCall call) {
++    // The first operand of window function is actually a query, skip that.
++    final List<SqlNode> operands = Util.skip(call.getOperandList());
++    final List<RexNode> exprs =
++        convertOperands(cx, call, operands,
++            SqlOperandTypeChecker.Consistency.NONE);
++    RelDataType returnType =
++        cx.getValidator().getValidatedNodeTypeIfKnown(call);
++    if (returnType == null) {
++      returnType = cx.getRexBuilder().deriveReturnType(fun, exprs);
++    }
++    if (exprs.size() == 2) {
++      SqlPartitionBy sqlPartitionBy = call.operand(0);
++      // Converts partition keys which are defined in `PARTITION BY` clause to RexNode
++      if (!sqlPartitionBy.partitionList.isEmpty()) {
++        List<RexNode> partitionKeys = convertOperands(
++            cx,
++            sqlPartitionBy,
++            sqlPartitionBy.partitionList,
++            SqlOperandTypeChecker.Consistency.NONE);
++        RexNode partitionKeyExprs = cx.getRexBuilder().makeCall(
++            SqlStdOperatorTable.DESCRIPTOR,
++            partitionKeys);
++        exprs.add(1, partitionKeyExprs);
++      }
++    }
++    return cx.getRexBuilder().makeCall(returnType, fun, exprs);
++  }
++
+   public RexNode convertJsonValueFunction(
+       SqlRexContext cx,
+       SqlJsonValueFunction fun,
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index c166ab426..1dee61c11 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -317,4 +317,5 @@ InvalidInputForExtractXml=Invalid input for EXTRACT xpath: ''{0}'', namespace: '
+ InvalidInputForExistsNode=Invalid input for EXISTSNODE xpath: ''{0}'', namespace: ''{1}''
+ DifferentLengthForBitwiseOperands=Different length for bitwise operands: the first: {0,number,#}, the second: {1,number,#}
+ NoOperator=No operator for ''{0}'' with kind: ''{1}'', syntax: ''{2}'' during JSON deserialization
++DifferentPartitionKeysForSessionWTF=Different partition keys for a session window table function: the partition keys defined in partition-by clause: ''{0}'', the partition keys defined in key descriptor: ''{1}''
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 5a1392d15..58ed55f33 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -2115,6 +2115,60 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  @Test void testTableFunctionSessionWithPartitionByClause() {
++    final String sql = "select *\n"
++        + "from table(session(table Shipments partition by orderId, "
++        + "descriptor(rowtime), INTERVAL '10' MINUTE))";
++    sql(sql).ok();
++  }
++
++  @Test void testTableFunctionSessionWithPartitionByClauseAndParamNames() {
++    final String sql = "select *\n"
++        + "from table(\n"
++        + "session(\n"
++        + "  DATA => table Shipments partition by orderId,\n"
++        + "  TIMECOL => descriptor(rowtime),\n"
++        + "  SIZE => INTERVAL '10' MINUTE))";
++    sql(sql).ok();
++  }
++
++  @Test void testTableFunctionSessionWithPartitionByClauseAndParamReordered() {
++    final String sql = "select *\n"
++        + "from table(\n"
++        + "session(\n"
++        + "  DATA => table Shipments partition by orderId,\n"
++        + "  SIZE => INTERVAL '10' MINUTE,\n"
++        + "  TIMECOL => descriptor(rowtime)))";
++    sql(sql).ok();
++  }
++
++  @Test void testTableFunctionSessionWithPartitionByClauseAndSubQueryParam() {
++    final String sql = "select *\n"
++        + "from table("
++        + "session("
++        + "select * from Shipments partition by orderId, "
++        + "descriptor(rowtime), "
++        + "INTERVAL '10' MINUTE))";
++    sql(sql).ok();
++  }
++
++  @Test void testTableFunctionSessionWithPartitionByClauseAndKeyDescriptor() {
++    final String sql = "select *\n"
++        + "from table(session(select * from Orders partition by (orderId, productId), "
++        + "descriptor(rowtime), "
++        + "descriptor(orderId, productId), "
++        + "INTERVAL '10' MINUTE))";
++    sql(sql).ok();
++  }
++
++  @Test void testTableFunctionSessionWithPartitionByClauseAndCompoundSessionKey() {
++    final String sql = "select *\n"
++        + "from table(session(table Orders partition by (orderId, productId), "
++        + "descriptor(rowtime), "
++        + "INTERVAL '10' MINUTE))";
++    sql(sql).ok();
++  }
++
+   @Test void testTableFunctionSessionWithSubQueryParam() {
+     final String sql = "select *\n"
+         + "from table(session((select * from Shipments), descriptor(rowtime), "
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 16e1c8ee3..5943186b9 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -11036,6 +11036,86 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .fails("Object 'TABLER_NOT_EXIST' not found");
+   }
+ 
++  @Test public void testSessionTableFunctionWithPartitionByClause() {
++    // test partition by clause for session window tvf
++    sql("select * from table(\n"
++        + "session(\n"
++        + "table orders partition by productid,\n"
++        + "descriptor(rowtime),\n"
++        + "interval '1' hour))")
++        .ok();
++    // test partition by clause for session window tvf with named params
++    sql("select * from table(\n"
++        + "session(\n"
++        + "data => table orders partition by productid,\n"
++        + "timecol => descriptor(rowtime),\n"
++        + "size => interval '1' hour))")
++        .ok();
++    // test partition by clause for session window tvf with named params reorder
++    sql("select * from table(\n"
++        + "session("
++        + "data => table orders partition by productid,"
++        + "size => interval '1' hour,"
++        + "timecol => descriptor(rowtime)))")
++        .ok();
++    // test partition by clause for session window tvf with multiple partition keys
++    sql("select * from table(\n"
++        + "session("
++        + "data => table orders partition by (orderId, productId),"
++        + "size => interval '1' hour,"
++        + "timecol => descriptor(rowtime)))")
++        .ok();
++    // test partition by clause for session window tvf with sub-query
++    sql("select *\n"
++        + "from table("
++        + "session("
++        + "select * from Orders partition by (orderId, productId),"
++        + "descriptor(rowtime),"
++        + "INTERVAL '10' MINUTE))")
++        .ok();
++    sql("select *\n"
++        + "from table("
++        + "session("
++        + "data => select * from Orders partition by (orderId, productId),"
++        + "timecol => descriptor(rowtime),"
++        + "size => INTERVAL '10' MINUTE))")
++        .ok();
++    // if both partition by clause and key descriptor appears, test they must be same with each
++    sql("select * from table(\n"
++        + "session("
++        + "table orders partition by (orderId, productId),"
++        + "descriptor(rowtime),"
++        + "descriptor(orderId, productId),"
++        + "interval '1' hour))")
++        .ok();
++    sql("select *\n"
++        + "from table("
++        + "session(select * from Orders partition by (orderId, productId),"
++        + "descriptor(rowtime),"
++        + "descriptor(orderId, productId),"
++        + "INTERVAL '10' MINUTE))")
++        .ok();
++    // if both partition by clause and key descriptor appears,
++    // test failed if they are different with each other
++    sql("select *\n"
++        + "from table("
++        + "session(select * from Orders partition by ^(orderId, productId)^,"
++        + "descriptor(rowtime),"
++        + "descriptor(orderId),"
++        + "INTERVAL '10' MINUTE))")
++        .fails("Different partition keys for a session window table function: the partition keys "
++            + "defined in partition-by clause: '\\[ORDERID, PRODUCTID\\]', "
++            + "the partition keys defined in key descriptor: '\\[ORDERID\\]'");
++    sql("select *\n"
++        + "from table(session(select * from Orders partition by ^(orderId, productId)^, "
++        + "descriptor(rowtime), "
++        + "descriptor(orderId), "
++        + "INTERVAL '10' MINUTE))")
++        .fails("Different partition keys for a session window table function: the partition keys "
++            + "defined in partition-by clause: '\\[ORDERID, PRODUCTID]\\', "
++            + "the partition keys defined in key descriptor: '\\[ORDERID\\]'");
++  }
++
+   @Test public void testStreamTumble() {
+     // TUMBLE
+     sql("select stream tumble_end(rowtime, interval '2' hour) as rowtime\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 3bd654199..b099a1a67 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -1649,7 +1649,7 @@ LogicalProject(EXPR$0=[ROW(ITEM($3, 1).EMPNO, ITEM($3, 1).ENAME, ROW(ITEM($3, 1)
+   <TestCase name="testFunctionExprInOver">
+     <Resource name="sql">
+       <![CDATA[select ename, row_number() over(partition by char_length(ename)
+-order by deptno desc) as rn
++ order by deptno desc) as rn
+ from emp
+ where deptno = 10]]>
+     </Resource>
+@@ -6369,6 +6369,98 @@ LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
+   LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($1), DESCRIPTOR($0), 600000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
+     LogicalProject(ORDERID=[$0], ROWTIME=[$1])
+       LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClause">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(session(table Shipments partition by orderId, descriptor(rowtime), INTERVAL '10' MINUTE))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($1), DESCRIPTOR($0), 600000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ORDERID=[$0], ROWTIME=[$1])
++      LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClauseAndCompoundSessionKey">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(session(table Orders partition by (orderId, productId), descriptor(rowtime), INTERVAL '10' MINUTE))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ROWTIME=[$0], PRODUCTID=[$1], ORDERID=[$2], window_start=[$3], window_end=[$4])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($0), DESCRIPTOR($2, $1), 600000:INTERVAL MINUTE)], rowType=[RecordType(TIMESTAMP(0) ROWTIME, INTEGER PRODUCTID, INTEGER ORDERID, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ROWTIME=[$0], PRODUCTID=[$1], ORDERID=[$2])
++      LogicalTableScan(table=[[CATALOG, SALES, ORDERS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClauseAndKeyDescriptor">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(session(select * from Orders partition by (orderId, productId), descriptor(rowtime), descriptor(orderId, productId), INTERVAL '10' MINUTE))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ROWTIME=[$0], PRODUCTID=[$1], ORDERID=[$2], window_start=[$3], window_end=[$4])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($0), DESCRIPTOR($2, $1), 600000:INTERVAL MINUTE)], rowType=[RecordType(TIMESTAMP(0) ROWTIME, INTEGER PRODUCTID, INTEGER ORDERID, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ROWTIME=[$0], PRODUCTID=[$1], ORDERID=[$2])
++      LogicalTableScan(table=[[CATALOG, SALES, ORDERS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClauseAndParamNames">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(
++session(
++  DATA => table Shipments partition by orderId,
++  TIMECOL => descriptor(rowtime),
++  SIZE => INTERVAL '10' MINUTE))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($1), DESCRIPTOR($0), 600000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ORDERID=[$0], ROWTIME=[$1])
++      LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClauseAndParamReordered">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(
++session(
++  DATA => table Shipments partition by orderId,
++  SIZE => INTERVAL '10' MINUTE,
++  TIMECOL => descriptor(rowtime)))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($1), DESCRIPTOR($0), 600000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ORDERID=[$0], ROWTIME=[$1])
++      LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testTableFunctionSessionWithPartitionByClauseAndSubQueryParam">
++    <Resource name="sql">
++      <![CDATA[select *
++from table(session(select * from Shipments partition by orderId, descriptor(rowtime), INTERVAL '10' MINUTE))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(ORDERID=[$0], ROWTIME=[$1], window_start=[$2], window_end=[$3])
++  LogicalTableFunctionScan(invocation=[SESSION(DESCRIPTOR($1), DESCRIPTOR($0), 600000:INTERVAL MINUTE)], rowType=[RecordType(INTEGER ORDERID, TIMESTAMP(0) ROWTIME, TIMESTAMP(3) window_start, TIMESTAMP(3) window_end)])
++    LogicalProject(ORDERID=[$0], ROWTIME=[$1])
++      LogicalTableScan(table=[[CATALOG, SALES, SHIPMENTS]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/stream.iq b/core/src/test/resources/sql/stream.iq
+index 365994e0e..eb221f80b 100644
+--- a/core/src/test/resources/sql/stream.iq
++++ b/core/src/test/resources/sql/stream.iq
+@@ -204,3 +204,49 @@ SELECT * FROM TABLE(SESSION((SELECT * FROM ORDERS), DESCRIPTOR(ROWTIME), DESCRIP
+ (5 rows)
+ 
+ !ok
++
++SELECT * FROM TABLE(
++  SESSION(
++    DATA => TABLE ORDERS PARTITION BY PRODUCT,
++    TIMECOL => DESCRIPTOR(ROWTIME),
++    SIZE => INTERVAL '20' MINUTE));
+++---------------------+----+---------+-------+---------------------+---------------------+
++| ROWTIME             | ID | PRODUCT | UNITS | window_start        | window_end          |
+++---------------------+----+---------+-------+---------------------+---------------------+
++| 2015-02-15 10:15:00 |  1 | paint   |    10 | 2015-02-15 10:15:00 | 2015-02-15 10:35:00 |
++| 2015-02-15 10:24:15 |  2 | paper   |     5 | 2015-02-15 10:24:15 | 2015-02-15 10:44:15 |
++| 2015-02-15 10:24:45 |  3 | brush   |    12 | 2015-02-15 10:24:45 | 2015-02-15 10:44:45 |
++| 2015-02-15 10:58:00 |  4 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
++| 2015-02-15 11:10:00 |  5 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
+++---------------------+----+---------+-------+---------------------+---------------------+
++(5 rows)
++
++!ok
++
++SELECT * FROM TABLE(SESSION(TABLE ORDERS PARTITION BY PRODUCT, DESCRIPTOR(ROWTIME), INTERVAL '20' MINUTE));
+++---------------------+----+---------+-------+---------------------+---------------------+
++| ROWTIME             | ID | PRODUCT | UNITS | window_start        | window_end          |
+++---------------------+----+---------+-------+---------------------+---------------------+
++| 2015-02-15 10:15:00 |  1 | paint   |    10 | 2015-02-15 10:15:00 | 2015-02-15 10:35:00 |
++| 2015-02-15 10:24:15 |  2 | paper   |     5 | 2015-02-15 10:24:15 | 2015-02-15 10:44:15 |
++| 2015-02-15 10:24:45 |  3 | brush   |    12 | 2015-02-15 10:24:45 | 2015-02-15 10:44:45 |
++| 2015-02-15 10:58:00 |  4 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
++| 2015-02-15 11:10:00 |  5 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
+++---------------------+----+---------+-------+---------------------+---------------------+
++(5 rows)
++
++!ok
++
++SELECT * FROM TABLE(SESSION(SELECT * FROM ORDERS PARTITION BY PRODUCT, DESCRIPTOR(ROWTIME), INTERVAL '20' MINUTE));
+++---------------------+----+---------+-------+---------------------+---------------------+
++| ROWTIME             | ID | PRODUCT | UNITS | window_start        | window_end          |
+++---------------------+----+---------+-------+---------------------+---------------------+
++| 2015-02-15 10:15:00 |  1 | paint   |    10 | 2015-02-15 10:15:00 | 2015-02-15 10:35:00 |
++| 2015-02-15 10:24:15 |  2 | paper   |     5 | 2015-02-15 10:24:15 | 2015-02-15 10:44:15 |
++| 2015-02-15 10:24:45 |  3 | brush   |    12 | 2015-02-15 10:24:45 | 2015-02-15 10:44:45 |
++| 2015-02-15 10:58:00 |  4 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
++| 2015-02-15 11:10:00 |  5 | paint   |     3 | 2015-02-15 10:58:00 | 2015-02-15 11:30:00 |
+++---------------------+----+---------+-------+---------------------+---------------------+
++(5 rows)
++
++!ok
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 269ea88a8..83255a1c2 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2021,6 +2021,24 @@ orders that tells data completeness.
+ In streaming queries, SESSION assigns windows that cover rows based on *datetime*. Within a session window, distances
+ of rows are less than *interval*. Session window is applied per *key*.
+ 
++Note:
++
++According to SQL standard 2017 (Polymorphic table functions in SQL), each PTF requires input table to be row semantics or set semantics:
++
++* Row semantics means that the result of the PTF is decided on a row-by-row basis. As an extreme example, the DBMS could atomize the input table into individual rows, and send each single row to a different virtual processor. Or the DBMS might process them all on the same virtual processor. A table should be given row semantics if the PTF does not care how rows are assigned to virtual processors.
++* Set semantics means that the outcome of the function depends on how the data is partitioned. A table should be given set semantics if all rows of a partition should be processed on the same virtual processor.
++
++Both `Tumble` and `Hop` window table function require input table to be row semantics while `SESSION` window table function requires input table to be set semantics.
++The input tables with row semantics may not be partitioned while input tables with set semantics may be partitioned on one or more columns.
++
++How to specify partition keys for input tables with set semantics of Session Window Table Function?
++
++There are two options:
++
++* Defines partition keys in `PARTITION BY` clause
++* Defines partition keys in *key* DESCRIPTOR
++
++We strongly recommand the first option because it complies with the SQL standard.
+ 
+ | Operator syntax      | Description
+ |:-------------------- |:-----------
+@@ -2029,6 +2047,22 @@ of rows are less than *interval*. Session window is applied per *key*.
+ Here is an example:
+ 
+ {% highlight sql %}
++-- defines partition key in `PARTITION BY` clause
++SELECT * FROM TABLE(
++  SESSION(
++    TABLE orders PARTITION BY product,
++    DESCRIPTOR(rowtime),
++    INTERVAL '20' MINUTE));
++
++-- or with the named params
++-- note: the DATA param must be the first
++SELECT * FROM TABLE(
++  SESSION(
++    DATA => TABLE orders PARTITION BY product,
++    TIMECOL => DESCRIPTOR(rowtime),
++    SIZE => INTERVAL '20' MINUTE));
++
++-- defines partition key in key DESCRIPTOR
+ SELECT * FROM TABLE(
+   SESSION(
+     TABLE orders,

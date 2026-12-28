@@ -1,0 +1,2075 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableFunctionScan.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableFunctionScan.java
+index 5c1b9a3f9..443756652 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableFunctionScan.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableFunctionScan.java
+@@ -18,29 +18,41 @@ package org.apache.calcite.adapter.enumerable;
+ 
+ import org.apache.calcite.DataContext;
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.avatica.ColumnMetaData;
++import org.apache.calcite.linq4j.Ord;
++import org.apache.calcite.linq4j.function.Function1;
+ import org.apache.calcite.linq4j.tree.BlockBuilder;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.linq4j.tree.Expressions;
++import org.apache.calcite.linq4j.tree.ParameterExpression;
+ import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.prepare.CalcitePrepareImpl;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.TableFunctionScan;
+ import org.apache.calcite.rel.metadata.RelColumnMapping;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.runtime.CursorInput;
++import org.apache.calcite.runtime.CursorInputs;
++import org.apache.calcite.schema.FunctionParameter;
+ import org.apache.calcite.schema.QueryableTable;
++import org.apache.calcite.schema.TableFunction;
+ import org.apache.calcite.schema.impl.TableFunctionImpl;
+ import org.apache.calcite.sql.SqlWindowTableFunction;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.sql.validate.SqlUserDefinedTableFunction;
+ import org.apache.calcite.util.BuiltInMethod;
++import org.apache.calcite.util.ImmutableBitSet;
+ 
+ import org.jspecify.annotations.Nullable;
+ 
+-import java.lang.reflect.Method;
+ import java.lang.reflect.Type;
++import java.sql.ResultSet;
++import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Set;
+ 
+@@ -85,22 +97,36 @@ public class EnumerableTableFunctionScan extends TableFunctionScan
+   }
+ 
+   private boolean isQueryable() {
++    final TableFunction tableFunction = tableFunction();
++    return tableFunction instanceof TableFunctionImpl
++        && QueryableTable.class.isAssignableFrom(
++            ((TableFunctionImpl) tableFunction).method.getReturnType());
++  }
++
++  private @Nullable TableFunction tableFunction() {
+     if (!(getCall() instanceof RexCall)) {
+-      return false;
++      return null;
+     }
+     final RexCall call = (RexCall) getCall();
+     if (!(call.getOperator() instanceof SqlUserDefinedTableFunction)) {
+-      return false;
++      return null;
++    }
++    return ((SqlUserDefinedTableFunction) call.getOperator()).getFunction();
++  }
++
++  private ImmutableBitSet resultSetCursorInputs(JavaTypeFactory typeFactory) {
++    final TableFunction tableFunction = tableFunction();
++    if (tableFunction == null) {
++      return ImmutableBitSet.of();
+     }
+-    final SqlUserDefinedTableFunction udtf =
+-        (SqlUserDefinedTableFunction) call.getOperator();
+-    if (!(udtf.getFunction() instanceof TableFunctionImpl)) {
+-      return false;
++    final RexCall call = (RexCall) getCall();
++    final ImmutableBitSet.Builder inputs = ImmutableBitSet.builder();
++    for (Ord<FunctionParameter> parameter : Ord.zip(tableFunction.getParameters())) {
++      if (CursorInputs.isResultSetCursor(typeFactory, parameter.e.getType(typeFactory))) {
++        inputs.addAll(RelOptUtil.InputFinder.bits(call.operands.get(parameter.i)));
++      }
+     }
+-    final TableFunctionImpl tableFunction =
+-        (TableFunctionImpl) udtf.getFunction();
+-    final Method method = tableFunction.method;
+-    return QueryableTable.class.isAssignableFrom(method.getReturnType());
++    return inputs.build();
+   }
+ 
+   private Result defaultTableFunctionImplement(
+@@ -126,16 +152,53 @@ public class EnumerableTableFunctionScan extends TableFunctionScan
+     final PhysType physType =
+         PhysTypeImpl.of(implementor.getTypeFactory(), getRowType(), format,
+             false);
++    final List<RelDataType> cursorRowTypes = getCursorInputRowTypes();
++    final List<Expression> cursors = new ArrayList<>();
++    for (int i = 0; i < getInputs().size(); i++) {
++      final EnumerableRel child = (EnumerableRel) getInputs().get(i);
++      final Result result = implementor.visitChild(this, i, child, Prefer.ARRAY);
++      final Expression rows = bb.append("cursorRows", result.block);
++      cursors.add(
++          bb.append("cursor",
++          Expressions.call(CursorInputs.class, "of",
++              implementor.stash(cursorRowTypes.get(i), RelDataType.class),
++              result.physType.convertTo(rows, JavaRowFormat.ARRAY))));
++    }
++    final ImmutableBitSet resultSetInputs = resultSetCursorInputs(implementor.getTypeFactory());
++    final boolean resultSetCursors = !resultSetInputs.isEmpty();
++    final BlockBuilder callBuilder = resultSetCursors ? new BlockBuilder() : bb;
++    final ParameterExpression resultSets = Expressions.parameter(ResultSet[].class, "cursors");
+     RexToLixTranslator t =
+         RexToLixTranslator.forAggregation(
+             (JavaTypeFactory) getCluster().getTypeFactory(),
+-            bb, null, implementor.getConformance());
++            callBuilder, (list, index, storageType) -> resultSetInputs.get(index)
++                ? Expressions.arrayIndex(resultSets,
++                    Expressions.constant(resultSetInputs.indexOf(index)))
++                : cursors.get(index),
++            implementor.getConformance(), implementor.getRexImplementorTable());
+     t = t.setCorrelates(implementor.allCorrelateVariables);
+     Expression expression = t.translate(getCall());
+     if (arrayRows && format == JavaRowFormat.SCALAR) {
+       expression = Expressions.call(BuiltInMethod.SLICE0.method, expression);
+     }
+-    bb.add(Expressions.return_(null, expression));
++    callBuilder.add(Expressions.return_(null, expression));
++    if (resultSetCursors) {
++      final List<List<ColumnMetaData>> columns = new ArrayList<>();
++      final List<Expression> resultSetCursorExpressions = new ArrayList<>();
++      for (int input : resultSetInputs) {
++        resultSetCursorExpressions.add(cursors.get(input));
++        columns.add(
++            CalcitePrepareImpl.getColumnMetaDataList(
++            implementor.getTypeFactory(), cursorRowTypes.get(input)));
++      }
++      bb.add(
++          Expressions.return_(null,
++          Expressions.call(CursorInputs.class, "enumerable",
++              Expressions.newArrayInit(CursorInput.class, resultSetCursorExpressions),
++              implementor.stash(columns, List.class),
++              Expressions.call(BuiltInMethod.TIME_ZONE.method, DataContext.ROOT),
++              Expressions.lambda(Function1.class, callBuilder.toBlock(), resultSets))));
++    }
+     return implementor.result(physType, bb.toBlock());
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index cc51ed99a..316282b8d 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -1177,6 +1177,9 @@ public class RexImpTable implements RexImplementorTable {
+       define(CAST, new CastImplementor());
+       define(SAFE_CAST, new CastImplementor());
+       define(TRY_CAST, new CastImplementor());
++      // The table function scan supplies the cursor value through its input getter.
++      define(SqlStdOperatorTable.CURSOR,
++          (translator, call, arguments) -> arguments.get(0));
+ 
+       define(CONVERT, new ConvertImplementor());
+       define(TRANSLATE, new TranslateImplementor());
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+index 9bcae7baf..5d77d2a78 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+@@ -265,10 +265,18 @@ public class RexToLixTranslator implements RexVisitor<RexToLixTranslator.Result>
+   public static RexToLixTranslator forAggregation(JavaTypeFactory typeFactory,
+       BlockBuilder list, @Nullable InputGetter inputGetter,
+       SqlConformance conformance) {
++    return forAggregation(typeFactory, list, inputGetter, conformance,
++        RexImpTable.INSTANCE);
++  }
++
++  /** Creates a translator with a custom table of call implementors. */
++  public static RexToLixTranslator forAggregation(JavaTypeFactory typeFactory,
++      BlockBuilder list, @Nullable InputGetter inputGetter,
++      SqlConformance conformance, RexImplementorTable implementorTable) {
+     final ParameterExpression root = DataContext.ROOT;
+     return new RexToLixTranslator(null, typeFactory, root, inputGetter, list,
+         null, new RexBuilder(typeFactory), conformance, null,
+-        RexImpTable.INSTANCE);
++        implementorTable);
+   }
+ 
+   Expression translate(RexNode expr) {
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index f44178c8a..01fdad879 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -121,6 +121,7 @@ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableSet;
+ 
++import org.apiguardian.api.API;
+ import org.jspecify.annotations.Nullable;
+ 
+ import java.lang.reflect.Type;
+@@ -767,6 +768,14 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+         config);
+   }
+ 
++  /** Returns column metadata for a row type with no column origins. */
++  @API(since = "1.43", status = API.Status.INTERNAL)
++  public static List<ColumnMetaData> getColumnMetaDataList(
++      JavaTypeFactory typeFactory, RelDataType rowType) {
++    return getColumnMetaDataList(typeFactory, rowType, rowType,
++        Collections.nCopies(rowType.getFieldCount(), null));
++  }
++
+   private static List<ColumnMetaData> getColumnMetaDataList(
+       JavaTypeFactory typeFactory, RelDataType x, RelDataType jdbcType,
+       List<? extends @Nullable List<String>> originList) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/TableFunctionScan.java b/core/src/main/java/org/apache/calcite/rel/core/TableFunctionScan.java
+index 140fcf408..f1aa43c5f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/TableFunctionScan.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/TableFunctionScan.java
+@@ -29,8 +29,10 @@ import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rel.metadata.RelColumnMapping;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
++import org.apache.calcite.rex.RexVisitorImpl;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableSet;
+@@ -225,6 +227,30 @@ public abstract class TableFunctionScan extends AbstractRelNode
+     return rexCall;
+   }
+ 
++  /**
++   * Returns the logical row types of the cursor inputs, in relational input order.
++   *
++   * <p>Structured input references in {@link #getCall()} retain the column names
++   * of the cursor arguments even if optimization replaces an input with an
++   * equivalent expression that has different column names. For an input without
++   * a structured reference, uses the input's row type.
++   */
++  public List<RelDataType> getCursorInputRowTypes() {
++    final List<RelDataType> rowTypes = new ArrayList<>();
++    for (RelNode input : inputs) {
++      rowTypes.add(input.getRowType());
++    }
++    rexCall.accept(new RexVisitorImpl<@Nullable Void>(true) {
++      @Override public @Nullable Void visitInputRef(RexInputRef inputRef) {
++        if (inputRef.getType().isStruct()) {
++          rowTypes.set(inputRef.getIndex(), inputRef.getType());
++        }
++        return null;
++      }
++    });
++    return rowTypes;
++  }
++
+   @Override public RelWriter explainTerms(RelWriter pw) {
+     super.explainTerms(pw);
+     for (Ord<RelNode> ord : Ord.zip(inputs)) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexCallBinding.java b/core/src/main/java/org/apache/calcite/rex/RexCallBinding.java
+index 4b9280a2a..f136fc36a 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexCallBinding.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexCallBinding.java
+@@ -22,10 +22,12 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.runtime.CalciteException;
+ import org.apache.calcite.runtime.Resources;
++import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlOperatorBinding;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
+ import org.apache.calcite.sql.validate.SqlValidatorException;
+ 
+@@ -150,6 +152,18 @@ public class RexCallBinding extends SqlOperatorBinding {
+     return operands.get(ordinal).getType();
+   }
+ 
++  @Override public @Nullable RelDataType getCursorOperand(int ordinal) {
++    RexNode operand = operands.get(ordinal);
++    while (operand instanceof RexCall
++        && operand.getType().getSqlTypeName() == SqlTypeName.CURSOR
++        && (operand.getKind() == SqlKind.CURSOR || operand.getKind() == SqlKind.CAST)) {
++      operand = ((RexCall) operand).operands.get(0);
++    }
++    // Table function input references describe entire relational inputs.
++    return operand instanceof RexInputRef && operand.getType().isStruct()
++        ? operand.getType() : null;
++  }
++
+   @Override public CalciteException newError(
+       Resources.ExInst<SqlValidatorException> e) {
+     return SqlUtil.newContextException(SqlParserPos.ZERO, e);
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index edf1c2593..eb5f495e6 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -1285,4 +1285,10 @@ public interface CalciteResource {
+ 
+   @BaseMessage("Duplicate name ''{0}'' in MATCH_RECOGNIZE MEASURE alias list")
+   ExInst<CalciteException> measureAliasDuplicate(String aliasName);
++
++  @BaseMessage("Argument {0,number,#} of function ''{1}'' must be CURSOR(query)")
++  ExInst<SqlValidatorException> cursorArgumentExpected(int argument, String function);
++
++  @BaseMessage("Function ''{0}'' requires a JavaTypeFactory for CURSOR arguments")
++  ExInst<SqlValidatorException> cursorRequiresJavaTypeFactory(String function);
+ }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CursorInput.java b/core/src/main/java/org/apache/calcite/runtime/CursorInput.java
+new file mode 100644
+index 000000000..638c96e80
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/runtime/CursorInput.java
+@@ -0,0 +1,51 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.adapter.enumerable.JavaRowFormat;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.function.Experimental;
++import org.apache.calcite.rel.type.RelDataType;
++
++import org.jspecify.annotations.Nullable;
++
++/**
++ * A cursor input with a known row type and lazily supplied rows.
++ *
++ * <p>Represents a {@code CURSOR(query)} argument during execution. Each row is an
++ * {@code Object[]} in {@link JavaRowFormat#ARRAY} format, including rows with a
++ * single column. Array entries follow the field order of {@link #getRowType()},
++ * and SQL {@code NULL} values are represented by {@code null}.
++ *
++ * <p>Values use Calcite's internal Java representations. For example, the default
++ * type factory represents {@code DATE} as an {@code Integer} number of days since
++ * 1970-01-01 and {@code TIMESTAMP} as a {@code Long} number of milliseconds since
++ * 1970-01-01. Custom type factories may use different Java representations.
++ *
++ * <p>Obtain a new enumerator from {@link #rows()} for each traversal. Support for
++ * repeated enumeration depends on the backing {@link Enumerable}, and a new
++ * enumeration may execute the input query again. The consumer must close every
++ * enumerator it opens, including on early termination or failure.
++ */
++@Experimental
++public interface CursorInput {
++  /** Returns the column names and types in row array order. */
++  RelDataType getRowType();
++
++  /** Returns rows in Calcite's internal representation. */
++  Enumerable<@Nullable Object[]> rows();
++}
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CursorInputs.java b/core/src/main/java/org/apache/calcite/runtime/CursorInputs.java
+new file mode 100644
+index 000000000..3cf455680
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/runtime/CursorInputs.java
+@@ -0,0 +1,262 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.avatica.AvaticaResultSet;
++import org.apache.calcite.avatica.AvaticaResultSetMetaData;
++import org.apache.calcite.avatica.ColumnMetaData;
++import org.apache.calcite.avatica.Meta;
++import org.apache.calcite.linq4j.AbstractEnumerable;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Enumerator;
++import org.apache.calcite.linq4j.Linq4j;
++import org.apache.calcite.linq4j.function.Function1;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.util.Util;
++
++import org.apiguardian.api.API;
++import org.jspecify.annotations.Nullable;
++
++import java.sql.ResultSet;
++import java.sql.SQLException;
++import java.util.Collections;
++import java.util.List;
++import java.util.TimeZone;
++
++import static java.util.Objects.requireNonNull;
++
++/** Utilities for working with {@link CursorInput}. */
++@API(since = "1.43", status = API.Status.INTERNAL)
++public final class CursorInputs {
++  private CursorInputs() {
++  }
++
++  /** Returns whether a declared cursor parameter is represented as a result set. */
++  public static boolean isResultSetCursor(JavaTypeFactory typeFactory, RelDataType type) {
++    return type.getSqlTypeName() == SqlTypeName.CURSOR
++        && typeFactory.getJavaClass(type) == ResultSet.class;
++  }
++
++  /** Creates a cursor input without opening its row enumerator.
++   * Consumers are responsible for closing the row enumerators they open. */
++  public static CursorInput of(RelDataType rowType, Enumerable<@Nullable Object[]> rows) {
++    return new CursorInput() {
++      @Override public RelDataType getRowType() {
++        return rowType;
++      }
++
++      @Override public Enumerable<@Nullable Object[]> rows() {
++        return rows;
++      }
++    };
++  }
++
++  /**
++   * Creates a result set exposing column metadata during type inference.
++   *
++   * <p>Java table functions may be invoked multiple times during validation to
++   * determine their output types. At that stage, use {@link ResultSet#getMetaData()}.
++   * {@link ResultSet#next()} throws {@link SQLException}.
++   * Read input rows when the returned table is scanned, from {@code scan()} or
++   * {@code asQueryable()}.
++   *
++   * <p>At execution, Calcite supplies fresh forward-only result sets for each
++   * enumeration and closes them when the output is exhausted, closed, or fails.
++   */
++  public static ResultSet metadataOnly(List<ColumnMetaData> columns) {
++    return resultSet(Linq4j.emptyEnumerable(), columns, TimeZone.getTimeZone("UTC"), true);
++  }
++
++  /** Wraps rows and prepared column metadata in a lazy, read-only,
++   * forward-only result set. Closing it closes the input enumerator. */
++  public static ResultSet resultSet(Enumerable<@Nullable Object[]> input,
++      List<ColumnMetaData> columns, TimeZone timeZone) {
++    return resultSet(input, columns, timeZone, false);
++  }
++
++  private static ResultSet resultSet(Enumerable<@Nullable Object[]> input,
++      List<ColumnMetaData> columns, TimeZone timeZone, boolean metadataOnly) {
++    final Meta.Signature signature =
++        Meta.Signature.create(columns, "", Collections.emptyList(),
++            Meta.CursorFactory.ARRAY, Meta.StatementType.SELECT);
++    try {
++      final AvaticaResultSet resultSet =
++          new AvaticaResultSet(null, null, signature,
++              new AvaticaResultSetMetaData(null, null, signature), timeZone, null) {
++            @Override public boolean next() throws SQLException {
++              if (metadataOnly) {
++                checkOpen();
++                throw new SQLException(
++                    "Cursor rows are unavailable during type inference. "
++                        + "Use getMetaData() to determine the row type, and read rows "
++                        + "when the returned table is scanned or queried.");
++              }
++              return super.next();
++            }
++
++            // With no statement, AvaticaResultSet reports 0 for these properties.
++            @Override public int getType() {
++              return TYPE_FORWARD_ONLY;
++            }
++
++            @Override public int getConcurrency() {
++              return CONCUR_READ_ONLY;
++            }
++
++            @Override public int getHoldability() {
++              return CLOSE_CURSORS_AT_COMMIT;
++            }
++
++            @Override public int getFetchDirection() {
++              return FETCH_FORWARD;
++            }
++          };
++      return resultSet.execute2(new ArrayEnumeratorCursor(lazyEnumerator(input)), columns);
++    } catch (SQLException e) {
++      throw Util.throwAsRuntime(e);
++    }
++  }
++
++  /** Creates an enumerator that opens its input on the first moveNext() call. */
++  static Enumerator<@Nullable Object[]> lazyEnumerator(Enumerable<@Nullable Object[]> input) {
++    return new Enumerator<@Nullable Object[]>() {
++      private @Nullable Enumerator<@Nullable Object[]> rows;
++
++      @Override public @Nullable Object[] current() {
++        return requireNonNull(rows, "rows").current();
++      }
++
++      @Override public boolean moveNext() {
++        if (rows == null) {
++          rows = input.enumerator();
++        }
++        return rows.moveNext();
++      }
++
++      @Override public void reset() {
++        throw new UnsupportedOperationException();
++      }
++
++      @Override public void close() {
++        if (rows != null) {
++          rows.close();
++          rows = null;
++        }
++      }
++    };
++  }
++
++  /** Invokes a table function with fresh result set arguments for each enumeration.
++   * Closes the arguments when the output is exhausted, closed, or fails. */
++  public static <T> Enumerable<T> enumerable(CursorInput[] inputs,
++      List<? extends List<ColumnMetaData>> columns, TimeZone timeZone,
++      Function1<ResultSet[], Enumerable<T>> function) {
++    return new AbstractEnumerable<T>() {
++      @Override public Enumerator<T> enumerator() {
++        final ResultSet[] resultSets = new ResultSet[inputs.length];
++        final Enumerator<T> output;
++        try {
++          for (int i = 0; i < inputs.length; i++) {
++            resultSets[i] = resultSet(inputs[i].rows(), columns.get(i), timeZone);
++          }
++          output = function.apply(resultSets).enumerator();
++        } catch (RuntimeException | Error e) {
++          close(resultSets, e);
++          throw e;
++        }
++        return new Enumerator<T>() {
++          private boolean closed;
++
++          @Override public T current() {
++            try {
++              return output.current();
++            } catch (RuntimeException | Error e) {
++              closeOnFailure(e);
++              throw e;
++            }
++          }
++
++          @Override public boolean moveNext() {
++            if (closed) {
++              return false;
++            }
++            try {
++              if (output.moveNext()) {
++                return true;
++              }
++              close();
++              return false;
++            } catch (RuntimeException | Error e) {
++              closeOnFailure(e);
++              throw e;
++            }
++          }
++
++          @Override public void reset() {
++            throw new UnsupportedOperationException("Cursor arguments cannot be reset");
++          }
++
++          @Override public void close() {
++            if (!closed) {
++              closed = true;
++              Throwable failure = null;
++              try {
++                output.close();
++              } catch (RuntimeException | Error e) {
++                failure = e;
++                throw e;
++              } finally {
++                CursorInputs.close(resultSets, failure);
++              }
++            }
++          }
++
++          private void closeOnFailure(Throwable failure) {
++            try {
++              close();
++            } catch (RuntimeException | Error e) {
++              failure.addSuppressed(e);
++            }
++          }
++        };
++      }
++    };
++  }
++
++  private static void close(ResultSet[] resultSets, @Nullable Throwable failure) {
++    Throwable first = failure;
++    for (ResultSet resultSet : resultSets) {
++      if (resultSet != null) {
++        try {
++          resultSet.close();
++        } catch (SQLException | RuntimeException | Error e) {
++          if (first == null) {
++            first = e;
++          } else {
++            first.addSuppressed(e);
++          }
++        }
++      }
++    }
++    if (failure == null && first != null) {
++      throw Util.throwAsRuntime(first);
++    }
++  }
++
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java b/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
+index 1346ba0e4..9e45a7c84 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
+@@ -360,7 +360,7 @@ public class SqlCallBinding extends SqlOperatorBinding {
+   }
+ 
+   @Override public RelDataType getOperandType(int ordinal) {
+-    final SqlNode operand = call.operand(ordinal);
++    final SqlNode operand = operand(ordinal);
+     final RelDataType type = SqlTypeUtil.deriveType(this, operand);
+     final SqlValidatorNamespace namespace = validator.getNamespace(operand);
+     if (namespace != null) {
+@@ -370,7 +370,7 @@ public class SqlCallBinding extends SqlOperatorBinding {
+   }
+ 
+   @Override public @Nullable RelDataType getCursorOperand(int ordinal) {
+-    final SqlNode operand = call.operand(ordinal);
++    final SqlNode operand = operand(ordinal);
+     if (!SqlUtil.isCallTo(operand, SqlStdOperatorTable.CURSOR)) {
+       return null;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlOperatorBinding.java b/core/src/main/java/org/apache/calcite/sql/SqlOperatorBinding.java
+index 2102d2427..193cd4575 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlOperatorBinding.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlOperatorBinding.java
+@@ -282,10 +282,8 @@ public abstract class SqlOperatorBinding {
+    * Returns the rowtype of the <code>ordinal</code>th operand, which is a
+    * cursor.
+    *
+-   * <p>This is only implemented for {@link SqlCallBinding}.
+-   *
+    * @param ordinal Ordinal of the operand
+-   * @return Rowtype of the query underlying the cursor
++   * @return Rowtype of the query underlying the cursor, or null if unavailable
+    */
+   public @Nullable RelDataType getCursorOperand(int ordinal) {
+     throw new UnsupportedOperationException();
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
+index f90db45d6..97f34cc5d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlTypeAssignmentRule.java
+@@ -64,6 +64,9 @@ public class SqlTypeAssignmentRule implements SqlTypeMappingRule {
+       rules.add(interval, SqlTypeName.DAY_INTERVAL_TYPES);
+     }
+ 
++    // CURSOR is assignable from...
++    rules.add(SqlTypeName.CURSOR, EnumSet.of(SqlTypeName.CURSOR));
++
+     // MULTISET is assignable from...
+     rules.add(SqlTypeName.MULTISET, EnumSet.of(SqlTypeName.MULTISET));
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
+index 0c6ab48f7..340f30b6e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableMacro.java
+@@ -16,9 +16,12 @@
+  */
+ package org.apache.calcite.sql.validate;
+ 
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.Ord;
++import org.apache.calcite.prepare.CalcitePrepareImpl;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.runtime.CursorInputs;
+ import org.apache.calcite.schema.Function;
+ import org.apache.calcite.schema.FunctionParameter;
+ import org.apache.calcite.schema.TableMacro;
+@@ -33,6 +36,7 @@ import org.apache.calcite.sql.type.SqlOperandMetadata;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.type.SqlOperandTypeInference;
+ import org.apache.calcite.sql.type.SqlReturnTypeInference;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.Util;
+ 
+ import org.jspecify.annotations.Nullable;
+@@ -40,6 +44,8 @@ import org.jspecify.annotations.Nullable;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
++import static org.apache.calcite.util.Static.RESOURCE;
++
+ /**
+  * User-defined table macro.
+  *
+@@ -108,7 +114,22 @@ public class SqlUserDefinedTableMacro extends SqlFunction
+     Ord.forEach(function.getParameters(), (parameter, i) -> {
+       final RelDataType type = parameter.getType(typeFactory);
+       final Object value;
+-      if (callBinding.isOperandLiteral(i, true)) {
++      final boolean cursorArgument =
++          !failOnNonLiteral && type.getSqlTypeName() == SqlTypeName.CURSOR;
++      if (cursorArgument && !(typeFactory instanceof JavaTypeFactory)) {
++        throw callBinding.newError(
++            RESOURCE.cursorRequiresJavaTypeFactory(callBinding.getOperator().getName()));
++      }
++      if (cursorArgument && CursorInputs.isResultSetCursor((JavaTypeFactory) typeFactory, type)) {
++        final RelDataType rowType = callBinding.getCursorOperand(i);
++        if (rowType == null) {
++          throw callBinding.newError(
++              RESOURCE.cursorArgumentExpected(i + 1, callBinding.getOperator().getName()));
++        }
++        value =
++            CursorInputs.metadataOnly(
++                CalcitePrepareImpl.getColumnMetaDataList((JavaTypeFactory) typeFactory, rowType));
++      } else if (callBinding.isOperandLiteral(i, true)) {
+         value = callBinding.getOperandLiteralValue(i, type);
+       } else {
+         if (failOnNonLiteral) {
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index f89f3bd1d..df6c9a638 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -419,4 +419,7 @@ DuplicateLambdaParameter=Duplicate lambda parameter ''{0}''
+ SubQueryIllegalInLambda=Sub-query is illegal in lambda expression
+ AggregateIllegalInLambda=Aggregate expression is illegal in lambda expression
+ WindowedAggregateIllegalInLambda=Windowed aggregate expression is illegal in lambda expression
++LambdaInOrderByCanReadOnlyParameters=Lambda expression in ORDER BY clause can read only lambda parameters
++CursorArgumentExpected=Argument {0,number,#} of function ''{1}'' must be CURSOR(query)
++CursorRequiresJavaTypeFactory=Function ''{0}'' requires a JavaTypeFactory for CURSOR arguments
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/adapter/enumerable/CursorForSqlTableFunctionTest.java b/core/src/test/java/org/apache/calcite/adapter/enumerable/CursorForSqlTableFunctionTest.java
+new file mode 100644
+index 000000000..2e1b9d632
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/adapter/enumerable/CursorForSqlTableFunctionTest.java
+@@ -0,0 +1,279 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.enumerable;
++
++import org.apache.calcite.DataContext;
++import org.apache.calcite.DataContexts;
++import org.apache.calcite.adapter.enumerable.RexImpTable.RexCallImplementor;
++import org.apache.calcite.jdbc.CalcitePrepare;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Linq4j;
++import org.apache.calcite.linq4j.tree.Expressions;
++import org.apache.calcite.plan.Contexts;
++import org.apache.calcite.plan.RelOptRule;
++import org.apache.calcite.plan.RelOptRules;
++import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.rules.CoreRules;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rex.RexCall;
++import org.apache.calcite.rex.RexCallBinding;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.runtime.Bindable;
++import org.apache.calcite.runtime.CursorInput;
++import org.apache.calcite.schema.ScannableTable;
++import org.apache.calcite.schema.impl.AbstractTable;
++import org.apache.calcite.schema.impl.TableFunctionImpl;
++import org.apache.calcite.sql.SqlAggFunction;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlIdentifier;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlMatchFunction;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlOperator;
++import org.apache.calcite.sql.SqlTableFunction;
++import org.apache.calcite.sql.SqlWindowTableFunction;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.type.InferTypes;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlReturnTypeInference;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.util.SqlOperatorTables;
++import org.apache.calcite.sql.validate.SqlUserDefinedTableFunction;
++import org.apache.calcite.tools.FrameworkConfig;
++import org.apache.calcite.tools.Frameworks;
++import org.apache.calcite.tools.Planner;
++import org.apache.calcite.tools.Programs;
++import org.apache.calcite.tools.RelBuilder;
++
++import com.google.common.collect.ImmutableList;
++
++import org.jspecify.annotations.Nullable;
++import org.junit.jupiter.api.Test;
++
++import java.sql.ResultSet;
++import java.sql.ResultSetMetaData;
++import java.sql.SQLException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TimeZone;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++import static java.util.Objects.requireNonNull;
++
++/** Tests cursor inputs to table functions built from SQL or {@link RelBuilder}. */
++class CursorForSqlTableFunctionTest {
++  private static final CursorFunction ECHO = new CursorFunction();
++
++  /** Explicit SQL function, independent of reflection-based Java UDTFs. */
++  public static class CursorFunction extends SqlFunction implements SqlTableFunction {
++    CursorFunction() {
++      super("CURSOR_ECHO", SqlKind.OTHER_FUNCTION, ReturnTypes.CURSOR, null,
++          OperandTypes.CURSOR, SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION);
++    }
++
++    @Override public SqlReturnTypeInference getRowTypeInference() {
++      return binding -> binding.getCursorOperand(0);
++    }
++
++    public static Enumerable<@Nullable Object[]> echo(CursorInput input, String firstColumnName) {
++      assertEquals(firstColumnName, input.getRowType().getFieldNames().get(0));
++      return input.rows();
++    }
++  }
++
++  /** Java table function that derives its schema from cursor metadata. */
++  public static class ResultSetTable extends AbstractTable implements ScannableTable {
++    private final ResultSet input;
++
++    private ResultSetTable(ResultSet input) {
++      this.input = input;
++    }
++
++    public static ScannableTable eval(ResultSet input) {
++      return new ResultSetTable(input);
++    }
++
++    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++      try {
++        final ResultSetMetaData metadata = input.getMetaData();
++        return typeFactory.builder()
++            .add(metadata.getColumnLabel(1), SqlTypeName.INTEGER)
++            .add(metadata.getColumnLabel(2), SqlTypeName.VARCHAR, 1)
++            .build();
++      } catch (SQLException e) {
++        throw new RuntimeException(e);
++      }
++    }
++
++    @Override public Enumerable<@Nullable Object[]> scan(DataContext root) {
++      final List<@Nullable Object[]> rows = new ArrayList<>();
++      try {
++        while (input.next()) {
++          rows.add(new Object[] {input.getInt(1), input.getString(2)});
++        }
++      } catch (SQLException e) {
++        throw new RuntimeException(e);
++      }
++      return Linq4j.asEnumerable(rows);
++    }
++  }
++
++  private static RexImplementorTable implementors(String firstColumnName) {
++    return RexImplementorTables.chain(new RexImplementorTable() {
++      @Override public @Nullable RexCallImplementor get(SqlOperator operator) {
++        return operator == ECHO
++            ? RexImpTable.wrapAsRexCallImplementor(
++                RexImpTable.createImplementor(
++                    (translator, call, operands) ->
++                        Expressions.call(CursorFunction.class, "echo", operands.get(0),
++                            Expressions.constant(firstColumnName)),
++                    NullPolicy.NONE, false))
++            : null;
++      }
++
++      @Override public @Nullable AggImplementor get(SqlAggFunction operator, boolean window) {
++        return null;
++      }
++
++      @Override public @Nullable MatchImplementor get(SqlMatchFunction operator) {
++        return null;
++      }
++
++      @Override public @Nullable TableFunctionCallImplementor get(SqlWindowTableFunction operator) {
++        return null;
++      }
++    }, RexImpTable.instance());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void sqlFunctionReceivesCursorInput() throws Exception {
++    assertCursorInput("select * from table(CURSOR_ECHO("
++        + "cursor(select * from (values (1, 'a'), (2, 'b')) as t(n, s))))", "N");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void sqlFunctionReceivesCursorColumnAlias() throws Exception {
++    assertCursorInput("select * from table(CURSOR_ECHO("
++        + "cursor(select n as x, s as y from (values (1, 'a'), (2, 'b')) as t(n, s))))", "X");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void rexCallBindingRecognizesCursorRowTypes() {
++    final RelBuilder builder = RelBuilder.create(config("X"));
++    builder.values(new String[] {"X", "Y"}, 1, "a", 2, "b");
++    final RexNode cursor = builder.cursor(1, 0);
++    final RexNode input = ((RexCall) cursor).operands.get(0);
++    final RexNode cast = builder.getRexBuilder().makeCast(cursor.getType(), input);
++    for (RexNode operand : Arrays.asList(cursor, cast, input)) {
++      final RexCallBinding binding =
++          new RexCallBinding(builder.getTypeFactory(), ECHO,
++              ImmutableList.of(operand), ImmutableList.of());
++      assertEquals(input.getType(), binding.getCursorOperand(0));
++    }
++    final RexCallBinding binding =
++        new RexCallBinding(builder.getTypeFactory(), ECHO,
++            ImmutableList.of(builder.literal(1)), ImmutableList.of());
++    assertNull(binding.getCursorOperand(0));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void relBuilderReceivesCursorInput() {
++    assertRelBuilderCursor(ECHO);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void relBuilderReceivesResultSet() {
++    final SqlUserDefinedTableFunction function =
++        new SqlUserDefinedTableFunction(
++            new SqlIdentifier("RESULT_SET_ECHO", SqlParserPos.ZERO),
++            SqlKind.OTHER_FUNCTION, ReturnTypes.CURSOR, InferTypes.ANY_NULLABLE, null,
++            requireNonNull(TableFunctionImpl.create(ResultSetTable.class)));
++    assertRelBuilderCursor(function);
++  }
++
++  private static void assertRelBuilderCursor(SqlOperator function) {
++    final FrameworkConfig config = config("X");
++    final RelBuilder builder = RelBuilder.create(config);
++    final RelNode logical = builder.values(new String[] {"X", "Y"}, 1, "a", 2, "b")
++        .functionScan(function, 1, builder.cursor(1, 0))
++        .build();
++    final RelTraitSet traits = logical.getTraitSet().replace(EnumerableConvention.INSTANCE);
++    final EnumerableRel physical =
++        (EnumerableRel) config.getPrograms().get(0).run(logical.getCluster().getPlanner(), logical,
++            traits, ImmutableList.of(), ImmutableList.of());
++    assertRows(physical, "X");
++  }
++
++  private static FrameworkConfig config(String firstColumnName) {
++    final List<RelOptRule> rules = new ArrayList<>(EnumerableRules.rules());
++    rules.addAll(RelOptRules.CALC_RULES);
++    rules.add(CoreRules.PROJECT_REMOVE);
++    rules.add(CoreRules.CALC_REMOVE);
++    rules.remove(EnumerableRules.ENUMERABLE_PROJECT_RULE);
++    return Frameworks.newConfigBuilder()
++        .defaultSchema(Frameworks.createRootSchema(true))
++        .operatorTable(
++            SqlOperatorTables.chain(SqlStdOperatorTable.instance(),
++            SqlOperatorTables.of(ECHO)))
++        .context(Contexts.of(implementors(firstColumnName)))
++        .programs(Programs.ofRules(rules))
++        .build();
++  }
++
++  private void assertCursorInput(String sql, String firstColumnName) throws Exception {
++    try (Planner planner = Frameworks.getPlanner(config(firstColumnName))) {
++      final SqlNode parsed = planner.parse(sql);
++      final RelNode logical = planner.rel(planner.validate(parsed)).project();
++      final RelTraitSet traits = logical.getTraitSet().replace(EnumerableConvention.INSTANCE);
++      final EnumerableRel physical = (EnumerableRel) planner.transform(0, traits, logical);
++      assertRows(physical, firstColumnName);
++    }
++  }
++
++  private static void assertRows(EnumerableRel physical, String firstColumnName) {
++    final Map<String, Object> parameters = new HashMap<>();
++    parameters.put("_rexImplementorTable", implementors(firstColumnName));
++    parameters.put(DataContext.Variable.TIME_ZONE.camelName, TimeZone.getTimeZone("UTC"));
++    final Bindable<?> bindable =
++        EnumerableInterpretable.toBindable(parameters,
++            CalcitePrepare.Dummy.getSparkHandler(false), physical,
++            EnumerableRel.Prefer.ARRAY);
++    final List<String> rows = bindable.bind(DataContexts.of(parameters))
++        .select(row -> Arrays.toString((Object[]) row)).toList();
++    assertEquals(Arrays.asList("[1, a]", "[2, b]"), rows);
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/runtime/CursorInputsTest.java b/core/src/test/java/org/apache/calcite/runtime/CursorInputsTest.java
+new file mode 100644
+index 000000000..954d3de1f
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/runtime/CursorInputsTest.java
+@@ -0,0 +1,454 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.avatica.ColumnMetaData;
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
++import org.apache.calcite.linq4j.AbstractEnumerable;
++import org.apache.calcite.linq4j.DelegatingEnumerator;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Enumerator;
++import org.apache.calcite.linq4j.Linq4j;
++import org.apache.calcite.prepare.CalcitePrepareImpl;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++import org.jspecify.annotations.Nullable;
++import org.junit.jupiter.api.Test;
++
++import java.lang.reflect.Type;
++import java.sql.Date;
++import java.sql.ResultSet;
++import java.sql.SQLException;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import java.util.TimeZone;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Tests {@link CursorInputs}. */
++class CursorInputsTest {
++  private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
++
++  private static RelDataType rowType() {
++    return new JavaTypeFactoryImpl().builder()
++        .add("N", SqlTypeName.INTEGER).nullable(true)
++        .add("D", SqlTypeName.DATE)
++        .add("T", SqlTypeName.TIME)
++        .add("TS", SqlTypeName.TIMESTAMP)
++        .build();
++  }
++
++  private static List<ColumnMetaData> columns() {
++    return CalcitePrepareImpl.getColumnMetaDataList(new JavaTypeFactoryImpl(), rowType());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void cursorRepresentationUsesSuppliedTypeFactory() {
++    final JavaTypeFactoryImpl typeFactory = new JavaTypeFactoryImpl() {
++      @Override public Type getJavaClass(RelDataType type) {
++        return type.getSqlTypeName() == SqlTypeName.CURSOR
++            ? ResultSet.class : super.getJavaClass(type);
++      }
++    };
++    final RelDataType cursorType = typeFactory.createSqlType(SqlTypeName.CURSOR);
++    assertTrue(CursorInputs.isResultSetCursor(typeFactory, cursorType));
++    assertFalse(CursorInputs.isResultSetCursor(new JavaTypeFactoryImpl(), cursorType));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void resultSetTypesAndMetadata() throws SQLException {
++    final CursorInput input =
++        CursorInputs.of(rowType(), Linq4j.singletonEnumerable(new Object[] {null, 1, 1000, 1000L}));
++    try (ResultSet result = CursorInputs.resultSet(input.rows(), columns(), UTC)) {
++      assertEquals(ResultSet.TYPE_FORWARD_ONLY, result.getType());
++      assertEquals(ResultSet.CONCUR_READ_ONLY, result.getConcurrency());
++      assertEquals(ResultSet.CLOSE_CURSORS_AT_COMMIT, result.getHoldability());
++      assertEquals(ResultSet.FETCH_FORWARD, result.getFetchDirection());
++      assertEquals(4, result.getMetaData().getColumnCount());
++      assertEquals(java.sql.Types.DATE, result.getMetaData().getColumnType(2));
++      assertEquals("N", result.getMetaData().getColumnLabel(1));
++      assertTrue(result.next());
++      assertEquals(0, result.getInt("n"));
++      assertTrue(result.wasNull());
++      assertEquals(86400000L, result.getDate(2).getTime());
++      assertEquals(1000L, result.getTime(3).getTime());
++      assertEquals(1000L, result.getTimestamp(4).getTime());
++      assertEquals(result.getDate(2), result.getObject(2));
++      assertFalse(result.wasNull());
++      assertThrows(SQLException.class, () -> result.getInt(5));
++      assertFalse(result.next());
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void usesPreparedMetadataForCustomJavaRepresentation() throws SQLException {
++    final JavaTypeFactoryImpl typeFactory = new JavaTypeFactoryImpl() {
++      @Override public Type getJavaClass(RelDataType type) {
++        return type.getSqlTypeName() == SqlTypeName.DATE
++            ? Date.class : super.getJavaClass(type);
++      }
++    };
++    final RelDataType rowType = typeFactory.builder().add("D", SqlTypeName.DATE).build();
++    final List<ColumnMetaData> columns =
++        CalcitePrepareImpl.getColumnMetaDataList(typeFactory, rowType);
++    assertEquals(ColumnMetaData.Rep.JAVA_SQL_DATE, columns.get(0).type.rep);
++    final Date date = new Date(86400000L);
++    try (ResultSet result =
++        CursorInputs.resultSet(Linq4j.singletonEnumerable(new Object[] {date}), columns, UTC)) {
++      assertTrue(result.next());
++      assertEquals(date, result.getDate(1));
++      assertEquals(date, result.getObject(1));
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void metadataDoesNotReadRows() throws SQLException {
++    try (ResultSet result = CursorInputs.metadataOnly(columns())) {
++      assertEquals(4, result.getMetaData().getColumnCount());
++      final SQLException exception =
++          assertThrows(SQLException.class, result::next);
++      assertTrue(exception.getMessage().contains("Use getMetaData() to determine the row type"));
++      assertTrue(exception.getMessage().contains("when the returned table is scanned or queried"));
++    }
++  }
++
++  private static CursorInput tracking(AtomicInteger opened, AtomicInteger closed) {
++    return tracking(opened, closed, null);
++  }
++
++  private static CursorInput tracking(AtomicInteger opened, AtomicInteger closed,
++      @Nullable RuntimeException closeFailure) {
++    return CursorInputs.of(rowType(), new AbstractEnumerable<@Nullable Object[]>() {
++      @Override public Enumerator<@Nullable Object[]> enumerator() {
++        opened.incrementAndGet();
++        return new Enumerator<@Nullable Object[]>() {
++          @Override public @Nullable Object[] current() {
++            return new Object[] {1, 0, 0, 0L};
++          }
++
++          @Override public boolean moveNext() {
++            return true;
++          }
++
++          @Override public void reset() {
++            throw new UnsupportedOperationException();
++          }
++
++          @Override public void close() {
++            closed.incrementAndGet();
++            if (closeFailure != null) {
++              throw closeFailure;
++            }
++          }
++        };
++      }
++    });
++  }
++
++  private static void next(ResultSet result) {
++    try {
++      assertTrue(result.next());
++    } catch (SQLException e) {
++      throw new RuntimeException(e);
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closesInputsAndOutputForEachEnumeration() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger closed = new AtomicInteger();
++    final AtomicInteger outputClosed = new AtomicInteger();
++    final CursorInput input = tracking(opened, closed);
++    final Enumerable<Integer> output = new AbstractEnumerable<Integer>() {
++      @Override public Enumerator<Integer> enumerator() {
++        return new DelegatingEnumerator<Integer>(Linq4j.singletonEnumerator(1)) {
++          @Override public void close() {
++            outputClosed.incrementAndGet();
++            super.close();
++          }
++        };
++      }
++    };
++    final Enumerable<Integer> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {input},
++            Collections.singletonList(columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              return output;
++            });
++    assertEquals(0, opened.get());
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      assertTrue(rows.moveNext());
++      assertEquals(0, outputClosed.get());
++    }
++    assertEquals(1, closed.get());
++    assertEquals(1, outputClosed.get());
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      assertTrue(rows.moveNext());
++      assertFalse(rows.moveNext());
++      assertEquals(2, closed.get());
++      assertEquals(2, outputClosed.get());
++    }
++    assertEquals(2, opened.get());
++    assertEquals(2, closed.get());
++    assertEquals(2, outputClosed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closesAllInputsWhenClosingFails() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger firstClosed = new AtomicInteger();
++    final AtomicInteger secondClosed = new AtomicInteger();
++    final RuntimeException firstFailure = new RuntimeException("first close failed");
++    final RuntimeException secondFailure = new RuntimeException("second close failed");
++    final Enumerable<Integer> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {
++                tracking(opened, firstClosed, firstFailure),
++                tracking(opened, secondClosed, secondFailure)},
++            Arrays.asList(columns(), columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              next(cursors[1]);
++              return Linq4j.singletonEnumerable(1);
++            });
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      assertSame(firstFailure, assertThrows(RuntimeException.class, rows::close));
++      assertArrayEquals(new Throwable[] {secondFailure}, firstFailure.getSuppressed());
++      assertEquals(1, firstClosed.get());
++      assertEquals(1, secondClosed.get());
++    }
++    assertEquals(1, firstClosed.get());
++    assertEquals(1, secondClosed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void suppressesCloseFailuresWhenFunctionFails() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger firstClosed = new AtomicInteger();
++    final AtomicInteger secondClosed = new AtomicInteger();
++    final RuntimeException failure = new RuntimeException("function failed");
++    final RuntimeException firstCloseFailure = new RuntimeException("first close failed");
++    final RuntimeException secondCloseFailure = new RuntimeException("second close failed");
++    final Enumerable<Object> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {
++                tracking(opened, firstClosed, firstCloseFailure),
++                tracking(opened, secondClosed, secondCloseFailure)},
++            Arrays.asList(columns(), columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              next(cursors[1]);
++              throw failure;
++            });
++    assertSame(failure, assertThrows(RuntimeException.class, result::enumerator));
++    assertArrayEquals(new Throwable[] {firstCloseFailure, secondCloseFailure},
++        failure.getSuppressed());
++    assertEquals(1, firstClosed.get());
++    assertEquals(1, secondClosed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closesInputsWhenFunctionFails() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger closed = new AtomicInteger();
++    final RuntimeException failure = new RuntimeException("function failed");
++    final Enumerable<Object> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {tracking(opened, closed), tracking(opened, closed)},
++            Arrays.asList(columns(), columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              next(cursors[1]);
++              throw failure;
++            });
++    assertSame(failure, assertThrows(RuntimeException.class, result::enumerator));
++    assertEquals(2, closed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closesInputsWhenOutputFails() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger closed = new AtomicInteger();
++    final RuntimeException failure = new RuntimeException("output failed");
++    final Enumerable<Object> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {tracking(opened, closed)},
++            Collections.singletonList(columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              return Linq4j.singletonEnumerable(1).select(value -> {
++                throw failure;
++              });
++            });
++    try (Enumerator<Object> rows = result.enumerator()) {
++      assertTrue(rows.moveNext());
++      assertSame(failure, assertThrows(RuntimeException.class, rows::current));
++      assertEquals(1, closed.get());
++    }
++    assertEquals(1, closed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closesInputsWhenOutputMoveNextFails() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger firstClosed = new AtomicInteger();
++    final AtomicInteger secondClosed = new AtomicInteger();
++    final RuntimeException failure = new RuntimeException("output moveNext failed");
++    final Enumerable<Integer> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {tracking(opened, firstClosed), tracking(opened, secondClosed)},
++            Arrays.asList(columns(), columns()),
++            UTC,
++            cursors -> Linq4j.singletonEnumerable(1).where(value -> {
++              next(cursors[0]);
++              next(cursors[1]);
++              throw failure;
++            }));
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      assertEquals(0, opened.get());
++      assertSame(failure, assertThrows(RuntimeException.class, rows::moveNext));
++      assertEquals(2, opened.get());
++      assertEquals(1, firstClosed.get());
++      assertEquals(1, secondClosed.get());
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void lazyEnumeratorResetIsNotSupported() {
++    try (Enumerator<@Nullable Object[]> rows =
++        CursorInputs.lazyEnumerator(Linq4j.asEnumerable(new Object[][] {{1}, {2}}))) {
++      assertThrows(UnsupportedOperationException.class, rows::reset);
++      assertTrue(rows.moveNext());
++      assertThrows(UnsupportedOperationException.class, rows::reset);
++      assertArrayEquals(new Object[] {1}, rows.current());
++      assertTrue(rows.moveNext());
++      assertArrayEquals(new Object[] {2}, rows.current());
++      assertFalse(rows.moveNext());
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void resetIsNotSupported() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger closed = new AtomicInteger();
++    final Enumerable<Integer> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {tracking(opened, closed)},
++            Collections.singletonList(columns()),
++            UTC,
++            cursors -> {
++              next(cursors[0]);
++              return Linq4j.asEnumerable(Arrays.asList(1, 2));
++            });
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      assertTrue(rows.moveNext());
++      assertEquals(1, rows.current());
++      assertThrows(UnsupportedOperationException.class, rows::reset);
++      assertTrue(rows.moveNext());
++      assertEquals(2, rows.current());
++      assertFalse(rows.moveNext());
++    }
++    assertEquals(1, opened.get());
++    assertEquals(1, closed.get());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void moveNextAfterCloseDoesNotReadOutput() {
++    final AtomicInteger opened = new AtomicInteger();
++    final AtomicInteger closed = new AtomicInteger();
++    final AtomicInteger outputMoveNext = new AtomicInteger();
++    final Enumerable<Integer> result =
++        CursorInputs.enumerable(
++            new CursorInput[] {tracking(opened, closed)},
++            Collections.singletonList(columns()),
++            UTC,
++            cursors -> new AbstractEnumerable<Integer>() {
++              @Override public Enumerator<Integer> enumerator() {
++                return new DelegatingEnumerator<Integer>(Linq4j.singletonEnumerator(1)) {
++                  @Override public boolean moveNext() {
++                    outputMoveNext.incrementAndGet();
++                    next(cursors[0]);
++                    return super.moveNext();
++                  }
++                };
++              }
++            });
++    try (Enumerator<Integer> rows = result.enumerator()) {
++      rows.close();
++      assertFalse(rows.moveNext());
++      assertFalse(rows.moveNext());
++      assertEquals(0, outputMoveNext.get());
++      assertEquals(0, opened.get());
++      assertEquals(0, closed.get());
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void closingBeforeReadDoesNotOpenInput() throws SQLException {
++    final AtomicInteger opened = new AtomicInteger();
++    final ResultSet result =
++        CursorInputs.resultSet(tracking(opened, new AtomicInteger()).rows(), columns(), UTC);
++    result.close();
++    result.close();
++    assertEquals(0, opened.get());
++    assertTrue(result.isClosed());
++    assertThrows(SQLException.class, result::next);
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index 2ca9f81f3..3a5803c7e 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -446,6 +446,30 @@ public class RelBuilderTest {
+     }
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testTableFunctionScanCursorInputRowTypes() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RelNode emp = builder.scan("EMP").build();
++    final RelNode dept = builder.scan("DEPT").build();
++    builder.push(emp).rename(ImmutableList.of("EMP_ALIAS"))
++        .push(dept).rename(ImmutableList.of("DEPT_ALIAS"));
++    final TableFunctionScan scan = (TableFunctionScan) builder
++        .functionScan(new MockSqlOperatorTable.DedupFunction(), 2,
++            builder.cursor(2, 0), builder.cursor(2, 1))
++        .build();
++    final List<RelDataType> logicalRowTypes =
++        ImmutableList.of(scan.getInput(0).getRowType(), scan.getInput(1).getRowType());
++    assertThat(logicalRowTypes.get(0).getFieldNames().get(0), is("EMP_ALIAS"));
++    assertThat(logicalRowTypes.get(1).getFieldNames().get(0), is("DEPT_ALIAS"));
++
++    // Removing the rename projections must not change the cursor schemas.
++    final TableFunctionScan optimized =
++        scan.copy(scan.getTraitSet(), ImmutableList.of(emp, dept));
++    assertThat(optimized.getCursorInputRowTypes(), is(logicalRowTypes));
++  }
++
+   @Test void testTableFunctionScanZeroInputs() {
+     // Equivalent SQL:
+     //   SELECT *
+diff --git a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+index 635c5fbf8..19c8c2448 100644
+--- a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+@@ -17,23 +17,50 @@
+ package org.apache.calcite.test;
+ 
+ import org.apache.calcite.DataContext;
++import org.apache.calcite.DataContexts;
++import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.enumerable.NullPolicy;
++import org.apache.calcite.adapter.enumerable.RexImpTable;
++import org.apache.calcite.adapter.java.AbstractQueryableTable;
++import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.CalciteConnectionProperty;
+ import org.apache.calcite.jdbc.CalciteConnection;
++import org.apache.calcite.jdbc.CalciteSchema;
++import org.apache.calcite.linq4j.AbstractEnumerable;
+ import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Enumerator;
+ import org.apache.calcite.linq4j.Linq4j;
++import org.apache.calcite.linq4j.QueryProvider;
++import org.apache.calcite.linq4j.Queryable;
++import org.apache.calcite.linq4j.function.Parameter;
++import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.linq4j.tree.Primitive;
+ import org.apache.calcite.linq4j.tree.Types;
++import org.apache.calcite.prepare.CalciteCatalogReader;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rel.type.RelDataTypeSystem;
++import org.apache.calcite.runtime.CalciteContextException;
++import org.apache.calcite.schema.FunctionParameter;
++import org.apache.calcite.schema.ImplementableFunction;
++import org.apache.calcite.schema.QueryableTable;
+ import org.apache.calcite.schema.ScannableTable;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.TableFunction;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+ import org.apache.calcite.schema.impl.AbstractTable;
++import org.apache.calcite.schema.impl.ReflectiveFunctionBase;
+ import org.apache.calcite.schema.impl.TableFunctionImpl;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParser;
++import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.util.SqlOperatorTables;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.util.Smalls;
+ import org.apache.calcite.util.TestUtil;
+ 
+@@ -43,6 +70,7 @@ import org.jspecify.annotations.Nullable;
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
+ 
++import java.lang.reflect.Type;
+ import java.sql.Connection;
+ import java.sql.DriverManager;
+ import java.sql.PreparedStatement;
+@@ -50,6 +78,7 @@ import java.sql.ResultSet;
+ import java.sql.SQLException;
+ import java.sql.Statement;
+ import java.sql.Timestamp;
++import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+@@ -57,6 +86,7 @@ import static org.hamcrest.CoreMatchers.containsString;
+ import static org.hamcrest.CoreMatchers.equalTo;
+ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.MatcherAssert.assertThat;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.fail;
+ 
+ /**
+@@ -66,6 +96,414 @@ import static org.junit.jupiter.api.Assertions.fail;
+  * @see Smalls
+  */
+ class TableFunctionTest {
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInput() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"("
++            + "cursor(select * from (values (1), (2)) as t(n))))")
++        .returnsUnordered("N=1", "N=2");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputCustomTableFunction() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"customAdd\"(10,"
++            + "cursor(select n as x from (values (1), (2)) as t(n))))")
++        .returnsUnordered("X=11", "X=12");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputNamedArguments() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"add\"("
++            + "\"input\" => cursor(select n as x from (values (1), (2)) as t(n)), "
++            + "\"offset\" => 10))")
++        .returnsUnordered("X=11", "X=12");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputNamedArgumentsReversed() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"add\"("
++            + "\"offset\" => 10, "
++            + "\"input\" => cursor(select n as x from (values (1), (2)) as t(n))))")
++        .returnsUnordered("X=11", "X=12");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputNull() {
++    for (boolean typeCoercion : new boolean[] {false, true}) {
++      withCursorFunctions()
++          .with(CalciteConnectionProperty.TYPE_COERCION, typeCoercion)
++          .query("select * from table(\"s\".\"echo\"(null))")
++          .failsAtValidation("Argument 1 of function 'echo' must be CURSOR(query)");
++    }
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"concat\"("
++            + "cursor(select * from (values (1)) as t(n)), null))")
++        .failsAtValidation("Argument 2 of function 'concat' must be CURSOR(query)");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputRejectsNumber() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"(42))")
++        .failsAtValidation("No match found for function signature echo(<NUMERIC>)");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputRejectsString() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"('abc'))")
++        .failsAtValidation("No match found for function signature echo(<CHARACTER>)");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputRejectedForIntegerParameter() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"add\"("
++            + "cursor(select * from (values (1)) as t(n)),"
++            + "cursor(select * from (values (2)) as t(n))))")
++        .failsAtValidation("No match found for function signature add(<CURSOR>, <CURSOR>)");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputRequiresJavaTypeFactory() throws Exception {
++    final RelDataTypeFactory typeFactory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final CalciteSchema rootSchema = CalciteSchema.createRootSchema(false);
++    rootSchema.plus().add("echo", TableFunctionImpl.create(CursorTable.class));
++    final CalciteCatalogReader catalogReader =
++        new CalciteCatalogReader(rootSchema, ImmutableList.of(), typeFactory,
++            CalciteConnectionConfig.DEFAULT);
++    final SqlValidator validator =
++        SqlValidatorUtil.newValidator(
++            SqlOperatorTables.chain(SqlStdOperatorTable.instance(), catalogReader),
++            catalogReader, typeFactory, SqlValidator.Config.DEFAULT);
++    final SqlNode query = SqlParser.create("select * from table(\"echo\"("
++        + "cursor(select * from (values (1)) as t(n))))").parseQuery();
++    final CalciteContextException exception =
++        assertThrows(CalciteContextException.class, () -> validator.validate(query));
++    assertThat(exception.getMessage(),
++        containsString("Function 'echo' requires a JavaTypeFactory for CURSOR arguments"));
++  }
++
++  private CalciteAssert.AssertThat withCursorFunctions() {
++    return CalciteAssert.that()
++        .withSchema("s", new AbstractSchema())
++        .with(connection -> {
++          final SchemaPlus schema = connection.unwrap(CalciteConnection.class)
++              .getRootSchema().subSchemas().get("s");
++          schema.add("echo", TableFunctionImpl.create(CursorTable.class));
++          schema.add("customAdd", new CustomCursorTableFunction());
++          schema.add("queryable", TableFunctionImpl.create(CursorTable.class, "queryable"));
++          schema.add("add", TableFunctionImpl.create(CursorTable.class, "add"));
++          schema.add("concat", TableFunctionImpl.create(CursorTable.class, "concat"));
++          schema.add("byName", TableFunctionImpl.create(CursorTable.class, "byName"));
++          schema.add("temporalMillis",
++              TableFunctionImpl.create(CursorTable.class, "temporalMillis"));
++          return connection;
++        });
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputMultipleColumns() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"("
++            + "cursor(select * from (values (1, 'a'), (2, 'b')) as t(n, s))))")
++        .returnsUnordered("N=1; S=a", "N=2; S=b");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputTemporalValuesInNonUtcTimeZone() {
++    withCursorFunctions()
++        .with(CalciteConnectionProperty.TIME_ZONE, "America/Los_Angeles")
++        .query("select * from table(\"s\".\"temporalMillis\"("
++            + "cursor(select * from (values"
++            + " (date '2024-01-15', timestamp '2024-01-15 00:30:00'),"
++            + " (date '2024-07-15', timestamp '2024-07-15 00:30:00')) as t(d, ts))))")
++        .returnsUnordered(
++            "D=" + Instant.parse("2024-01-15T08:00:00Z").toEpochMilli()
++                + "; TS=" + Instant.parse("2024-01-15T08:30:00Z").toEpochMilli(),
++            "D=" + Instant.parse("2024-07-15T07:00:00Z").toEpochMilli()
++                + "; TS=" + Instant.parse("2024-07-15T07:30:00Z").toEpochMilli());
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputColumnAlias() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"byName\"("
++            + "cursor(select n as x from (values (1), (2)) as t(n)), 'X'))")
++        .returnsUnordered("X=1", "X=2");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputQueryableTable() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"queryable\"("
++            + "cursor(select * from (values (1, 'a'), (2, 'b')) as t(n, s))))")
++        .returnsUnordered("N=1; S=a", "N=2; S=b");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputEmpty() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"("
++            + "cursor(select * from (values (1)) as t(n) where n < 0)))")
++        .returnsCount(0);
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputScalarQuery() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"add\"("
++            + "cursor(select * from (values (1), (2)) as t(n)),"
++            + " (select max(x) from (values (10), (20)) as d(x))))")
++        .returnsUnordered("N=21", "N=22");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputMultipleCursors() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"concat\"("
++            + "cursor(select * from (values (1), (2)) as t(n)),"
++            + "cursor(select * from (values (3), (4)) as t(n))))")
++        .returnsUnordered("N=1", "N=2", "N=3", "N=4");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputNestedAndNull() {
++    withCursorFunctions()
++        .query("select * from table(\"s\".\"echo\"(cursor("
++            + "select * from table(\"s\".\"echo\"(cursor("
++            + "select * from (values (1), (cast(null as integer))) as t(n)))))))")
++        .returnsUnordered("N=1", "N=null");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7664">[CALCITE-7664]
++   * Support CURSOR for table functions</a>. */
++  @Test void testCursorInputPrepared() throws Exception {
++    withCursorFunctions().doWithConnection(connection -> {
++      try (PreparedStatement statement =
++          connection.prepareStatement("select * from table(\"s\".\"echo\"("
++              + "cursor(select * from (values (1), (2)) as t(n) where n > ?)))")) {
++        statement.setInt(1, 0);
++        try (ResultSet result = statement.executeQuery()) {
++          assertThat(CalciteAssert.toString(result), equalTo("N=1\nN=2\n"));
++        }
++        statement.setInt(1, 1);
++        try (ResultSet result = statement.executeQuery()) {
++          assertThat(CalciteAssert.toString(result), equalTo("N=2\n"));
++        }
++      } catch (SQLException e) {
++        throw TestUtil.rethrow(e);
++      }
++    });
++  }
++
++  /** Table function with a ResultSet parameter, independent of {@link TableFunctionImpl}. */
++  public static class CustomCursorTableFunction implements TableFunction, ImplementableFunction {
++    @Override public List<FunctionParameter> getParameters() {
++      return ReflectiveFunctionBase.builder()
++          .add(Integer.class, "offset")
++          .add(ResultSet.class, "input")
++          .build();
++    }
++
++    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory,
++        List<? extends @Nullable Object> arguments) {
++      return CursorTable.eval((ResultSet) arguments.get(1)).getRowType(typeFactory);
++    }
++
++    @Override public Type getElementType(List<? extends @Nullable Object> arguments) {
++      return Object[].class;
++    }
++
++    @Override public CallImplementor getImplementor() {
++      return RexImpTable.createImplementor(
++          (translator, call, operands) ->
++              Expressions.call(
++                  Expressions.call(CursorTable.class, "add",
++                      operands.get(1), Expressions.box(operands.get(0))),
++                  "scan", translator.getRoot()),
++          NullPolicy.NONE, false);
++    }
++  }
++
++  /** Java table function that receives its cursor arguments as result sets. */
++  public static class CursorTable extends AbstractTable implements ScannableTable {
++    private final ResultSet input;
++
++    private CursorTable(ResultSet input) {
++      this.input = input;
++    }
++
++    public static ScannableTable eval(ResultSet input) {
++      return new CursorTable(input);
++    }
++
++    public static ScannableTable byName(ResultSet input, String columnName) {
++      return new CursorTable(input) {
++        @Override public Enumerable<Object[]> scan(DataContext root) {
++          return super.scan(root).select(row -> {
++            try {
++              assertThat(input.getObject(columnName), equalTo(row[0]));
++              return row;
++            } catch (SQLException e) {
++              throw TestUtil.rethrow(e);
++            }
++          });
++        }
++      };
++    }
++
++    public static QueryableTable queryable(ResultSet input) {
++      return new AbstractQueryableTable(Object[].class) {
++        @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++          return new CursorTable(input).getRowType(typeFactory);
++        }
++
++        @Override public <T> Queryable<T> asQueryable(QueryProvider provider,
++            SchemaPlus schema, String tableName) {
++          return (Queryable<T>) new CursorTable(input).scan(DataContexts.EMPTY).asQueryable();
++        }
++      };
++    }
++
++    public static ScannableTable add(@Parameter(name = "input") ResultSet input,
++        @Parameter(name = "offset") Integer offset) {
++      return new CursorTable(input) {
++        @Override public Enumerable<Object[]> scan(DataContext root) {
++          return super.scan(root).select(row -> new Object[] {(Integer) row[0] + offset});
++        }
++      };
++    }
++
++    public static ScannableTable concat(ResultSet first, ResultSet second) {
++      return new CursorTable(first) {
++        @Override public Enumerable<Object[]> scan(DataContext root) {
++          return super.scan(root).concat(new CursorTable(second).scan(root));
++        }
++      };
++    }
++
++    public static ScannableTable temporalMillis(ResultSet input) {
++      return new CursorTable(input) {
++        @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++          return typeFactory.builder()
++              .add("D", SqlTypeName.BIGINT)
++              .add("TS", SqlTypeName.BIGINT)
++              .build();
++        }
++
++        @Override public Enumerable<Object[]> scan(DataContext root) {
++          return super.scan(root).select(row -> {
++            try {
++              return new Object[] {
++                  input.getDate(1).getTime(), input.getTimestamp(2).getTime()};
++            } catch (SQLException e) {
++              throw TestUtil.rethrow(e);
++            }
++          });
++        }
++      };
++    }
++
++    @Override public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++      final RelDataTypeFactory.Builder builder = typeFactory.builder();
++      try {
++        final java.sql.ResultSetMetaData metadata = input.getMetaData();
++        for (int i = 1; i <= metadata.getColumnCount(); i++) {
++          final SqlTypeName type = SqlTypeName.getNameForJdbcType(metadata.getColumnType(i));
++          final RelDataType columnType = type.allowsPrecNoScale()
++              ? typeFactory.createSqlType(type, metadata.getPrecision(i))
++              : typeFactory.createSqlType(type);
++          builder.add(metadata.getColumnLabel(i), columnType)
++              .nullable(metadata.isNullable(i) != java.sql.ResultSetMetaData.columnNoNulls);
++        }
++        return builder.build();
++      } catch (SQLException e) {
++        throw TestUtil.rethrow(e);
++      }
++    }
++
++    @Override public Enumerable<Object[]> scan(DataContext root) {
++      return new AbstractEnumerable<Object[]>() {
++        @Override public Enumerator<Object[]> enumerator() {
++          final int columnCount;
++          try {
++            columnCount = input.getMetaData().getColumnCount();
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++          return new Enumerator<Object[]>() {
++            @Override public Object[] current() {
++              try {
++                final Object[] row = new Object[columnCount];
++                for (int i = 0; i < row.length; i++) {
++                  row[i] = input.getObject(i + 1);
++                }
++                return row;
++              } catch (SQLException e) {
++                throw TestUtil.rethrow(e);
++              }
++            }
++
++            @Override public boolean moveNext() {
++              try {
++                return input.next();
++              } catch (SQLException e) {
++                throw TestUtil.rethrow(e);
++              }
++            }
++
++            @Override public void reset() {
++              throw new UnsupportedOperationException();
++            }
++
++            @Override public void close() {
++              // The engine owns and closes the input ResultSet.
++            }
++          };
++        }
++      };
++    }
++  }
++
+   private CalciteAssert.AssertThat with() {
+     final String c = Smalls.class.getName();
+     final String m = Smalls.MULTIPLICATION_TABLE_METHOD.getName();
+@@ -429,8 +867,7 @@ class TableFunctionTest {
+   /**
+    * Tests a table function that takes cursor input.
+    */
+-  @Disabled("CannotPlanException: Node [rel#18:Subset#4.ENUMERABLE.[]] "
+-      + "could not be implemented")
++  @Disabled("CALCITE-5309")
+   @Test void testTableFunctionCursorInputs() throws SQLException {
+     try (Connection connection =
+              DriverManager.getConnection("jdbc:calcite:")) {
+@@ -463,8 +900,7 @@ class TableFunctionTest {
+   /**
+    * Tests a table function that takes multiple cursor inputs.
+    */
+-  @Disabled("CannotPlanException: Node [rel#24:Subset#6.ENUMERABLE.[]] "
+-      + "could not be implemented")
++  @Disabled("CALCITE-5309")
+   @Test void testTableFunctionCursorsInputs() throws SQLException {
+     try (Connection connection = getConnectionWithMultiplyFunction()) {
+       CalciteConnection calciteConnection =
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index 18a3b5d09..2ec7def7d 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -3734,6 +3734,17 @@ To implement a *table function*, there are 3 options:
+   [QueryableTable]({{ site.apiRoot }}/org/apache/calcite/schema/QueryableTable.html),
+   and register each class/method combination.
+ 
++A Java table function can accept a `CURSOR(query)` argument through a
++`java.sql.ResultSet` parameter. Calcite may invoke the function multiple times
++during validation to determine its output type. At that stage, use `getMetaData()`
++to inspect the input columns. Calling `next()` throws `SQLException` because
++the input query has not been executed. Read input rows from `scan()` or
++`asQueryable()` when the returned table is executed. During execution, the
++`ResultSet` is read-only and forward-only, and Calcite closes it when the output
++is exhausted, closed, or fails. See
++[`CursorTable` in `TableFunctionTest`]({{ site.sourceRoot }}/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java)
++for an example.
++
+ To implement a *table macro*, there are 3 options:
+ 
+ * Create a class with a static `eval` method that returns

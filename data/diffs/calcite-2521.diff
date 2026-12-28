@@ -1,0 +1,423 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+index c0899fab0..3730ccf97 100644
+--- a/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
++++ b/core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java
+@@ -84,6 +84,7 @@ import java.util.Map;
+ import java.util.NavigableMap;
+ import java.util.Set;
+ import java.util.TreeMap;
++import java.util.stream.Collectors;
+ 
+ import static org.apache.calcite.rex.RexUtil.andNot;
+ import static org.apache.calcite.rex.RexUtil.removeAll;
+@@ -194,8 +195,19 @@ public class SubstitutionVisitor {
+     this.simplify =
+         new RexSimplify(cluster.getRexBuilder(), predicates, executor);
+     this.rules = rules;
+-    this.query = Holder.of(MutableRels.toMutable(query_));
++    MutableRel mutableQuery = MutableRels.toMutable(query_);
+     this.target = MutableRels.toMutable(target_);
++    if (mutableQuery instanceof MutableCalc) {
++      this.query = Holder.of(mutableQuery);
++    } else {
++      List<? extends RexNode>  rexNodes =
++          cluster.getRexBuilder().identityProjects(mutableQuery.rowType);
++      RexProgram program = RexProgram.create(
++          mutableQuery.rowType, rexNodes, null,
++          mutableQuery.rowType, cluster.getRexBuilder());
++      MutableCalc mutableCalc = MutableCalc.of(mutableQuery, program);
++      this.query = Holder.of(mutableCalc);
++    }
+     this.relBuilder = relBuilderFactory.create(cluster, null);
+     final Set<@Nullable MutableRel> parents = Sets.newIdentityHashSet();
+     final List<MutableRel> allNodes = new ArrayList<>();
+@@ -1051,6 +1063,7 @@ public class SubstitutionVisitor {
+    * {@link org.apache.calcite.rel.core.TableScan} instance.</p>
+    */
+   private static class TrivialRule extends AbstractUnifyRule {
++
+     private static final TrivialRule INSTANCE = new TrivialRule();
+ 
+     private TrivialRule() {
+@@ -1061,6 +1074,35 @@ public class SubstitutionVisitor {
+       if (call.query.equals(call.target)) {
+         return call.result(call.target);
+       }
++      if (call.query.getInputs().size() == 1
++          && !(call.query instanceof MutableCalc)
++          && call.target instanceof MutableCalc
++          && call.query.getInputs().get(0).equals(call.target.getInputs().get(0))) {
++        MutableRel queryInput = call.query.getInputs().get(0);
++        MutableCalc target = (MutableCalc) call.target;
++        Pair<RexNode, List<RexNode>> explainTarget = explainCalc(target);
++        // If target is a Calc and projects all the columns.
++        if (explainTarget.getKey() == null || explainTarget.getKey().isAlwaysTrue()) {
++          boolean onlyProjInTarget = explainTarget.getValue()
++              .stream().allMatch(rex -> rex instanceof RexInputRef);
++          if (onlyProjInTarget && explainTarget.getValue().size() == fieldCnt(queryInput)) {
++            final Mappings.TargetMapping mapping =
++                Project.getMapping(fieldCnt(queryInput), explainTarget.getValue()).inverse();
++            final RexBuilder rexBuilder = call.getCluster().getRexBuilder();
++            final List<? extends RexNode> compenProjs =
++                Util.transform(queryInput.rowType.getFieldList(),
++                    input -> new RexInputRef(mapping.getTarget(input.getIndex()), input.getType()));
++            RexProgram compenRexProgram = RexProgram.create(
++                target.rowType, compenProjs,
++                null, queryInput.rowType, rexBuilder);
++            MutableCalc compenCalc =
++                MutableCalc.of(target, compenRexProgram);
++            MutableRel result = call.query.clone();
++            result.getInputs().get(0).replaceInParent(compenCalc);
++            return call.result(result);
++          }
++        }
++      }
+       return null;
+     }
+   }
+@@ -1111,6 +1153,7 @@ public class SubstitutionVisitor {
+         return tryMergeParentCalcAndGenResult(call, compenCalc);
+       }
+     }
++
+   }
+ 
+   /**
+@@ -1784,7 +1827,8 @@ public class SubstitutionVisitor {
+         return call.create(parent).result(mergedCalc, false);
+       }
+     }
+-    return call.result(child);
++    boolean stopTrying = child.getInputs().get(0).equals(call.target) || child.equals(call.target);
++    return call.result(child, stopTrying);
+   }
+ 
+   /** Merge two MutableCalc together. */
+@@ -1927,12 +1971,6 @@ public class SubstitutionVisitor {
+           return null;
+         }
+       }
+-      final ImmutableBitSet groupSet = query.groupSet.permute(map);
+-      ImmutableList<ImmutableBitSet> groupSets = null;
+-      if (query.getGroupType() != Aggregate.Group.SIMPLE) {
+-        groupSets = ImmutableBitSet.ORDERING.immutableSortedCopy(
+-            ImmutableBitSet.permute(query.groupSets, map));
+-      }
+       final List<AggregateCall> aggregateCalls = new ArrayList<>();
+       for (AggregateCall aggregateCall : query.aggCalls) {
+         if (aggregateCall.isDistinct() && aggregateCall.getArgList().size() == 1) {
+@@ -1968,18 +2006,69 @@ public class SubstitutionVisitor {
+                 aggregateCall.distinctKeys, aggregateCall.collation,
+                 aggregateCall.type, aggregateCall.name));
+       }
+-      if (targetCond != null && !targetCond.isAlwaysTrue()) {
+-        RexProgram compenRexProgram = RexProgram.create(
+-            target.rowType, rexBuilder.identityProjects(target.rowType),
+-            targetCond, target.rowType, rexBuilder);
++      // Always add a Calc between target aggregate and the rolled up aggregate,
++      // but the calc just projects columns used by the rolled up aggregate.
++      List<Integer> projIndexs = new ArrayList<>();
++      // Mapping for column used by outside agg to index in added calc.
++      Map<Integer, Integer> columnMap = new HashMap<>();
++      final ImmutableBitSet groupSet = query.groupSet.permute(map);
++      List<Integer> groupList = groupSet.asList();
++      // Check for query group list
++      for (int index = 0; index < groupList.size(); index++) {
++        int inputIndexValue = groupList.get(index);
++        projIndexs.add(inputIndexValue);
++        columnMap.put(inputIndexValue, projIndexs.size() - 1);
++
++      }
++      // check for query agg calls
++      for (AggregateCall aggregateCall : aggregateCalls) {
++        for (Integer inputIndexValue : aggregateCall.getArgList()) {
++          if (columnMap.containsKey(inputIndexValue)) {
++            continue;
++          }
++          projIndexs.add(inputIndexValue);
++          columnMap.put(inputIndexValue, projIndexs.size() - 1);
++        }
++      }
+ 
+-        result = MutableAggregate.of(
+-            MutableCalc.of(target, compenRexProgram),
+-            groupSet, groupSets, aggregateCalls);
+-      } else {
+-        result = MutableAggregate.of(
+-            target, groupSet, groupSets, aggregateCalls);
++      // Update the index of aggs.
++      final List<AggregateCall> updatedAggregates = new ArrayList<>();
++      for (AggregateCall aggregateCall : aggregateCalls) {
++        List<Integer> newArgIndex = aggregateCall.getArgList()
++            .stream()
++            .map(i -> columnMap.get(i))
++            .collect(Collectors.toList());
++        updatedAggregates.add(
++            AggregateCall.create(aggregateCall.getAggregation(),
++                aggregateCall.isDistinct(), aggregateCall.isApproximate(),
++                aggregateCall.ignoreNulls(),
++                newArgIndex, -1, aggregateCall.distinctKeys,
++                aggregateCall.collation, aggregateCall.type,
++                aggregateCall.name));
++      }
++
++      List<String> fieldNames = new ArrayList<>();
++      List<RexNode> newProjs = new ArrayList<>();
++      for (int index : projIndexs) {
++        RelDataType fieldType = target.rowType.getFieldList().get(index).getType();
++        newProjs.add(rexBuilder.makeInputRef(fieldType, index));
++        fieldNames.add(target.rowType.getFieldNames().get(index));
++      }
++
++      RexProgram compenRexProgram = RexProgram.create(
++          target.rowType, newProjs,
++          targetCond, fieldNames, rexBuilder);
++
++      MutableCalc calc = MutableCalc.of(target, compenRexProgram);
++      ImmutableBitSet updatedGroupSet = groupSet.permute(columnMap);
++      ImmutableList<ImmutableBitSet> updatedGroupSets = null;
++      if (query.getGroupType() != Aggregate.Group.SIMPLE) {
++        updatedGroupSets = ImmutableBitSet.ORDERING.immutableSortedCopy(
++            ImmutableBitSet.permute(query.groupSets, map));
++        updatedGroupSets = ImmutableBitSet.ORDERING.immutableSortedCopy(
++            ImmutableBitSet.permute(updatedGroupSets, columnMap));
+       }
++      result = MutableAggregate.of(calc, updatedGroupSet, updatedGroupSets, updatedAggregates);
+     } else {
+       return null;
+     }
+diff --git a/core/src/test/java/org/apache/calcite/materialize/NormalizationTrimFieldTest.java b/core/src/test/java/org/apache/calcite/materialize/NormalizationTrimFieldTest.java
+index 9d4cc7722..10341da9b 100644
+--- a/core/src/test/java/org/apache/calcite/materialize/NormalizationTrimFieldTest.java
++++ b/core/src/test/java/org/apache/calcite/materialize/NormalizationTrimFieldTest.java
+@@ -100,8 +100,9 @@ public class NormalizationTrimFieldTest extends SqlToRelTestBase {
+             ImmutableList.of(relOptMaterialization));
+ 
+     final String optimized = ""
+-        + "LogicalProject(deptno=[CAST($0):TINYINT], count_sal=[$1])\n"
+-        + "  LogicalTableScan(table=[[mv0]])\n";
++        + "LogicalCalc(expr#0..1=[{inputs}], proj#0..1=[{exprs}])\n"
++        + "  LogicalProject(deptno=[CAST($0):TINYINT], count_sal=[$1])\n"
++        + "    LogicalTableScan(table=[[mv0]])\n";
+     final String relOptimizedStr = RelOptUtil.toString(relOptimized.get(0).getKey());
+     assertThat(relOptimizedStr, isLinux(optimized));
+   }
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializedViewSubstitutionVisitorTest.java b/core/src/test/java/org/apache/calcite/test/MaterializedViewSubstitutionVisitorTest.java
+index e284755b6..baf26141b 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializedViewSubstitutionVisitorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializedViewSubstitutionVisitorTest.java
+@@ -490,10 +490,12 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+         "select count(*) + 1 as c, \"deptno\" from \"emps\" group by \"deptno\"")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..1=[{inputs}], expr#2=[1], "
+-            + "expr#3=[+($t1, $t2)], C=[$t3], deptno=[$t0])\n"
+-            + "  LogicalAggregate(group=[{1}], agg#0=[$SUM0($2)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[+($t1, $t2)], "
++                + "C=[$t3], deptno=[$t0])\n"
++                + "  LogicalAggregate(group=[{0}], agg#0=[$SUM0($1)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], expr#4=[true], deptno=[$t1], C=[$t2], "
++                + "$condition=[$t4])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -522,10 +524,13 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+             + "from \"emps\" group by cube(\"empid\",\"deptno\")")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], "
+-            + "expr#4=[+($t2, $t3)], C=[$t4], deptno=[$t1])\n"
+-            + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], agg#0=[$SUM0($2)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++            + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t2, $t3)], C=[$t4], "
++                + "deptno=[$t1])\n"
++                + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], "
++                + "agg#0=[$SUM0($2)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], expr#4=[true], proj#0..2=[{exprs}], "
++                + "$condition=[$t4])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -535,10 +540,12 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+         "select count(*) + 1 as c,  \"deptno\" from \"emps\" group by cube(\"empid\",\"deptno\")")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], "
+-            + "expr#4=[+($t2, $t3)], C=[$t4], deptno=[$t1])\n"
+-            + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], agg#0=[$SUM0($2)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t2, $t3)], "
++                + "C=[$t4], deptno=[$t1])\n"
++                + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], "
++                + "agg#0=[$SUM0($2)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], proj#0..2=[{exprs}])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -558,10 +565,13 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+         "select count(*) + 1 as c,  \"deptno\" from \"emps\" group by cube(\"deptno\", \"empid\")")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], "
+-            + "expr#4=[+($t2, $t3)], C=[$t4], deptno=[$t1])\n"
+-            + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], agg#0=[$SUM0($2)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t2, $t3)], "
++                + "C=[$t4], deptno=[$t1])\n"
++                + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {1}, {}]], "
++                + "agg#0=[$SUM0($2)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], expr#4=[true], proj#0..2=[{exprs}], "
++                + "$condition=[$t4])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -572,10 +582,13 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+             + "from \"emps\" group by rollup(\"deptno\", \"empid\")")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], "
+-            + "expr#4=[+($t2, $t3)], C=[$t4], deptno=[$t1])\n"
+-            + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {1}, {}]], agg#0=[$SUM0($2)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..2=[{inputs}], expr#3=[1], expr#4=[+($t2, $t3)], "
++                + "C=[$t4], deptno=[$t1])\n"
++                + "  LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {1}, {}]], agg#0=[$SUM0"
++                + "($2)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], expr#4=[true], proj#0..2=[{exprs}], "
++                + "$condition=[$t4])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -586,10 +599,13 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+             + "from \"emps\" group by rollup(\"empid\", \"deptno\", \"salary\")")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..3=[{inputs}], expr#4=[1], "
+-            + "expr#5=[+($t3, $t4)], C=[$t5], deptno=[$t2])\n"
+-            + "  LogicalAggregate(group=[{0, 1, 2}], groups=[[{0, 1, 2}, {1, 2}, {1}, {}]], agg#0=[$SUM0($3)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..3=[{inputs}], expr#4=[1], expr#5=[+($t3, $t4)], "
++                + "C=[$t5], deptno=[$t2])\n"
++                + "  LogicalAggregate(group=[{0, 1, 2}], groups=[[{0, 1, 2}, {1, 2}, {1}, {}]], "
++                + "agg#0=[$SUM0($3)])\n"
++                + "    LogicalCalc(expr#0..4=[{inputs}], expr#5=[true], proj#0..3=[{exprs}], "
++                + "$condition=[$t5])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -603,9 +619,11 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+         "select \"name\", \"empid\", count(*) from \"emps\" group by \"name\", \"empid\"")
+         .withChecker(
+             resultContains(""
+-            + "LogicalCalc(expr#0..2=[{inputs}], name=[$t1], empid=[$t0], EXPR$2=[$t2])\n"
+-            + "  LogicalAggregate(group=[{0, 2}], EXPR$2=[$SUM0($3)])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++                + "LogicalCalc(expr#0..2=[{inputs}], name=[$t1], empid=[$t0], EXPR$2=[$t2])\n"
++                + "  LogicalAggregate(group=[{0, 1}], EXPR$2=[$SUM0($2)])\n"
++                + "    LogicalCalc(expr#0..3=[{inputs}], expr#4=[true], empid=[$t0], name=[$t2], "
++                + "EXPR$3=[$t3], $condition=[$t4])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -818,11 +836,14 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+     sql(m, q)
+         .withChecker(
+             resultContains(""
+-            + "LogicalUnion(all=[true])\n"
+-            + "  LogicalCalc(expr#0..4=[{inputs}], expr#5=[300], expr#6=[>($t0, $t5)], proj#0..4=[{exprs}], $condition=[$t6])\n"
+-            + "    LogicalTableScan(table=[[hr, emps]])\n"
+-            + "  LogicalCalc(expr#0..4=[{inputs}], expr#5=[200], expr#6=[<($t0, $t5)], proj#0..4=[{exprs}], $condition=[$t6])\n"
+-            + "    EnumerableTableScan(table=[[hr, MV0]])"))
++            + "LogicalCalc(expr#0..4=[{inputs}], proj#0..4=[{exprs}])\n"
++                + "  LogicalUnion(all=[true])\n"
++                + "    LogicalCalc(expr#0..4=[{inputs}], expr#5=[300], expr#6=[>($t0, $t5)], "
++                + "proj#0..4=[{exprs}], $condition=[$t6])\n"
++                + "      LogicalTableScan(table=[[hr, emps]])\n"
++                + "    LogicalCalc(expr#0..4=[{inputs}], expr#5=[200], expr#6=[<($t0, $t5)], "
++                + "proj#0..4=[{exprs}], $condition=[$t6])\n"
++                + "      EnumerableTableScan(table=[[hr, MV0]])"))
+         .ok();
+   }
+ 
+@@ -1691,6 +1712,73 @@ public class MaterializedViewSubstitutionVisitorTest extends AbstractMaterialize
+             + "EnumerableTableScan(table=[[hr, MV0]])")).ok();
+   }
+ 
++  @Test void testDifferentGroupBySequence() {
++    final String mv = ""
++        + "select \"deptno\", \"name\", \"commission\" from ("
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\") t";
++    final String query = ""
++        + "select \"deptno\", \"name\"\n"
++        + "from \"emps\"\n"
++        + "group by \"deptno\", \"name\"";
++    sql(mv, query).withChecker(
++        resultContains(""
++            + "EnumerableTableScan(table=[[hr, MV0]])")).ok();
++  }
++
++  /** Similir with {@link #testDifferentGroupBySequence()}, but mv projects part of the
++   * group by columns. */
++  @Test void testDifferentGroupBySequence2() {
++    final String mv = ""
++        + "select \"deptno\", \"name\" from ("
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\") t";
++    final String query = ""
++        + "select \"deptno\"\n"
++        + "from \"emps\"\n"
++        + "group by \"deptno\", \"name\"";
++    sql(mv, query).withChecker(
++        resultContains(""
++            + "EnumerableTableScan(table=[[hr, MV0]])")).ok();
++  }
++
++  /** Similir with {@link #testDifferentGroupBySequence()},
++   * but query groups on all the column of mv in a different sequence.*/
++  @Test void testDifferentGroupBySequence3() {
++    final String mv = ""
++        + "select \"deptno\", \"name\", \"commission\" from ("
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\") t";
++    final String query = ""
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\"";
++    sql(mv, query).withChecker(
++        resultContains(""
++            + "EnumerableTableScan(table=[[hr, MV0]])")).ok();
++  }
++
++  /** Similir with {@link #testDifferentGroupBySequence()},
++   * but query groups on all the column of mv in a different sequence and has a limit outside.*/
++  @Test void testDifferentGroupBySequence4() {
++    final String mv = ""
++        + "select \"deptno\", \"name\", \"commission\" from ("
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\") t";
++    final String query = ""
++        + "select \"name\", \"deptno\", \"commission\"\n"
++        + "from \"emps\"\n"
++        + "group by \"name\", \"deptno\", \"commission\"\n"
++        + "limit 10";
++    sql(mv, query).withChecker(
++        resultContains(""
++            + "EnumerableTableScan(table=[[hr, MV0]])")).ok();
++  }
++
+   final JavaTypeFactoryImpl typeFactory =
+       new JavaTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
+   private final RexBuilder rexBuilder = new RexBuilder(typeFactory);

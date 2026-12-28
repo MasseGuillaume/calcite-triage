@@ -1,0 +1,189 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+index d4daea951..e31999ca4 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/FilterSetOpTransposeRule.java
+@@ -106,5 +106,14 @@ public class FilterSetOpTransposeRule
+     @Override default FilterSetOpTransposeRule toRule() {
+       return new FilterSetOpTransposeRule(this);
+     }
++
++    /** Defines an operand tree for the given classes. */
++    default FilterSetOpTransposeRule.Config withOperandFor(Class<? extends Filter> filterClass,
++                                                           Class<? extends SetOp> setOpClass) {
++      return withOperandSupplier(b0 ->
++          b0.operand(filterClass).oneInput(b1 ->
++              b1.operand(setOpClass).anyInputs()))
++          .as(FilterSetOpTransposeRule.Config.class);
++    }
+   }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index e5106e7ca..98fac04eb 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -52,12 +52,14 @@ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Minus;
+ import org.apache.calcite.rel.core.Project;
++import org.apache.calcite.rel.core.SetOp;
+ import org.apache.calcite.rel.core.Union;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalCorrelate;
+ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.logical.LogicalTableModify;
++import org.apache.calcite.rel.logical.LogicalUnion;
+ import org.apache.calcite.rel.rules.AggregateExtractProjectRule;
+ import org.apache.calcite.rel.rules.AggregateProjectMergeRule;
+ import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
+@@ -68,6 +70,7 @@ import org.apache.calcite.rel.rules.DateRangeRules;
+ import org.apache.calcite.rel.rules.FilterJoinRule;
+ import org.apache.calcite.rel.rules.FilterMultiJoinMergeRule;
+ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
++import org.apache.calcite.rel.rules.FilterSetOpTransposeRule;
+ import org.apache.calcite.rel.rules.MultiJoin;
+ import org.apache.calcite.rel.rules.ProjectCorrelateTransposeRule;
+ import org.apache.calcite.rel.rules.ProjectFilterTransposeRule;
+@@ -6575,6 +6578,97 @@ class RelOptRulesTest extends RelOptTestBase {
+     }
+   }
+ 
++  /**
++   * Custom implementation of {@link SetOp} for use
++   * in test case to verify that {@link FilterSetOpTransposeRule}
++   * can be created with any {@link SetOp} and not limited to
++   * {@link org.apache.calcite.rel.core.SetOp}.
++   */
++  private static class MySetOp extends SetOp {
++
++    MySetOp(
++        RelOptCluster cluster,
++        RelTraitSet traitSet,
++        List<RelNode> inputs,
++        SqlKind k,
++        boolean all) {
++      super(cluster, traitSet, inputs, k, all);
++    }
++
++    public MySetOp copy(RelTraitSet traitSet, List<RelNode> inputs, boolean all) {
++      return new MySetOp(getCluster(), traitSet, inputs, SqlKind.UNION, all);
++    }
++  }
++
++  /**
++   * Rule to transform {@link SetOp} into custom
++   * MySetOp.
++   */
++  public static class MySetOpRule extends RelRule<MySetOpRule.Config> {
++    static final MySetOpRule INSTANCE = MySetOpRule.Config.EMPTY
++        .withOperandSupplier(b -> b.operand(LogicalUnion.class).anyInputs())
++        .as(Config.class)
++        .toRule();
++
++    protected MySetOpRule(MySetOpRule.Config config) {
++      super(config);
++    }
++
++    @Override public void onMatch(RelOptRuleCall call) {
++      final SetOp setOp = call.rel(0);
++      final List<RelNode> inputs = setOp.getInputs();
++      final MySetOp newMySetOp = new MySetOp(inputs.get(0).getCluster(),
++          inputs.get(0).getTraitSet(), inputs, SqlKind.UNION, true);
++      call.transformTo(newMySetOp);
++    }
++
++    /** Rule configuration. */
++    public interface Config extends RelRule.Config {
++      @Override default MySetOpRule toRule() {
++        return new MySetOpRule(this);
++      }
++    }
++  }
++
++  /**
++   * Test case to push custom Filter past custom union.
++   */
++  @Test void testFilterSetOpTranspose() {
++
++    final HepProgram preProgram = new HepProgramBuilder()
++        .addRuleCollection(Arrays.asList(MyFilterRule.INSTANCE, MySetOpRule.INSTANCE))
++        .build();
++
++    final FilterSetOpTransposeRule filterSetOpTransposeRule =
++        FilterSetOpTransposeRule.Config.DEFAULT
++            .withOperandFor(MyFilter.class, MySetOp.class)
++            .toRule();
++
++    List<RelOptRule> rules = Arrays.asList(
++        CoreRules.FILTER_SET_OP_TRANSPOSE, // default
++        filterSetOpTransposeRule);
++
++    HepProgram program = new HepProgramBuilder()
++        .addRuleCollection(rules)
++        .build();
++
++    final String sql = "SELECT e3.empno AS \"$C0\",\n"
++        + "MIN(e3.sal) AS \"$C1\",\n"
++        + "e3.slacker AS \"$C2\"\n"
++        + "FROM ("
++        + "   SELECT empno,\n"
++        + "          sal,\n"
++        + "          slacker\n"
++        + "     FROM emp as e1\n"
++        + "   UNION ALL\n"
++        + "     (SELECT empno, deptno, slacker\n"
++        + "          FROM emp as e2)) AS e3\n"
++        + "WHERE empno > 40\n"
++        + "GROUP BY empno, slacker\n";
++
++    sql(sql).withPre(preProgram).with(program).check();
++  }
++
+   @Test void testSortJoinCopyInnerJoinOrderBy() {
+     final String sql = "select * from sales.emp join sales.dept on\n"
+         + "sales.emp.deptno = sales.dept.deptno order by sal";
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index bd5176fb9..e5c6990d9 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -3593,6 +3593,40 @@ LogicalFilter(condition=[IS NOT DISTINCT FROM($7, 20)])
+             <![CDATA[
+ LogicalFilter(condition=[=($7, 20)])
+   LogicalTableScan(table=[[scott, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testFilterSetOpTranspose">
++        <Resource name="sql">
++            <![CDATA[select job, sum(sal + 100) over (partition by deptno) from\n"
++        + "((select * from emp e1 union all select * from emp e2)"
++        + "union all select * from emp e3)]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject($C0=[$0], $C1=[$2], $C2=[$1])
++  LogicalAggregate(group=[{0, 1}], $C1=[MIN($2)])
++    LogicalProject($C0=[$0], $C2=[$2], SAL=[$1])
++      MyFilter(condition=[>($0, 40)])
++        MySetOp(all=[true])
++          LogicalProject(EMPNO=[$0], SAL=[$5], SLACKER=[$8])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++          LogicalProject(EMPNO=[$0], DEPTNO=[$7], SLACKER=[$8])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject($C0=[$0], $C1=[$2], $C2=[$1])
++  LogicalAggregate(group=[{0, 1}], $C1=[MIN($2)])
++    LogicalProject($C0=[$0], $C2=[$2], SAL=[$1])
++      MySetOp(all=[true])
++        LogicalFilter(condition=[>($0, 40)])
++          LogicalProject(EMPNO=[$0], SAL=[$5], SLACKER=[$8])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalFilter(condition=[>($0, 40)])
++          LogicalProject(EMPNO=[$0], DEPTNO=[$7], SLACKER=[$8])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>

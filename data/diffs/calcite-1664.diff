@@ -1,0 +1,120 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlNode.java b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+index 56266081a..26abdb18a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlNode.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlNode.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.sql;
+ 
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.fun.SqlCase;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.pretty.SqlPrettyWriter;
+ import org.apache.calcite.sql.util.SqlString;
+@@ -385,4 +386,38 @@ public abstract class SqlNode implements Cloneable {
+         ArrayList::new, ArrayList::add, Util::combine,
+         (ArrayList<@Nullable SqlNode> list) -> SqlNodeList.of(pos, list));
+   }
++
++  public boolean hasUnderlyingColumnSameAsAlias(String alias) {
++    if (this instanceof SqlBasicCall) {
++      List<SqlNode> operands = ((SqlBasicCall) this).getOperandList();
++      boolean ret = false;
++      for (int i = 0; i < operands.size(); i++) {
++        if (operands.get(i) != null) {
++          ret = ret || operands.get(i).hasUnderlyingColumnSameAsAlias(alias);
++        }
++      }
++      return ret;
++    } else if (this instanceof SqlCase) {
++      List<SqlNode> operandList = ((SqlCase) this).getOperandList();
++      boolean ret = false;
++      for (int i = 0; i < operandList.size(); i++) {
++        if (operandList.get(i) != null) {
++          ret = ret || operandList.get(i).hasUnderlyingColumnSameAsAlias(alias);
++        }
++      }
++      return ret;
++    } else if (this instanceof SqlNodeList) {
++      List<@Nullable SqlNode> list = ((SqlNodeList) this).getList();
++      boolean ret = false;
++      for (int i = 0; i < list.size(); i++) {
++        if (list.get(i) != null) {
++          ret = ret || list.get(i).hasUnderlyingColumnSameAsAlias(alias);
++        }
++      }
++      return ret;
++    } else if (this instanceof SqlIdentifier) {
++      return this.toString().equals(alias);
++    }
++    return false;
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 99eb9f923..b2721cd07 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -6611,7 +6611,11 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+         int n = 0;
+         for (SqlNode s : SqlNonNullableAccessors.getSelectList(select)) {
+           final String alias = SqlValidatorUtil.getAlias(s, -1);
+-          if (alias != null && nameMatcher.matches(alias, name)) {
++          if (alias != null && nameMatcher.matches(alias, name)
++              && s instanceof SqlBasicCall
++              && !((SqlBasicCall) s).getOperandList().get(0)
++              .hasUnderlyingColumnSameAsAlias(alias)) {
++            // only "expr as alias" need expand, but A as A no need
+             expr = s;
+             n++;
+           }
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 5104d0110..c7fdaa382 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -8401,7 +8401,7 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql("SELECT DISTINCT deptno, 33 FROM emp HAVING ^deptno^ > 55")
+         .fails("Expression 'DEPTNO' is not being grouped");
+     // same query under a different conformance finds a different error first
+-    sql("SELECT DISTINCT ^deptno^, 33 FROM emp HAVING deptno > 55")
++    sql("SELECT DISTINCT deptno, 33 FROM emp HAVING ^deptno^ > 55")
+         .withConformance(SqlConformanceEnum.LENIENT)
+         .fails("Expression 'DEPTNO' is not being grouped");
+     sql("SELECT DISTINCT 33 FROM emp HAVING ^deptno^ > 55")
+@@ -12250,4 +12250,38 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .withOperatorTable(operatorTable)
+         .type("RecordType(BIGINT NOT NULL A, BIGINT B) NOT NULL");
+   }
++
++  @Test public void testGroupByAlias() {
++    // test group by alias, when the underlying column in the expression is the same as the alias
++    sql("select DEPTNO+1 as DEPTNO from emp group by DEPTNO+1")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++
++    // test group by alias, when there is two same expr in select
++    sql("select DEPTNO+1,DEPTNO+1 from emp group by DEPTNO+1")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++
++    // test group by alias, when there is two same expr and same alias in select
++    sql("select DEPTNO+1 as DEPTNO,DEPTNO+1 as DEPTNO from emp group by DEPTNO+1")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++
++    // test group by alias, when there is two different expr and same alias in select
++    sql("select DEPTNO+1 as DEPTNO,DEPTNO+2 as DEPTNO from emp group by DEPTNO+1,DEPTNO+2")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++
++    // test group by alias, when there is two same alias named A as A
++    sql("select DEPTNO,DEPTNO from emp group by DEPTNO")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++    sql("select DEPTNO as DEPTNO,DEPTNO as DEPTNO from emp group by DEPTNO")
++      .withConformance(SqlConformanceEnum.LENIENT)
++      .ok();
++
++//    sql("select DEPTNO - EMPNO as a from emp group by a - EMPNO")
++//        .withConformance(SqlConformanceEnum.LENIENT)
++//        .ok();
++  }
+ }

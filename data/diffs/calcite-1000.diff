@@ -1,0 +1,155 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 0937667b6..4c8780fa9 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -24,6 +24,7 @@ import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexCall;
+@@ -66,6 +67,8 @@ import org.apache.calcite.sql.fun.SqlSumEmptyIsZeroAggFunction;
+ import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.util.SqlBasicVisitor;
++import org.apache.calcite.sql.util.SqlVisitor;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.util.DateString;
+ import org.apache.calcite.util.TimeString;
+@@ -89,7 +92,6 @@ import java.util.Iterator;
+ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+-import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
+@@ -950,11 +952,6 @@ public abstract class SqlImplementor {
+         final List<RelDataTypeField> fields = alias.getValue().getFieldList();
+         if (ordinal < fields.size()) {
+           RelDataTypeField field = fields.get(ordinal);
+-          final SqlNode mappedSqlNode =
+-              ordinalMap.get(field.getName().toLowerCase(Locale.ROOT));
+-          if (mappedSqlNode != null) {
+-            return mappedSqlNode;
+-          }
+           return new SqlIdentifier(!qualified
+               ? ImmutableList.of(field.getName())
+               : ImmutableList.of(alias.getKey(), field.getName()),
+@@ -1045,6 +1042,11 @@ public abstract class SqlImplementor {
+         needNew = true;
+       }
+ 
++      if (rel instanceof LogicalAggregate
++          && groupKeyHasAggExpressions((LogicalAggregate) rel)) {
++        needNew = true;
++      }
++
+       SqlSelect select;
+       Expressions.FluentList<Clause> clauseList = Expressions.list();
+       if (needNew) {
+@@ -1113,6 +1115,41 @@ public abstract class SqlImplementor {
+       return false;
+     }
+ 
++    /* JIRA:- https://issues.apache.org/jira/browse/CALCITE-2757 */
++    private boolean groupKeyHasAggExpressions(LogicalAggregate relNode) {
++      // Doing this check because Projections are the only place where
++      // we can create Aggregate Expressions which are then used as group by key.
++      if (relNode.getInput() instanceof LogicalProject && node instanceof SqlSelect) {
++
++        SqlVisitor<Boolean> visitor = new SqlBasicVisitor<Boolean>() {
++          Boolean flag = Boolean.FALSE;
++
++          @Override public Boolean visit(final SqlCall call) {
++            if (call.getKind().belongsTo(SqlKind.AGGREGATE)) {
++              flag = Boolean.TRUE;
++              return flag;
++            } else {
++              for (SqlNode node : call.getOperandList()) {
++                if (node == null) {
++                  continue;
++                }
++                node.accept(this);
++              }
++              return flag;
++            }
++          }
++        };
++
++        for (int group : relNode.getGroupSet()) {
++          SqlNode projection = ((SqlSelect) node).getSelectList().get(group);
++          if (projection.accept(visitor) == Boolean.TRUE) {
++            return true;
++          }
++        }
++      }
++      return false;
++    }
++
+     // make private?
+     public Clause maxClause() {
+       Clause maxClause = null;
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 304787e90..0361d2859 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -271,6 +271,55 @@ public class RelToSqlConverterTest {
+     sql(query).ok(expected);
+   }
+ 
++  @Test public void testSelectWithDistinct() {
++    String query = "select distinct \"product_id\","
++        + " sum(\"product_class_id\") over (partition by \"product_id\") "
++        + " from \"product\" ";
++    final String expected = "SELECT \"product_id\", \"EXPR$1\"\n"
++        + "FROM (SELECT \"product_id\", SUM(\"product_class_id\") OVER "
++        + "(PARTITION BY \"product_id\" RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\n"
++        + "FROM \"foodmart\".\"product\") AS \"t\"\n"
++        + "GROUP BY \"product_id\", \"EXPR$1\"";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectWithDistinct1() {
++    String query = "select \"product_id\","
++        + " sum(\"product_class_id\") over (partition by \"product_id\") "
++        + " from \"product\" order by 2";
++    final String expected = "SELECT \"product_id\", SUM(\"product_class_id\") OVER"
++        + " (PARTITION BY \"product_id\" "
++        + "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "ORDER BY SUM(\"product_class_id\") OVER (PARTITION BY \"product_id\" RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectWithDistinct2() {
++    String query = "select distinct \"product_id\","
++        + " sum(\"product_class_id\") as xyz"
++        + " from \"product\" group by \"product_id\"";
++    final String expected = "SELECT \"product_id\", \"XYZ\"\n"
++        + "FROM (SELECT \"product_id\", SUM(\"product_class_id\") AS \"XYZ\"\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "GROUP BY \"product_id\") AS \"t0\"\n"
++        + "GROUP BY \"product_id\", \"XYZ\"";
++    sql(query).ok(expected);
++  }
++
++  @Test public void testSelectWithDistinct3() {
++    String query = "select distinct *"
++        + " from (select \"product_id\", "
++        + "         sum(\"product_class_id\") over (partition by \"product_id\") "
++        + "        from \"product\") subq";
++    final String expected = "SELECT \"product_id\", \"EXPR$1\"\n"
++        + "FROM (SELECT \"product_id\", SUM(\"product_class_id\")"
++        + " OVER (PARTITION BY \"product_id\" RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\n"
++        + "FROM \"foodmart\".\"product\") AS \"t\"\n"
++        + "GROUP BY \"product_id\", \"EXPR$1\"";
++    sql(query).ok(expected);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2713">[CALCITE-2713]
+    * JDBC adapter may generate casts on PostgreSQL for VARCHAR type exceeding

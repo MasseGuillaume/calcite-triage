@@ -1,0 +1,82 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+index 3a784fe56..f32e59f82 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
++++ b/core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java
+@@ -25,6 +25,7 @@ import org.apache.calcite.rex.RexExecutor;
+ import org.apache.calcite.rex.RexExecutorImpl;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.rex.RexVisitorImpl;
+ import org.apache.calcite.runtime.PairList;
+@@ -311,7 +312,7 @@ public class RexImplicationChecker {
+    *
+    * @return whether input usage pattern is supported
+    */
+-  private static boolean checkSupport(InputUsageFinder firstUsageFinder,
++  private boolean checkSupport(InputUsageFinder firstUsageFinder,
+       InputUsageFinder secondUsageFinder) {
+     final Map<RexInputRef, InputRefUsage<SqlOperator, @Nullable RexNode>> firstUsageMap =
+         firstUsageFinder.usageMap;
+@@ -374,12 +375,31 @@ public class RexImplicationChecker {
+             && !(isEquivalentOp(fKind, fKind2) && isEquivalentOp(fKind, sKind))) {
+           return false;
+         }
++        // Both endpoints of [10, 30] satisfy x <> 20, but 20 does not.
++        // Require the excluded value to violate at least one bound.
++        if (sKind == SqlKind.NOT_EQUALS
++            && !certainlyExcludes(firstUsageList, secondUsageList.right(0))) {
++          return false;
++        }
+       }
+     }
+ 
+     return true;
+   }
+ 
++  /** Returns whether {@code value} is proved to violate one of {@code bounds}.
++   * False means the value may still lie inside. */
++  private boolean certainlyExcludes(PairList<SqlOperator, @Nullable RexNode> bounds,
++      @Nullable RexNode value) {
++    if (value == null) {
++      return false;
++    }
++    final RexSimplify simplify =
++        new RexSimplify(builder, RelOptPredicateList.EMPTY, executor);
++    return bounds.anyMatch((op, bound) -> bound != null
++        && simplify.simplify(builder.makeCall(op, value, bound)).isAlwaysFalse());
++  }
++
+   private static boolean isSupportedUnaryOperators(SqlKind kind) {
+     switch (kind) {
+     case IS_NOT_NULL:
+diff --git a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+index 04150f564..dc9a709f4 100644
+--- a/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java
+@@ -294,6 +294,24 @@ public class RexImplicationCheckerTest {
+     f.checkImplies(iGe50AndLt60, iGe30);
+   }
+ 
++  /** Both endpoints differ from 20, but the interval includes 20. */
++  @Test void testRangeDoesNotExcludeInteriorValue() {
++    final Fixture f = new Fixture();
++    final RexNode range = f.and(f.ge(f.i, f.literal(10)), f.le(f.i, f.literal(30)));
++    f.checkNotImplies(range, f.ne(f.i, f.literal(20)));
++    f.checkNotImplies(range, f.ne(f.i, f.literal(10)));
++    f.checkImplies(range, f.ne(f.i, f.literal(5)));
++    f.checkImplies(range, f.ne(f.i, f.literal(40)));
++  }
++
++  /** Reversing the bounds and negating equality must give the same result. */
++  @Test void testOpenRangeWithNegatedEquality() {
++    final Fixture f = new Fixture();
++    final RexNode range = f.and(f.lt(f.i, f.literal(30)), f.gt(f.i, f.literal(10)));
++    f.checkNotImplies(range, f.not(f.eq(f.literal(20), f.i)));
++    f.checkImplies(range, f.not(f.eq(f.literal(40), f.i)));
++  }
++
+   @Test void testSimpleBetweenCornerCases() {
+     final Fixture f = new Fixture();
+     final RexNode node1 = f.gt(f.i, f.literal(30));

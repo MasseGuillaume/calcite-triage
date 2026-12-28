@@ -1,0 +1,635 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index fffe2a4dc..a8b91d65b 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -133,6 +133,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
++import java.util.Optional;
+ 
+ import static org.apache.calcite.util.Static.RESOURCE;
+ 
+@@ -163,6 +164,7 @@ public class ${parser.class} extends SqlAbstractParserImpl
+ 
+     private Casing unquotedCasing;
+     private Casing quotedCasing;
++    private String charset;
+     private int identifierMaxLength;
+     private SqlConformance conformance;
+ 
+@@ -177,6 +179,7 @@ public class ${parser.class} extends SqlAbstractParserImpl
+                     ((SourceStringReader) reader).getSourceString();
+                 parser.setOriginalSql(sql);
+             }
++          parser.setConformance(SqlConformanceEnum.DEFAULT);
+           return parser;
+         }
+     };
+@@ -221,6 +224,10 @@ public class ${parser.class} extends SqlAbstractParserImpl
+         this.unquotedCasing = unquotedCasing;
+     }
+ 
++    public void setCharset(String charset) {
++        this.charset = charset;
++    }
++
+     public void setIdentifierMaxLength(int identifierMaxLength) {
+         this.identifierMaxLength = identifierMaxLength;
+     }
+@@ -4518,7 +4525,7 @@ SqlNode StringLiteral() :
+     String p;
+     final List<SqlLiteral> frags;
+     char unicodeEscapeChar = 0;
+-    String charSet = null;
++    Optional<String> localCharSet = Optional.empty();
+     SqlCharStringLiteral literal;
+ }
+ {
+@@ -4569,24 +4576,24 @@ SqlNode StringLiteral() :
+ |
+     (
+         <PREFIXED_STRING_LITERAL>
+-        { charSet = SqlParserUtil.getCharacterSet(token.image); }
++        { localCharSet = Optional.of(SqlParserUtil.getCharacterSet(token.image)); }
+     |   <QUOTED_STRING>
+     |   <UNICODE_STRING_LITERAL> {
+             // TODO jvs 2-Feb-2009:  support the explicit specification of
+             // a character set for Unicode string literals, per SQL:2003
+             unicodeEscapeChar = BACKSLASH;
+-            charSet = "UTF16";
++            localCharSet = Optional.of("UTF16");
+         }
+     )
+     {
+         frags = new ArrayList<SqlLiteral>();
+         p = SqlParserUtil.parseString(token.image);
+         try {
+-            literal = SqlLiteral.createCharString(p, charSet, getPos());
++            literal = SqlLiteral.createCharString(p, localCharSet.orElse(charset), getPos());
+             frags.add(literal);
+         } catch (java.nio.charset.UnsupportedCharsetException e) {
+             throw SqlUtil.newContextException(getPos(),
+-                RESOURCE.unknownCharacterSet(charSet));
++                RESOURCE.unknownCharacterSet(localCharSet.orElse(charset)));
+         }
+     }
+     (
+@@ -4600,11 +4607,11 @@ SqlNode StringLiteral() :
+         {
+             p = SqlParserUtil.parseString(token.image);
+             try {
+-                literal = SqlLiteral.createCharString(p, charSet, getPos());
++                literal = SqlLiteral.createCharString(p, localCharSet.orElse(charset), getPos());
+                 frags.add(literal);
+             } catch (java.nio.charset.UnsupportedCharsetException e) {
+                 throw SqlUtil.newContextException(getPos(),
+-                    RESOURCE.unknownCharacterSet(charSet));
++                    RESOURCE.unknownCharacterSet(localCharSet.orElse(charset)));
+             }
+         }
+     )*
+@@ -4652,10 +4659,10 @@ SqlNode StringLiteral() :
+         p = SqlParserUtil.stripQuotes(getToken(0).image, DQ, DQ, "\\\"",
+             Casing.UNCHANGED);
+         try {
+-            return SqlLiteral.createCharString(p, charSet, getPos());
++            return SqlLiteral.createCharString(p, localCharSet.orElse(charset), getPos());
+         } catch (java.nio.charset.UnsupportedCharsetException e) {
+             throw SqlUtil.newContextException(getPos(),
+-                RESOURCE.unknownCharacterSet(charSet));
++                RESOURCE.unknownCharacterSet(localCharSet.orElse(charset)));
+         }
+     }
+ |
+@@ -4664,10 +4671,10 @@ SqlNode StringLiteral() :
+         p = SqlParserUtil.stripQuotes(getToken(0).image, "'", "'", "\\'",
+             Casing.UNCHANGED);
+         try {
+-            return SqlLiteral.createCharString(p, charSet, getPos());
++            return SqlLiteral.createCharString(p, localCharSet.orElse(charset), getPos());
+         } catch (java.nio.charset.UnsupportedCharsetException e) {
+             throw SqlUtil.newContextException(getPos(),
+-                RESOURCE.unknownCharacterSet(charSet));
++                RESOURCE.unknownCharacterSet(localCharSet.orElse(charset)));
+         }
+     }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index ae07d64cf..484680c93 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.sql;
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.avatica.util.TimeUnit;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.config.CharLiteralStyle;
+ import org.apache.calcite.config.NullCollation;
+ import org.apache.calcite.linq4j.function.Experimental;
+@@ -154,6 +155,7 @@ public class SqlDialect {
+   private final Casing unquotedCasing;
+   private final Casing quotedCasing;
+   private final boolean caseSensitive;
++  private final String charset;
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -238,6 +240,7 @@ public class SqlDialect {
+     this.unquotedCasing = requireNonNull(context.unquotedCasing());
+     this.quotedCasing = requireNonNull(context.quotedCasing());
+     this.caseSensitive = context.caseSensitive();
++    this.charset = context.charset();
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -245,7 +248,7 @@ public class SqlDialect {
+   /** Creates an empty context. Use {@link #EMPTY_CONTEXT} to reference the instance. */
+   private static Context emptyContext() {
+     return new ContextImpl(DatabaseProduct.UNKNOWN, null, null, -1, -1,
+-        "'", "''", null, null,
++        "'", "''", null, null, "ISO-8859-1",
+         Casing.UNCHANGED, Casing.TO_UPPER, true, SqlConformanceEnum.DEFAULT,
+         NullCollation.HIGH, RelDataTypeSystemImpl.DEFAULT,
+         JethroDataSqlDialect.JethroInfo.EMPTY);
+@@ -1245,6 +1248,11 @@ public class SqlDialect {
+     return caseSensitive;
+   }
+ 
++  /** Returns the charset supported by the dialect. */
++  public String getCharset() {
++    return charset;
++  }
++
+   /**
+    * A few utility functions copied from org.apache.calcite.util.Util. We have
+    * copied them because we wish to keep SqlDialect's dependencies to a
+@@ -1428,6 +1436,8 @@ public class SqlDialect {
+     @Nullable String identifierEscapedQuoteString();
+     Context withIdentifierEscapedQuoteString(
+         @Nullable String identifierEscapedQuoteString);
++		String charset();
++		Context withCharset(@Nullable String charset);
+     Casing unquotedCasing();
+     Context withUnquotedCasing(Casing unquotedCasing);
+     Casing quotedCasing();
+@@ -1455,6 +1465,7 @@ public class SqlDialect {
+     private final String literalEscapedQuoteString;
+     private final @Nullable String identifierQuoteString;
+     private final @Nullable String identifierEscapedQuoteString;
++    private final String charset;
+     private final Casing unquotedCasing;
+     private final Casing quotedCasing;
+     private final boolean caseSensitive;
+@@ -1468,7 +1479,7 @@ public class SqlDialect {
+         int databaseMajorVersion, int databaseMinorVersion,
+         String literalQuoteString, String literalEscapedQuoteString,
+         @Nullable String identifierQuoteString,
+-        @Nullable String identifierEscapedQuoteString,
++        @Nullable String identifierEscapedQuoteString, String charset,
+         Casing quotedCasing, Casing unquotedCasing, boolean caseSensitive,
+         SqlConformance conformance, NullCollation nullCollation,
+         RelDataTypeSystem dataTypeSystem,
+@@ -1482,6 +1493,7 @@ public class SqlDialect {
+       this.literalEscapedQuoteString = literalEscapedQuoteString;
+       this.identifierQuoteString = identifierQuoteString;
+       this.identifierEscapedQuoteString = identifierEscapedQuoteString;
++      this.charset = charset;
+       this.quotedCasing = requireNonNull(quotedCasing, "quotedCasing");
+       this.unquotedCasing = requireNonNull(unquotedCasing, "unquotedCasing");
+       this.caseSensitive = caseSensitive;
+@@ -1501,7 +1513,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1514,7 +1526,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1527,7 +1539,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1540,7 +1552,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1553,7 +1565,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1566,7 +1578,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1580,7 +1592,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1594,7 +1606,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1608,7 +1620,20 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
++          conformance, nullCollation, dataTypeSystem, jethroInfo);
++    }
++
++    @Override public String charset() {
++    	return charset;
++    }
++
++    @Override public Context withCharset(String charset) {
++      return new ContextImpl(databaseProduct, databaseProductName,
++          databaseVersion, databaseMajorVersion, databaseMinorVersion,
++          literalQuoteString, literalEscapedQuoteString,
++          identifierQuoteString, identifierEscapedQuoteString,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1621,7 +1646,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1634,7 +1659,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1647,7 +1672,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1660,7 +1685,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1674,7 +1699,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1687,7 +1712,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+ 
+@@ -1700,7 +1725,7 @@ public class SqlDialect {
+           databaseVersion, databaseMajorVersion, databaseMinorVersion,
+           literalQuoteString, literalEscapedQuoteString,
+           identifierQuoteString, identifierEscapedQuoteString,
+-          quotedCasing, unquotedCasing, caseSensitive,
++          charset, quotedCasing, unquotedCasing, caseSensitive,
+           conformance, nullCollation, dataTypeSystem, jethroInfo);
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
+index 15ae0bad0..f7e892186 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java
+@@ -68,6 +68,7 @@ public class BigQuerySqlDialect extends SqlDialect {
+       .withLiteralEscapedQuoteString("\\'")
+       .withIdentifierQuoteString("`")
+       .withIdentifierEscapedQuoteString("\\`")
++		  .withCharset("UTF-8")
+       .withNullCollation(NullCollation.LOW)
+       .withUnquotedCasing(Casing.UNCHANGED)
+       .withQuotedCasing(Casing.UNCHANGED)
+@@ -129,7 +130,8 @@ public class BigQuerySqlDialect extends SqlDialect {
+   @Override public SqlParser.Config configureParser(
+       SqlParser.Config configBuilder) {
+     return super.configureParser(configBuilder)
+-        .withCharLiteralStyles(Lex.BIG_QUERY.charLiteralStyles);
++        .withCharLiteralStyles(Lex.BIG_QUERY.charLiteralStyles)
++        .withCharset("UTF-8");
+   }
+ 
+   @Override public void unparseOffsetFetch(SqlWriter writer, @Nullable SqlNode offset,
+@@ -363,6 +365,26 @@ public class BigQuerySqlDialect extends SqlDialect {
+     return super.getCastSpec(type);
+   }
+ 
++  @Override public void quoteStringLiteral(StringBuilder buf, @Nullable String charsetName,
++      String val) {
++    if (containsNonAscii(val) && charsetName == null) {
++      //use dialect's default charset
++      buf.append("_");
++      buf.append(getCharset());
++      buf.append(literalQuoteString);
++      buf.append(val.replace(literalEndQuoteString, literalEscapedQuote));
++      buf.append(literalEndQuoteString);
++    } else {
++      if (charsetName != null) {
++        buf.append("_");
++        buf.append(charsetName);
++      }
++      buf.append(literalQuoteString);
++      buf.append(val.replace(literalEndQuoteString, literalEscapedQuote));
++      buf.append(literalEndQuoteString);
++    }
++  }
++
+   private static SqlDataTypeSpec createSqlDataTypeSpecByName(String typeAlias,
+       SqlTypeName typeName) {
+     SqlAlienSystemTypeNameSpec typeNameSpec =
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
+index 81da37c7e..63e52eefc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlCastFunction.java
+@@ -227,18 +227,6 @@ public class SqlCastFunction extends SqlFunction {
+       }
+       return false;
+     }
+-    if (SqlTypeUtil.areCharacterSetsMismatched(
+-        validatedNodeType,
+-        returnType)) {
+-      if (throwOnFailure) {
+-        // Include full type string to indicate character
+-        // set mismatch.
+-        throw callBinding.newError(
+-            RESOURCE.cannotCastValue(validatedNodeType.getFullTypeString(),
+-                returnType.getFullTypeString()));
+-      }
+-      return false;
+-    }
+     return true;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 530368d27..d1f54bff3 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -2708,4 +2708,8 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+       return floor ? SqlStdOperatorTable.FLOOR : SqlStdOperatorTable.CEIL;
+     }
+   }
++  
++  public static String testCharset(SqlConformance conformance) {
++  	return "UTF-8";
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/parser/SqlAbstractParserImpl.java b/core/src/main/java/org/apache/calcite/sql/parser/SqlAbstractParserImpl.java
+index bd9b0bdb3..543ab6671 100644
+--- a/core/src/main/java/org/apache/calcite/sql/parser/SqlAbstractParserImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/parser/SqlAbstractParserImpl.java
+@@ -537,7 +537,14 @@ public abstract class SqlAbstractParserImpl {
+    */
+   public abstract void setUnquotedCasing(Casing unquotedCasing);
+ 
+-  /**
++	/**
++	 * Sets the charset.
++	 * 
++	 * @param charset String to set.
++	 */
++	 public abstract void setCharset(String charset);
++
++	/**
+    * Sets the maximum length for sql identifier.
+    */
+   public abstract void setIdentifierMaxLength(int identifierMaxLength);
+diff --git a/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java b/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
+index 237a36660..a2963c049 100644
+--- a/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
++++ b/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.sql.parser;
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.avatica.util.TimeUnit;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.config.CharLiteralStyle;
+ import org.apache.calcite.config.Lex;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+@@ -75,6 +76,7 @@ public class SqlParser {
+     parser.setIdentifierMaxLength(config.identifierMaxLength());
+     parser.setTimeUnitCodes(config.timeUnitCodes());
+     parser.setConformance(config.conformance());
++    parser.setCharset(config.charset());
+     parser.switchTo(SqlAbstractParserImpl.LexicalState.forConfig(config));
+   }
+ 
+@@ -287,6 +289,13 @@ public class SqlParser {
+ 
+     /** Sets {@link #unquotedCasing()}. */
+     Config withUnquotedCasing(Casing casing);
++    
++    @Value.Default default String charset() {
++    	return CalciteSystemProperty.DEFAULT_CHARSET.value();
++    }
++    
++    /** Sets {@link #charset()}. */
++    Config withCharset(String charset);
+ 
+     @Value.Default default Quoting quoting() {
+       return Quoting.DOUBLE_QUOTE;
+@@ -378,7 +387,11 @@ public class SqlParser {
+     public ConfigBuilder setUnquotedCasing(Casing unquotedCasing) {
+       return setConfig(config.withUnquotedCasing(unquotedCasing));
+     }
+-
++    
++    public ConfigBuilder setCharset(String charset) {
++			return setConfig(config.withCharset(charset));
++    }
++    
+     public ConfigBuilder setQuoting(Quoting quoting) {
+       return setConfig(config.withQuoting(quoting));
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+index 3205a48b4..28468b3fe 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlAbstractConformance.java
+@@ -136,6 +136,10 @@ public abstract class SqlAbstractConformance implements SqlConformance {
+   @Override public boolean isValueAllowed() {
+     return SqlConformanceEnum.DEFAULT.isValueAllowed();
+   }
++  
++  @Override public boolean useUtf8AsDefaultCharset() { 
++  	return SqlConformanceEnum.DEFAULT.useUtf8AsDefaultCharset(); 
++	}
+ 
+   @Override public SqlLibrary semantics() {
+     return SqlConformanceEnum.DEFAULT.semantics();
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+index b8501f02f..b7aab6ae3 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java
+@@ -538,6 +538,18 @@ public interface SqlConformance {
+   boolean isValueAllowed();
+ 
+   /**
++	 * Whether {@code UTF-8} should be used as the default charset in
++	 * the parser.
++	 *
++	 * <p>Among the built-in conformance levels, true in
++	 * {@link SqlConformanceEnum#BABEL},
++	 * {@link SqlConformanceEnum#BIG_QUERY},
++	 * {@link SqlConformanceEnum#LENIENT},
++	 * false otherwise.
++	 */
++	boolean useUtf8AsDefaultCharset();
++
++	/**
+    * Controls the behavior of operators that are part of Standard SQL but
+    * nevertheless have different behavior in different databases.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+index a610f19f1..3bf318036 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlConformanceEnum.java
+@@ -416,6 +416,15 @@ public enum SqlConformanceEnum implements SqlConformance {
+       return false;
+     }
+   }
++  
++  @Override public boolean useUtf8AsDefaultCharset() {
++    switch (this) {
++    case BIG_QUERY:
++      return true;
++    default:
++      return false;
++    }
++  }
+ 
+   @Override public SqlLibrary semantics() {
+     switch (this) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
+index c8e2f7cdd..bcc268a86 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlDelegatingConformance.java
+@@ -143,6 +143,8 @@ public class SqlDelegatingConformance implements SqlConformance {
+     return delegate.isValueAllowed();
+   }
+ 
++  @Override public boolean useUtf8AsDefaultCharset() { return delegate.useUtf8AsDefaultCharset();  }
++  
+   @Override public SqlLibrary semantics() {
+     return delegate.semantics();
+   }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 50e9808a8..b7f23ebaa 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -7133,6 +7133,22 @@ class RelToSqlConverterTest {
+     sql(query).ok(expected);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-3933">[CALCITE-3933]
++   * Incorrect SQL Emitted for Unicode for Several Dialects</a>. */
++  @Test void testBigQueryUnicode() {
++    final Function<RelBuilder, RelNode> relFn = b ->
++        b.scan("EMP")
++            .filter(
++                b.call(SqlStdOperatorTable.EQUALS, b.field("ENAME"),
++                    b.literal("schön")))
++            .build();
++    final String expectedSql = "SELECT *\n" +
++        "FROM scott.EMP\n" +
++        "WHERE ENAME = _UTF-8'schön'";
++    relFn(relFn).withBigQuery().ok(expectedSql);
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-3593">[CALCITE-3593]
+    * RelToSqlConverter changes target of ambiguous HAVING clause with a Project
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index 4434c33e4..e36cd8b16 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -1793,6 +1793,14 @@ public class SqlParserTest {
+         .ok("CAST('foo' AS `BAR`)");
+   }
+ 
++  @Test void testParsingNonIsoCharacter() {
++  	String sql = "select 'ק' ";
++    sql(sql).fails("Failed to encode 'ק' in character set 'ISO-8859-1'");
++		// BigQuery conformance should set charset to UTF-8 and be able to properly encode character
++  	sql(sql).withDialect(BIG_QUERY)
++  			.ok("SELECT _UTF-8'ק'");
++  }
++
+   @Test void testCastFails() {
+     expr("cast(x as time with ^time^ zone)")
+         .fails("(?s).*Encountered \"time\" at .*");
+@@ -5156,7 +5164,7 @@ public class SqlParserTest {
+         .withDialect(MYSQL)
+         .fails("(?s)Encountered \"\\\\\"\" at .*")
+         .withDialect(BIG_QUERY)
+-        .ok("SELECT deptno AS d, 'deptno' AS d2\n"
++        .ok("SELECT deptno AS d, _UTF-8'deptno' AS d2\n"
+             + "FROM emp");
+ 
+     // MySQL uses single-quotes as escapes; BigQuery uses backslashes

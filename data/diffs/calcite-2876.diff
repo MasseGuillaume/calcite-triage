@@ -1,0 +1,1236 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
+index 827282fc6..81730ae21 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
+@@ -19,17 +19,21 @@ package org.apache.calcite.rel.rules.materialize;
+ import org.apache.calcite.avatica.util.TimeUnitRange;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.plan.RelOptRule;
++import org.apache.calcite.plan.RelOptRuleCall;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.hep.HepPlanner;
+ import org.apache.calcite.plan.hep.HepProgram;
+ import org.apache.calcite.plan.hep.HepProgramBuilder;
++import org.apache.calcite.plan.volcano.RelSubset;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelShuttleImpl;
+ import org.apache.calcite.rel.core.Aggregate;
+ import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.rel.core.Filter;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.TableScan;
++import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
+ import org.apache.calcite.rel.rules.CoreRules;
+@@ -38,6 +42,7 @@ import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexPermuteInputsShuttle;
+@@ -47,6 +52,7 @@ import org.apache.calcite.rex.RexTableInputRef.RelTableRef;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.fun.SqlMinMaxAggFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -242,7 +248,7 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+       @Nullable Project topProject,
+       RelNode node,
+       BiMap<RelTableRef, RelTableRef> queryToViewTableMapping,
+-      EquivalenceClasses viewEC, EquivalenceClasses queryEC) {
++      EquivalenceClasses viewEC, EquivalenceClasses queryEC, boolean viewRewritten) {
+     Aggregate aggregate = (Aggregate) node;
+ 
+     // Our target node is the node below the root, which should have the maximum
+@@ -268,7 +274,7 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+     if (!compensationColumnsEquiPred.isAlwaysTrue()) {
+       RexNode newCompensationColumnsEquiPred = rewriteExpression(rexBuilder, mq,
+           target, target, queryExprs, queryToViewTableMapping, queryEC, false,
+-          compensationColumnsEquiPred);
++          compensationColumnsEquiPred, viewRewritten);
+       if (newCompensationColumnsEquiPred == null) {
+         // Skip it
+         return null;
+@@ -279,7 +285,7 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+     if (!otherCompensationPred.isAlwaysTrue()) {
+       RexNode newOtherCompensationPred = rewriteExpression(rexBuilder, mq,
+           target, target, queryExprs, queryToViewTableMapping, viewEC, true,
+-          otherCompensationPred);
++          otherCompensationPred, viewRewritten);
+       if (newOtherCompensationPred == null) {
+         // Skip it
+         return null;
+@@ -292,10 +298,17 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+                 otherCompensationPred)));
+ 
+     // Generate query rewriting.
+-    RelNode rewrittenPlan = relBuilder
+-        .push(target)
+-        .filter(simplify.simplifyUnknownAsFalse(queryCompensationPred))
+-        .build();
++    RelNode rewrittenPlan;
++    if (viewRewritten) {
++      rewrittenPlan = target.accept(
++          new QueryCompensationPredicateHandler(
++          rexBuilder, queryCompensationPred));
++    } else {
++      rewrittenPlan = relBuilder
++          .push(target)
++          .filter(simplify.simplifyUnknownAsFalse(queryCompensationPred))
++          .build();
++    }
+     if (config.unionRewritingPullProgram() != null) {
+       return aggregate.copy(aggregate.getTraitSet(),
+           ImmutableList.of(
+@@ -305,6 +318,38 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+     return aggregate.copy(aggregate.getTraitSet(), ImmutableList.of(rewrittenPlan));
+   }
+ 
++  /**
++   * Push the queryCompensationPred down into any filter that is present in the plan.
++   */
++  private static class QueryCompensationPredicateHandler extends RelShuttleImpl {
++    private final RexBuilder rexBuilder;
++    private final RexNode queryCompensationPred;
++
++    QueryCompensationPredicateHandler(RexBuilder rexBuilder, RexNode queryCompensationPred) {
++      this.rexBuilder = rexBuilder;
++      this.queryCompensationPred = queryCompensationPred;
++    }
++
++    @Override public RelNode visit(LogicalFilter filter) {
++      RexNode condition =
++          RexUtil.flatten(rexBuilder,
++              rexBuilder.makeCall(
++                  SqlStdOperatorTable.AND,
++                  filter.getCondition(),
++                  queryCompensationPred));
++      return filter.copy(filter.getTraitSet(), filter.getInput(), condition);
++    }
++
++    @Override public RelNode visit(RelNode other) {
++      if (other instanceof RelSubset) {
++        RelSubset relSubset = (RelSubset) other;
++        return relSubset.getBestOrOriginal().accept(this);
++      } else {
++        return visitChildren(other);
++      }
++    }
++  }
++
+   @Override protected @Nullable RelNode createUnion(RelBuilder relBuilder, RexBuilder rexBuilder,
+       @Nullable RelNode topProject, RelNode unionInputQuery, RelNode unionInputView) {
+     // Union
+@@ -910,6 +955,70 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+     return Pair.of(resultTopViewProject, requireNonNull(resultViewNode, "resultViewNode"));
+   }
+ 
++
++
++  /**
++   * If the view contains FLOOR(col) and the query contains a range predicate on col then
++   * rewrite the view to include a predicate based on the query predicate so that the view
++   * can be used.
++   * @return pair of view and added view predicate, or null if the rewrite can't be done
++   */
++  @Override public @Nullable Pair<RelNode, RexNode> rewriteInputView(RelOptRuleCall call,
++      RelNode view, RelNode viewNode, RexBuilder rexBuilder, Pair<RexNode, RexNode> queryPreds,
++      RexNode viewPred) {
++    if (queryPreds.right != null && !queryPreds.right.isAlwaysTrue() && viewPred.isAlwaysTrue()) {
++      // If there is no view predicate add one based on the query predicate if the
++      // view is a rollup (contains an aggregation that groups by FLOOR)
++      if (viewNode instanceof Aggregate) {
++        Aggregate aggregate = (Aggregate) viewNode;
++        RelNode input = aggregate.getInput();
++        if (input instanceof Project) {
++          Project project = (Project) input;
++          int viewColumnIndex = 0;
++          for (RexNode rexNode : project.getProjects()) {
++            if (rexNode instanceof RexCall) {
++              RexCall rexCall = (RexCall) rexNode;
++              if (rexCall.getKind() == SqlKind.FLOOR) {
++                Pair<RelNode, RexNode> viewAndViewPredicate = getViewAndViewPredicate(call, view,
++                    rexBuilder, queryPreds, rexCall, viewColumnIndex);
++                if (viewAndViewPredicate != null) {
++                  return viewAndViewPredicate;
++                }
++              }
++            }
++            viewColumnIndex++;
++          }
++        }
++      }
++      return null;
++    }
++    // return original view and viewPred
++    return Pair.of(view, viewPred);
++  }
++
++  /**
++   * Uses ImplicitViewPredicateShuttle to generate a view predicate that will be added to the view.
++   * @return pair of view and added view predicate, or null if the rewrite can't be done
++   */
++  private @Nullable Pair<RelNode, RexNode> getViewAndViewPredicate(RelOptRuleCall call,
++      RelNode view, RexBuilder rexBuilder, Pair<RexNode, RexNode> queryPreds, RexCall rexCall,
++      int viewColumnIndex) {
++    ImplicitViewPredicateShuttle viewPredicateShuttleRangeMatcher =
++        new ImplicitViewPredicateShuttle(rexBuilder, rexCall, null);
++    RexNode viewPredicate = queryPreds.right.accept(viewPredicateShuttleRangeMatcher);
++    if (viewPredicateShuttleRangeMatcher.isRangeMatched()) {
++      RexInputRef viewInputRef = RexInputRef.of(viewColumnIndex, view.getRowType());
++      ImplicitViewPredicateShuttle viewPredicateShuttleFilterGenerator =
++          new ImplicitViewPredicateShuttle(rexBuilder, rexCall, viewInputRef);
++      RexNode viewFilter = queryPreds.right.accept(viewPredicateShuttleFilterGenerator);
++      RelBuilder builder =
++          call.builder().transform(c -> c.withPruneInputOfAggregate(false));
++      RelNode rewrittenView = builder.push(view).filter(viewFilter).build();
++      return new Pair<>(rewrittenView, viewPredicate);
++    }
++    return null;
++  }
++
+   /**
+    * Rule configuration.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewJoinRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewJoinRule.java
+index 8d30a9ea5..cdb9925fc 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewJoinRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewJoinRule.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rel.rules.materialize;
+ 
++import org.apache.calcite.plan.RelOptRuleCall;
+ import org.apache.calcite.plan.hep.HepPlanner;
+ import org.apache.calcite.plan.hep.HepProgram;
+ import org.apache.calcite.rel.RelNode;
+@@ -154,7 +155,7 @@ public abstract class MaterializedViewJoinRule<C extends MaterializedViewRule.Co
+       @Nullable Project topProject,
+       RelNode node,
+       BiMap<RelTableRef, RelTableRef> viewToQueryTableMapping,
+-      EquivalenceClasses viewEC, EquivalenceClasses queryEC) {
++      EquivalenceClasses viewEC, EquivalenceClasses queryEC, boolean viewRewritten) {
+     // Our target node is the node below the root, which should have the maximum
+     // number of available expressions in the tree in order to maximize our
+     // number of rewritings.
+@@ -182,7 +183,7 @@ public abstract class MaterializedViewJoinRule<C extends MaterializedViewRule.Co
+     if (!compensationColumnsEquiPred.isAlwaysTrue()) {
+       RexNode newCompensationColumnsEquiPred = rewriteExpression(rexBuilder, mq,
+           target, target, queryExprs, viewToQueryTableMapping.inverse(), queryEC, false,
+-          compensationColumnsEquiPred);
++          compensationColumnsEquiPred, false);
+       if (newCompensationColumnsEquiPred == null) {
+         // Skip it
+         return null;
+@@ -193,7 +194,7 @@ public abstract class MaterializedViewJoinRule<C extends MaterializedViewRule.Co
+     if (!otherCompensationPred.isAlwaysTrue()) {
+       RexNode newOtherCompensationPred = rewriteExpression(rexBuilder, mq,
+           target, target, queryExprs, viewToQueryTableMapping.inverse(), viewEC, true,
+-          otherCompensationPred);
++          otherCompensationPred, false);
+       if (newOtherCompensationPred == null) {
+         // Skip it
+         return null;
+@@ -280,7 +281,7 @@ public abstract class MaterializedViewJoinRule<C extends MaterializedViewRule.Co
+         ? extractReferences(rexBuilder, viewNode)
+         : topViewProject.getProjects();
+     List<RexNode> rewrittenExprs = rewriteExpressions(rexBuilder, mq, input, viewNode, viewExprs,
+-        queryToViewTableMapping.inverse(), queryEC, true, exprsLineage);
++        queryToViewTableMapping.inverse(), queryEC, true, exprsLineage, false);
+     if (rewrittenExprs == null) {
+       return null;
+     }
+@@ -296,4 +297,11 @@ public abstract class MaterializedViewJoinRule<C extends MaterializedViewRule.Co
+     // Nothing to do
+     return Pair.of(topViewProject, viewNode);
+   }
++
++  @Override public @Nullable Pair<RelNode, RexNode> rewriteInputView(RelOptRuleCall call,
++      RelNode view, RelNode viewNode, RexBuilder rexBuilder, Pair<RexNode, RexNode> queryPreds,
++      RexNode viewPred) {
++    // return original view and viewPred
++    return Pair.of(view, viewPred);
++  }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+index 113f95869..3dc039b78 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rel.rules.materialize;
+ 
++import org.apache.calcite.avatica.util.TimeUnitRange;
+ import org.apache.calcite.plan.RelOptMaterialization;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptPredicateList;
+@@ -39,16 +40,22 @@ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexExecutor;
+ import org.apache.calcite.rex.RexInputRef;
++import org.apache.calcite.rex.RexInterpreter;
++import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexTableInputRef;
+ import org.apache.calcite.rex.RexTableInputRef.RelTableRef;
++import org.apache.calcite.rex.RexUnknownAs;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.util.Pair;
++import org.apache.calcite.util.Sarg;
++import org.apache.calcite.util.TimestampString;
+ import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.graph.DefaultDirectedGraph;
+ import org.apache.calcite.util.graph.DefaultEdge;
+@@ -58,10 +65,13 @@ import org.apache.calcite.util.mapping.Mapping;
+ 
+ import com.google.common.collect.ArrayListMultimap;
+ import com.google.common.collect.BiMap;
++import com.google.common.collect.BoundType;
+ import com.google.common.collect.HashBiMap;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableRangeSet;
+ import com.google.common.collect.Multimap;
++import com.google.common.collect.Range;
+ import com.google.common.collect.Sets;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -246,9 +256,21 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+           // Skip it
+           continue;
+         }
+-        final RexNode viewPred = simplify.simplifyUnknownAsFalse(
++        RexNode viewPred = simplify.simplifyUnknownAsFalse(
+             RexUtil.composeConjunction(rexBuilder,
+                 viewPredicateList.pulledUpPredicates));
++        boolean viewRewritten;
++
++        Pair<RelNode, RexNode> viewAndViewPredicate =
++            rewriteInputView(call, view, viewNode, rexBuilder, queryPreds, viewPred);
++        // Skip this view
++        if (viewAndViewPredicate == null) {
++          continue;
++        } else {
++          viewRewritten = view != viewAndViewPredicate.left;
++          view = viewAndViewPredicate.left;
++          viewPred = viewAndViewPredicate.right;
++        }
+         final Pair<RexNode, RexNode> viewPreds = splitPredicates(rexBuilder, viewPred);
+ 
+         // Extract view tables
+@@ -380,7 +402,7 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+             // b. Generate union branch (query).
+             final RelNode unionInputQuery = rewriteQuery(call.builder(), rexBuilder,
+                 simplify, mq, compensationColumnsEquiPred, otherCompensationPred,
+-                topProject, node, queryToViewTableMapping, queryBasedVEC, currQEC);
++                topProject, node, queryToViewTableMapping, queryBasedVEC, currQEC, viewRewritten);
+             if (unionInputQuery == null) {
+               // Skip it
+               continue;
+@@ -390,7 +412,7 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+             // We trigger the unifying method. This method will either create a Project
+             // or an Aggregate operator on top of the view. It will also compute the
+             // output expressions for the query.
+-            final RelNode unionInputView = rewriteView(call.builder(), rexBuilder, simplify, mq,
++            RelNode unionInputView = rewriteView(call.builder(), rexBuilder, simplify, mq,
+                 matchModality, true, view, topProject, node, topViewProject, viewNode,
+                 queryToViewTableMapping, currQEC);
+             if (unionInputView == null) {
+@@ -423,7 +445,7 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+               if (!compensationColumnsEquiPred.isAlwaysTrue()) {
+                 compensationColumnsEquiPred = rewriteExpression(rexBuilder, mq,
+                     view, viewNode, viewExprs, queryToViewTableMapping.inverse(), queryBasedVEC,
+-                    false, compensationColumnsEquiPred);
++                    false, compensationColumnsEquiPred, false);
+                 if (compensationColumnsEquiPred == null) {
+                   // Skip it
+                   continue;
+@@ -433,7 +455,7 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+               if (!otherCompensationPred.isAlwaysTrue()) {
+                 otherCompensationPred = rewriteExpression(rexBuilder, mq,
+                     view, viewNode, viewExprs, queryToViewTableMapping.inverse(), currQEC,
+-                    true, otherCompensationPred);
++                    true, otherCompensationPred, false);
+                 if (otherCompensationPred == null) {
+                   // Skip it
+                   continue;
+@@ -514,7 +536,7 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       RexNode compensationColumnsEquiPred, RexNode otherCompensationPred,
+       @Nullable Project topProject, RelNode node,
+       BiMap<RelTableRef, RelTableRef> viewToQueryTableMapping,
+-      EquivalenceClasses viewEC, EquivalenceClasses queryEC);
++      EquivalenceClasses viewEC, EquivalenceClasses queryEC, boolean viewRewritten);
+ 
+   /**
+    * If the view will be used in a union rewriting, this method is responsible for
+@@ -552,6 +574,13 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       RelBuilder builder,
+       @Nullable RelNode topViewProject, RelNode viewNode, RexNode cond);
+ 
++  /**
++   * Optionally rewrites the input so that a more optimized plan can be generated.
++   * @return pair of view and added view predicate, or null if the rewrite can't be done
++   */
++  protected abstract @Nullable Pair<RelNode, RexNode> rewriteInputView(RelOptRuleCall call,
++      RelNode view, RelNode viewNode, RexBuilder rexBuilder, Pair<RexNode, RexNode> queryPreds,
++      RexNode viewPred);
+ 
+   //~ Methods ----------------------------------------------------------------
+ 
+@@ -967,9 +996,10 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       BiMap<RelTableRef, RelTableRef> tableMapping,
+       EquivalenceClasses ec,
+       boolean swapTableColumn,
+-      RexNode exprToRewrite) {
++      RexNode exprToRewrite,
++      boolean viewRewritten) {
+     List<RexNode> rewrittenExprs = rewriteExpressions(rexBuilder, mq, targetNode, node, nodeExprs,
+-        tableMapping, ec, swapTableColumn, ImmutableList.of(exprToRewrite));
++        tableMapping, ec, swapTableColumn, ImmutableList.of(exprToRewrite), viewRewritten);
+     if (rewrittenExprs == null) {
+       return null;
+     }
+@@ -998,11 +1028,12 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       BiMap<RelTableRef, RelTableRef> tableMapping,
+       EquivalenceClasses ec,
+       boolean swapTableColumn,
+-      List<RexNode> exprsToRewrite) {
++      List<RexNode> exprsToRewrite,
++      boolean viewRewritten) {
+     NodeLineage nodeLineage;
+     if (swapTableColumn) {
+       nodeLineage = generateSwapTableColumnReferencesLineage(rexBuilder, mq, node,
+-          tableMapping, ec, nodeExprs);
++          tableMapping, ec, nodeExprs, viewRewritten);
+     } else {
+       nodeLineage = generateSwapColumnTableReferencesLineage(rexBuilder, mq, node,
+           tableMapping, ec, nodeExprs);
+@@ -1031,7 +1062,8 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       RelNode node,
+       BiMap<RelTableRef, RelTableRef> tableMapping,
+       EquivalenceClasses ec,
+-      List<RexNode> nodeExprs) {
++      List<RexNode> nodeExprs,
++      boolean viewRewritten) {
+     final Map<RexNode, Integer> exprsLineage = new HashMap<>();
+     final Map<RexNode, Integer> exprsLineageLosslessCasts = new HashMap<>();
+     for (int i = 0; i < nodeExprs.size(); i++) {
+@@ -1051,6 +1083,10 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+       final RexNode e = RexUtil.swapTableColumnReferences(rexBuilder,
+           lineages.iterator().next(), tableMapping, ec.getEquivalenceClassesMap());
+       exprsLineage.put(e, i);
++      if (viewRewritten && e instanceof RexCall && e.getKind() == SqlKind.FLOOR) {
++        RexCall c = (RexCall) e;
++        exprsLineage.put(c.getOperands().get(0), i);
++      }
+       if (RexUtil.isLosslessCast(e)) {
+         exprsLineageLosslessCasts.put(((RexCall) e).getOperands().get(0), i);
+       }
+@@ -1252,6 +1288,204 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+     }
+   }
+ 
++  /**
++   * Used to generate a view predicate that is added to a materialized view that aggregates
++   * over a FLOOR(datetime) when the query has a range predicate on the same column.
++   */
++  static class ImplicitViewPredicateShuttle extends RexShuttle {
++
++    private final RexBuilder rexBuilder;
++    private final RexCall floorCall;
++    private final @Nullable RexInputRef viewInputRef;
++    private long lowerBound;
++    private long upperBound;
++
++    ImplicitViewPredicateShuttle(RexBuilder rexBuilder, RexCall floorCall,
++        @Nullable RexInputRef viewInputRef) {
++      this.floorCall = floorCall;
++      this.rexBuilder = rexBuilder;
++      this.viewInputRef = viewInputRef;
++    }
++
++    private RexNode adjustComparisonBoundary(RexCall call, RexNode literalOperand,
++        RexNode tableInputRefOperand, boolean reverseOperands, boolean isLowerBound) {
++      // if the query predicate contains a range over the column that is floored in the
++      // materialized view we can generate a filter on the view
++      SqlOperator transformedCallOperator = isLowerBound
++          ? SqlStdOperatorTable.GREATER_THAN_OR_EQUAL : SqlStdOperatorTable.LESS_THAN;
++      boolean shiftTruncatedVal = call.getOperator() != transformedCallOperator;
++      long truncatedVal = getModifiedVal(shiftTruncatedVal, isLowerBound, literalOperand);
++      RexNode truncatedLiteral =
++          rexBuilder.makeTimestampLiteral(TimestampString.fromMillisSinceEpoch(truncatedVal),
++              0);
++      if (isLowerBound) {
++        lowerBound = truncatedVal;
++      } else {
++        upperBound = truncatedVal;
++      }
++      if (viewInputRef != null) {
++        tableInputRefOperand = viewInputRef;
++      }
++      return rexBuilder.makeCall(call.getType(), transformedCallOperator,
++          reverseOperands ? ImmutableList.of(tableInputRefOperand, truncatedLiteral)
++              : ImmutableList.of(truncatedLiteral, tableInputRefOperand));
++    }
++
++    private RexNode transformComparisonBoundary(RexCall call, boolean isLowerBound) {
++      // matches functions of the form x > 5 or 5 > x
++      RexNode literalOperand = call.operands.get(0);
++      RexNode tableInputRefOperand = call.operands.get(1);
++      final int floorIndex = ((RexInputRef) floorCall.getOperands().get(0)).getIndex();
++      final boolean isLeftLiteral = literalOperand.getKind() == SqlKind.LITERAL;
++      final boolean isRightLiteral = tableInputRefOperand.getKind() == SqlKind.LITERAL;
++      final boolean isLeftTableInputRef = literalOperand.getKind() == SqlKind.TABLE_INPUT_REF;
++      final boolean isRightTableInputRef =
++          tableInputRefOperand.getKind() == SqlKind.TABLE_INPUT_REF;
++      boolean reverseOperands = false;
++      if (isLeftLiteral && isRightTableInputRef || isLeftTableInputRef && isRightLiteral) {
++        if (literalOperand.getKind() == SqlKind.TABLE_INPUT_REF
++            && tableInputRefOperand.getKind() == SqlKind.LITERAL) {
++          literalOperand = call.operands.get(1);
++          tableInputRefOperand = call.operands.get(0);
++          reverseOperands = true;
++        }
++        int predicateIndex = ((RexTableInputRef) tableInputRefOperand).getIndex();
++        if (floorIndex == predicateIndex) {
++          return adjustComparisonBoundary(call, literalOperand, tableInputRefOperand,
++              reverseOperands, isLowerBound);
++        } else {
++          // ignore predicates on different columns
++          return rexBuilder.makeLiteral(true);
++        }
++      }
++      return super.visitCall(call);
++    }
++
++    private long getModifiedVal(boolean shiftModifiedVal, boolean isLowerBound,
++        RexNode literalOperand) {
++      SqlOperator floorOperator = isLowerBound ? SqlStdOperatorTable.CEIL
++          : SqlStdOperatorTable.FLOOR;
++      RexNode truncatedLiteral = rexBuilder.makeCall(floorCall.getType(),
++          floorOperator, ImmutableList.of(literalOperand, floorCall.getOperands().get(1)));
++      Comparable v0 = RexInterpreter.evaluate(truncatedLiteral, Collections.emptyMap());
++      if (v0 == null) {
++        throw new AssertionError("Interpreter returned null for " + truncatedLiteral);
++      }
++      Comparable v1 = RexInterpreter.evaluate(literalOperand, Collections.emptyMap());
++      if (v1 == null) {
++        throw new AssertionError("Interpreter returned null for " + literalOperand);
++      }
++      long modifiedVal = (long) v0;
++      final long originalVal = (long) v1;
++      // Since the view contains a FLOOR() if the query contains a > or <= and the operand is
++      // already a FLOORED value we have to shift the value to the next higher or lower floored
++      // value. If the query contains a >= or < we don't need to shift the modified value.
++      // For eg for a query with the predicate col > TIMESTAMP'1997-01-20 00:00:00' if we
++      // have a view that does a group by FLOOR(col to DAY) then we can use the view to handle
++      // the range col >= TIMESTAMP'1997-01-21 00:00:00' and the table to handle the range
++      // col > TIMESTAMP'1997-01-20 00:00:00' AND col < TIMESTAMP'1997-01-21 00:00:00'.
++      if (shiftModifiedVal && modifiedVal == originalVal) {
++        final RexLiteral literal = (RexLiteral) floorCall.getOperands().get(1);
++        final TimeUnitRange unit = castNonNull(literal.getValueAs(TimeUnitRange.class));
++        if (isLowerBound) {
++          modifiedVal += unit.startUnit.multiplier.longValue();
++        } else {
++          modifiedVal -= unit.startUnit.multiplier.longValue();
++        }
++      }
++      return modifiedVal;
++    }
++
++    /**
++     * Generates a predicate that is added to the view so that we can use union rewriting.
++     *
++     * @param call the query predicate
++     * @return the predicate that is to be used as the view predicate or a view filter
++     */
++    @SuppressWarnings("BetaApi")
++    @Override public RexNode visitCall(RexCall call) {
++      switch (call.getKind()) {
++      case SEARCH:
++        Sarg sarg = castNonNull(((RexLiteral) call.getOperands().get(1)).getValueAs(Sarg.class));
++        if (sarg.rangeSet.asRanges().size() != 1) {
++          return super.visitCall(call);
++        }
++        Range r = (Range) sarg.rangeSet.asRanges().iterator().next();
++        final int floorIndex = ((RexInputRef) floorCall.getOperands().get(0)).getIndex();
++        RexNode tableInputRefOperand = call.operands.get(0);
++        if (!(tableInputRefOperand instanceof RexTableInputRef)) {
++          // ignore SARG that isn't on table column
++          return rexBuilder.makeLiteral(true);
++        }
++        int predicateIndex = ((RexTableInputRef) tableInputRefOperand).getIndex();
++        if (floorIndex != predicateIndex) {
++          // ignore predicates on different columns
++          return rexBuilder.makeLiteral(true);
++        }
++        if (!(r.lowerEndpoint() instanceof TimestampString)
++            || !(r.upperEndpoint() instanceof TimestampString)) {
++          // ignore predicates where the type isn't a timestamp
++          return rexBuilder.makeLiteral(true);
++        }
++        RexNode lowerbound = rexBuilder.makeTimestampLiteral((TimestampString) r.lowerEndpoint(),
++            0);
++        // if the lower bound is exclusive we need to shift the modified value to the next higher
++        // floored value
++        long modifiedLbVal = getModifiedVal(r.lowerBoundType() == BoundType.OPEN,
++            true, lowerbound);
++        TimestampString lbTimestampString = TimestampString.fromMillisSinceEpoch(modifiedLbVal);
++        RexNode upperbound = rexBuilder.makeTimestampLiteral((TimestampString) r.upperEndpoint(),
++            0);
++        // if the upper bound is inclusive we need to shift the modified value to the previous lower
++        // floored value
++        long modifiedUbVal = getModifiedVal(r.upperBoundType() == BoundType.CLOSED,
++            false, upperbound);
++        TimestampString ubTimestampString = TimestampString.fromMillisSinceEpoch(modifiedUbVal);
++
++        lowerBound = modifiedLbVal;
++        upperBound = modifiedUbVal;
++
++        if (viewInputRef != null) {
++          tableInputRefOperand = viewInputRef;
++        }
++
++        RelDataType type = call.getOperands().get(1).getType();
++        Sarg modSarg = Sarg.of(RexUnknownAs.UNKNOWN,
++            ImmutableRangeSet.of(Range.closedOpen(lbTimestampString, ubTimestampString)));
++        RexNode searchArgumentLiteral = rexBuilder.makeSearchArgumentLiteral(modSarg, type);
++        return rexBuilder.makeCall(SqlStdOperatorTable.SEARCH, tableInputRefOperand,
++            searchArgumentLiteral);
++      // Since the view contains a FLOOR() we use GREATER_THAN_OR_EQUAL for the lower bound
++      // range comparison
++      case GREATER_THAN_OR_EQUAL:
++      case GREATER_THAN:
++        // CEIL is used to determine the lower bound range that for the view predicate
++        // For eg if the query has (date > TIMESTAMP'2018-01-01 01:00:00') and we have a view
++        // that rolls up to the minute we generate a predicate (date >= TIMESTAMP'2018-01-01
++        // 02:00:00')
++        return transformComparisonBoundary(call, true);
++      // since the view contains a FLOOR() we use LESS_THAN for the upper bound
++      // range comparison
++      case LESS_THAN:
++      case LESS_THAN_OR_EQUAL:
++        // FLOOR is used to determine the upper bound range that for the view predicate
++        // For eg if the query has (date <= TIMESTAMP'2018-01-01 05:00:00') and we have a view
++        // that rolls up to the minute we generate a predicate (date < TIMESTAMP'2018-01-01
++        // 04:00:00')
++        return transformComparisonBoundary(call, false);
++      case EQUALS:
++        return rexBuilder.makeLiteral(true);
++      default:
++        return super.visitCall(call);
++      }
++    }
++
++    public boolean isRangeMatched() {
++      return (lowerBound != 0L || upperBound != 0L) && lowerBound != upperBound;
++    }
++
++  }
++
+   /**
+    * Class representing an equivalence class, i.e., a set of equivalent columns
+    */
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexInterpreter.java b/core/src/main/java/org/apache/calcite/rex/RexInterpreter.java
+index 80adc5ca5..0aa9f9a32 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexInterpreter.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexInterpreter.java
+@@ -328,11 +328,15 @@ public class RexInterpreter implements RexVisitor<Comparable> {
+     if (values.get(0) == N) {
+       return N;
+     }
+-    final Long v = (Long) values.get(0);
++    Long v = (Long) values.get(0);
+     final TimeUnitRange unit = (TimeUnitRange) values.get(1);
+     switch (unit) {
+     case YEAR:
++    case QUARTER:
+     case MONTH:
++    case WEEK:
++    case DAY:
++      v = ceilSubDay(call.getKind(), v, TimeUnitRange.DAY);
+       switch (call.getKind()) {
+       case FLOOR:
+         return DateTimeUtils.unixTimestampFloor(unit, v);
+@@ -342,22 +346,17 @@ public class RexInterpreter implements RexVisitor<Comparable> {
+     default:
+       break;
+     }
+-    final TimeUnitRange subUnit = subUnit(unit);
+-    for (long v2 = v;;) {
+-      final int e = DateTimeUtils.unixTimestampExtract(subUnit, v2);
+-      if (e == 0) {
+-        return v2;
+-      }
+-      v2 -= unit.startUnit.multiplier.longValue();
+-    }
++    return ceilSubDay(call.getKind(), v, unit);
+   }
+ 
+-  private static TimeUnitRange subUnit(TimeUnitRange unit) {
+-    switch (unit) {
+-    case QUARTER:
+-      return TimeUnitRange.MONTH;
++  private static long ceilSubDay(SqlKind kind, Long v, TimeUnitRange unit) {
++    switch (kind) {
++    case FLOOR:
++      return SqlFunctions.floor(v, unit.startUnit.multiplier.longValue());
++    case CEIL:
++      return SqlFunctions.ceil(v, unit.startUnit.multiplier.longValue());
+     default:
+-      return TimeUnitRange.DAY;
++      throw new AssertionError();
+     }
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+index b3aea3413..b759b22ff 100644
+--- a/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
++++ b/core/src/test/java/org/apache/calcite/rex/RexProgramTest.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.rex;
+ 
+ import org.apache.calcite.avatica.util.ByteString;
++import org.apache.calcite.avatica.util.TimeUnitRange;
+ import org.apache.calcite.plan.RelOptPredicateList;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.Strong;
+@@ -3027,6 +3028,44 @@ class RexProgramTest extends RexProgramTestBase {
+         is(false));
+   }
+ 
++  private void assertFloorCeil(String timestampString, String expectedFloorString,
++      String expectedCeilString, TimeUnitRange timeUnitRange) {
++    final RexLiteral timestampLiteral = rexBuilder.makeTimestampLiteral(
++        new TimestampString(timestampString), 3);
++    final RexLiteral flagLiteral = rexBuilder.makeFlag(timeUnitRange);
++
++    final RexNode flooredLiteral = rexBuilder.makeCall(SqlStdOperatorTable.FLOOR,
++        ImmutableList.of(timestampLiteral, flagLiteral));
++    final long expectedFloorValue = new TimestampString(expectedFloorString).getMillisSinceEpoch();
++    assertThat(eval(flooredLiteral), is(expectedFloorValue));
++
++    final RexNode ceiledLiteral = rexBuilder.makeCall(SqlStdOperatorTable.CEIL,
++        ImmutableList.of(timestampLiteral, flagLiteral));
++    long expectedCeiledFloorValue = new TimestampString(expectedCeilString).getMillisSinceEpoch();
++    assertThat(eval(ceiledLiteral), is(expectedCeiledFloorValue));
++  }
++
++  @Test void testInterpreterFloorCeil() {
++    final String timestampString1 = "2011-07-20 12:34:18.123";
++    assertFloorCeil(timestampString1, "2011-07-20 12:34:18", "2011-07-20 12:34:19",
++        TimeUnitRange.SECOND);
++    assertFloorCeil(timestampString1, "2011-07-20 12:34:00", "2011-07-20 12:35:00",
++        TimeUnitRange.MINUTE);
++    assertFloorCeil(timestampString1, "2011-07-20 12:00:00", "2011-07-20 13:00:00",
++        TimeUnitRange.HOUR);
++    assertFloorCeil(timestampString1, "2011-07-20 00:00:00", "2011-07-21 00:00:00",
++        TimeUnitRange.DAY);
++    final String timestampString2 = "2011-07-20 12:34:59.078";
++    assertFloorCeil(timestampString2, "2011-07-17 00:00:00", "2011-07-24 00:00:00",
++        TimeUnitRange.WEEK);
++    assertFloorCeil(timestampString2, "2011-07-01 00:00:00", "2011-08-01 00:00:00",
++        TimeUnitRange.MONTH);
++    assertFloorCeil(timestampString2, "2011-07-01 00:00:00", "2011-10-01 00:00:00",
++        TimeUnitRange.QUARTER);
++    assertFloorCeil(timestampString2, "2011-01-01 00:00:00", "2012-01-01 00:00:00",
++        TimeUnitRange.YEAR);
++  }
++
+   @Test void testIsNullRecursion() {
+     // make sure that simplification is visiting below isX expressions
+     checkSimplify(
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializedViewFixture.java b/core/src/test/java/org/apache/calcite/test/MaterializedViewFixture.java
+index f0269081b..9df1bb8e0 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializedViewFixture.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializedViewFixture.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.test;
+ 
++import org.apache.calcite.rel.metadata.RelMetadataProvider;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+ 
+@@ -34,22 +35,25 @@ public class MaterializedViewFixture {
+   public final CalciteAssert.@Nullable SchemaSpec schemaSpec;
+   public final ImmutableList<Pair<String, String>> materializationList;
+   public final @Nullable Predicate<String> checker;
++  public final @Nullable RelMetadataProvider relMetadataProvider;
+ 
+   public static MaterializedViewFixture create(String query,
+       MaterializedViewTester tester) {
+     return new MaterializedViewFixture(tester, query, null, ImmutableList.of(),
+-        null);
++        null, null);
+   }
+ 
+   private MaterializedViewFixture(MaterializedViewTester tester, String query,
+       CalciteAssert.@Nullable SchemaSpec schemaSpec,
+       ImmutableList<Pair<String, String>> materializationList,
+-      @Nullable Predicate<String> checker) {
++      @Nullable Predicate<String> checker,
++      @Nullable RelMetadataProvider relMetadataProvider) {
+     this.query = query;
+     this.tester = tester;
+     this.schemaSpec = schemaSpec;
+     this.materializationList = materializationList;
+     this.checker = checker;
++    this.relMetadataProvider = relMetadataProvider;
+   }
+ 
+   public void ok() {
+@@ -66,7 +70,7 @@ public class MaterializedViewFixture {
+       return this;
+     }
+     return new MaterializedViewFixture(tester, query, schemaSpec,
+-        materializationList, checker);
++        materializationList, checker, relMetadataProvider);
+   }
+ 
+   public MaterializedViewFixture withMaterializations(
+@@ -77,7 +81,7 @@ public class MaterializedViewFixture {
+       return this;
+     }
+     return new MaterializedViewFixture(tester, query, schemaSpec,
+-        materializationList, checker);
++        materializationList, checker, relMetadataProvider);
+   }
+ 
+   public MaterializedViewFixture withQuery(String query) {
+@@ -85,7 +89,7 @@ public class MaterializedViewFixture {
+       return this;
+     }
+     return new MaterializedViewFixture(tester, query, schemaSpec,
+-        materializationList, checker);
++        materializationList, checker, relMetadataProvider);
+   }
+ 
+   public MaterializedViewFixture withChecker(Predicate<String> checker) {
+@@ -93,7 +97,16 @@ public class MaterializedViewFixture {
+       return this;
+     }
+     return new MaterializedViewFixture(tester, query, schemaSpec,
+-        materializationList, checker);
++        materializationList, checker, relMetadataProvider);
++  }
++
++  public MaterializedViewFixture withMetadataProvider(
++      @Nullable RelMetadataProvider relMetadataProvider) {
++    if (relMetadataProvider == this.relMetadataProvider) {
++      return this;
++    }
++    return new MaterializedViewFixture(tester, query, schemaSpec,
++        materializationList, checker, relMetadataProvider);
+   }
+ 
+   public MaterializedViewFixture checkingThatResultContains(
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
+index ccbb85141..55f8f0738 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
+@@ -22,10 +22,13 @@ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.metadata.ChainedRelMetadataProvider;
++import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
+ import org.apache.calcite.tools.Programs;
+ import org.apache.calcite.util.Pair;
+ 
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.Lists;
+ 
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
+@@ -338,6 +341,227 @@ class MaterializedViewRelOptRulesTest {
+         .ok();
+   }
+ 
++  @Test void testAlignedRangePredicateUsesOnlyAggregateView() {
++    // if range predicate aligns on the rollup column boundary verify that only view is used
++    sql("select \"eventid\", floor(\"ts\" to minute), count(*) "
++            + "from \"events\""
++            + " group by \"eventid\", floor(\"ts\" to minute)",
++        "select \"eventid\", floor(\"ts\" to minute), count(*) "
++            + "from \"events\""
++            + " where \"ts\" >= TIMESTAMP'2018-01-01 00:02:00' "
++            + "AND \"ts\" < TIMESTAMP'2018-01-01 00:05:00'"
++            + "group by \"eventid\", floor(\"ts\" to minute)")
++        .checkingThatResultContains("EnumerableCalc(expr#0..2=[{inputs}], "
++            + "expr#3=[Sarg[[2018-01-01 00:02:00..2018-01-01 00:05:00)]], expr#4=[SEARCH($t1, $t3)"
++            + "], proj#0..2=[{exprs}], $condition=[$t4])\n"
++            + "  EnumerableTableScan(table=[[hr, MV0]])")
++        .withMetadataProvider(
++            ChainedRelMetadataProvider.of(
++                ImmutableList.of(TestMetadataHandlers.TestRelMdRowCount.SOURCE,
++                    TestMetadataHandlers.TestRelMdSelectivity.SOURCE,
++                    DefaultRelMetadataProvider.INSTANCE))
++        )
++        .ok();
++  }
++
++  @Test void testNonAlignedRangePredicateUsesBothAggregateViewAndTable() {
++    // if range predicate doesn't align on the rollup column boundary verify that a union on both
++    // the table and view is used
++    sql("select \"eventid\", floor(\"ts\" to minute), count(*) "
++            + "from \"events\""
++            + " group by \"eventid\", floor(\"ts\" to minute)",
++        "select \"eventid\", floor(\"ts\" to minute), count(*) "
++            + "from \"events\""
++            + " where \"ts\" > TIMESTAMP'2018-01-01 00:02:30.123' "
++            + "AND \"ts\" <= TIMESTAMP'2018-01-01 00:05:30.456'"
++            + "group by \"eventid\", floor(\"ts\" to minute)")
++        .checkingThatResultContains("EnumerableAggregate(group=[{0, 1}], EXPR$2=[$SUM0($2)])\n"
++            + "  EnumerableUnion(all=[true])\n"
++            + "    EnumerableAggregate(group=[{0, 1}], EXPR$2=[COUNT()])\n"
++            + "      EnumerableCalc(expr#0..1=[{inputs}], expr#2=[FLAG(MINUTE)], expr#3=[FLOOR($t1,"
++            + " $t2)], expr#4=[Sarg[(2018-01-01 00:02:30.123:TIMESTAMP(3)..2018-01-01 "
++            + "00:03:00:TIMESTAMP(3)), [2018-01-01 00:05:00:TIMESTAMP(3)..2018-01-01 00:05:30"
++            + ".456:TIMESTAMP(3)]]:TIMESTAMP(3)], expr#5=[SEARCH($t1, $t4)], eventid=[$t0], "
++            + "$f1=[$t3], $condition=[$t5])\n"
++            + "        EnumerableTableScan(table=[[hr, events]])\n"
++            + "    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[Sarg[[2018-01-01 00:03:00."
++            + ".2018-01-01 00:05:00)]], expr#4=[SEARCH($t1, $t3)], proj#0..2=[{exprs}], "
++            + "$condition=[$t4])\n"
++            + "      EnumerableTableScan(table=[[hr, MV0]])")
++        .withMetadataProvider(
++            ChainedRelMetadataProvider.of(
++                ImmutableList.of(TestMetadataHandlers.TestRelMdRowCount.SOURCE,
++                    TestMetadataHandlers.TestRelMdSelectivity.SOURCE,
++                    DefaultRelMetadataProvider.INSTANCE))
++        )
++        .ok();
++  }
++
++  @Test void testMultipleAggregateViews() {
++    // define two views one that rolls up to the hour and another that rolls up to the minute
++    String mv_hour = "select \"eventid\", floor(\"ts\" to hour), "
++        + "count(*)\n"
++        + "from \"events\""
++        + " group by \"eventid\", floor(\"ts\" to hour)";
++    String mv_minute = "select \"eventid\", floor(\"ts\" to minute), "
++        + "count(*)\n"
++        + "from \"events\""
++        + " group by \"eventid\", floor(\"ts\" to minute)";
++    List<Pair<String, String>> mvs = Lists.newArrayList(
++        Pair.of(mv_hour, "mv_hour"), Pair.of(mv_minute, "mv_minute"));
++
++    // for a query with a time range that begins and ends on the second boundary the minute view is
++    // chosen as this minimizes the time range that the table is queried for
++    fixture("select floor(\"ts\" to hour), count(*)\n"
++        + "from \"events\" where \"ts\" >= TIMESTAMP'2018-01-01 00:30:30' "
++        + "AND \"ts\" < TIMESTAMP'2018-01-01 02:30:30'"
++        + "group by floor(\"ts\" to hour)")
++        .withMaterializations(mvs)
++        .checkingThatResultContains("EnumerableAggregate(group=[{0}], EXPR$1=[$SUM0($1)])\n"
++            + "  EnumerableUnion(all=[true])\n"
++            + "    EnumerableAggregate(group=[{0}], EXPR$1=[COUNT()])\n"
++            + "      EnumerableCalc(expr#0..1=[{inputs}], expr#2=[FLAG(HOUR)], expr#3=[FLOOR($t1, "
++            + "$t2)], expr#4=[Sarg[[2018-01-01 00:30:30..2018-01-01 00:31:00), [2018-01-01 02:30:00"
++            + "..2018-01-01 02:30:30)]], expr#5=[SEARCH($t1, $t4)], $f0=[$t3], $condition=[$t5])\n"
++            + "        EnumerableTableScan(table=[[hr, events]])\n"
++            + "    EnumerableAggregate(group=[{1}], EXPR$1=[$SUM0($0)])\n"
++            + "      EnumerableCalc(expr#0..2=[{inputs}], expr#3=[FLAG(HOUR)], expr#4=[FLOOR($t1, "
++            + "$t3)], expr#5=[Sarg[[2018-01-01 00:31:00..2018-01-01 02:30:00)]], expr#6=[SEARCH"
++            + "($t1, $t5)], EXPR$2=[$t2], $f3=[$t4], $condition=[$t6])\n"
++            + "        EnumerableTableScan(table=[[hr, mv_minute]])")
++        .withMetadataProvider(
++            ChainedRelMetadataProvider.of(
++                ImmutableList.of(TestMetadataHandlers.TestRelMdRowCount.SOURCE,
++                    TestMetadataHandlers.TestRelMdSelectivity.SOURCE,
++                    DefaultRelMetadataProvider.INSTANCE))
++        )
++        .ok();
++
++    // for a query with a time range that begins and ends on the hour boundary the hour view is
++    // chosen because it has less rows than the minute materialized view
++    fixture("select floor(\"ts\" to hour), count(*)\n"
++        + "from \"events\" where \"ts\" >= TIMESTAMP'2018-01-01 00:00:00' "
++        + "AND \"ts\" < TIMESTAMP'2018-01-01 02:00:00'"
++        + "group by floor(\"ts\" to hour)")
++        .withMaterializations(mvs)
++        .checkingThatResultContains("EnumerableAggregate(group=[{1}], EXPR$1=[$SUM0($2)])\n"
++            + "  EnumerableCalc(expr#0..2=[{inputs}], expr#3=[Sarg[[2018-01-01 00:00:00..2018-01-01"
++            + " 02:00:00)]], expr#4=[SEARCH($t1, $t3)], proj#0..2=[{exprs}], $condition=[$t4])\n"
++            + "    EnumerableTableScan(table=[[hr, mv_hour]])")
++        .withMetadataProvider(
++            ChainedRelMetadataProvider.of(
++                ImmutableList.of(TestMetadataHandlers.TestRelMdRowCount.SOURCE,
++                    TestMetadataHandlers.TestRelMdSelectivity.SOURCE,
++                    DefaultRelMetadataProvider.INSTANCE))
++        )
++        .ok();
++  }
++
++  @Test void testAggregateViewWithPredicate() {
++    // if the view already contains a predicate validate that an implicit predicate is not added
++    sql("select \"eventid\", floor(\"ts\" to minute), count(*) "
++            + "from \"events\""
++            + " where \"ts\" >= TIMESTAMP'2018-01-01 00:01:00' "
++            + "AND \"ts\" < TIMESTAMP'2018-01-01 00:02:00'"
++            + " group by \"eventid\", floor(\"ts\" to minute)",
++        "select \"eventid\", floor(\"ts\" to minute), count(*) \n"
++            + "from \"events\""
++            + " where \"ts\" >= TIMESTAMP'2018-01-01 00:02:00' "
++            + "AND \"ts\" < TIMESTAMP'2018-01-01 00:05:00'"
++            + "group by \"eventid\", floor(\"ts\" to minute)")
++        .checkingThatResultContains("EnumerableAggregate(group=[{0, 1}], EXPR$2=[COUNT()])\n"
++            + "  EnumerableCalc(expr#0..1=[{inputs}], expr#2=[FLAG(MINUTE)], expr#3=[FLOOR($t1, "
++            + "$t2)], expr#4=[Sarg[[2018-01-01 00:02:00..2018-01-01 00:05:00)]], expr#5=[SEARCH"
++            + "($t1, $t4)], eventid=[$t0], $f1=[$t3], $condition=[$t5])\n"
++            + "    EnumerableTableScan(table=[[hr, events]])")
++        .withMetadataProvider(
++            ChainedRelMetadataProvider.of(
++                ImmutableList.of(TestMetadataHandlers.TestRelMdRowCount.SOURCE,
++                    TestMetadataHandlers.TestRelMdSelectivity.SOURCE,
++                    DefaultRelMetadataProvider.INSTANCE))
++        )
++        .ok();
++  }
++
++  @Test void testJoinViewWithoutPredicate() {
++    // validate that a predicate is not added to the view since it contains a join and
++    // that the query does not use the view
++    sql("SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)",
++        "SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "WHERE \"inceptionDate\" >= TIMESTAMP'2020-01-01' "
++            + "AND \"inceptionDate\" < TIMESTAMP'2022-01-01'"
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)")
++        .checkingThatResultContains("EnumerableAggregate(group=[{0, 1}], num_emps=[COUNT()])\n"
++            + "  EnumerableCalc(expr#0..2=[{inputs}], expr#3=[FLAG(YEAR)], expr#4=[FLOOR($t0, $t3)"
++            + "], deptno=[$t2], $f1=[$t4])\n"
++            + "    EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], expr#5=[Sarg[[2020-01-01 00:00:00."
++            + ".2022-01-01 00:00:00)]], expr#6=[SEARCH($t0, $t5)], proj#0..1=[{exprs}], "
++            + "$condition=[$t6])\n"
++            + "        EnumerableTableScan(table=[[hr, depts2]])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], deptno=[$t1])\n"
++            + "        EnumerableTableScan(table=[[hr, emps]])\n")
++        .ok();
++  }
++
++  @Test void testJoinViewWithPredicateSameAsQueryPredicate() {
++    // validate that if a view with a join has a predicate that matches the query predicate it will
++    // be used
++    sql("SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "WHERE \"inceptionDate\" >= TIMESTAMP'2020-01-01' "
++            + "AND \"inceptionDate\" < TIMESTAMP'2022-01-01'"
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)",
++        "SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "WHERE \"inceptionDate\" >= TIMESTAMP'2020-01-01' "
++            + "AND \"inceptionDate\" < TIMESTAMP'2022-01-01'"
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)")
++        .checkingThatResultContains("EnumerableTableScan(table=[[hr, MV0]])\n")
++        .ok();
++  }
++
++  @Test void testJoinViewWithPredicateDifferentThanQueryPredicate() {
++    // validate that if a view with a join has a predicate that does not matches the query predicate
++    // it will not be used
++    sql("SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "WHERE \"inceptionDate\" >= TIMESTAMP'2020-01-01' "
++            + "AND \"inceptionDate\" < TIMESTAMP'2021-01-01'"
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)",
++        "SELECT e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR) AS by_year, "
++            + "COUNT(*) AS \"num_emps\" "
++            + "FROM \"emps\" as e "
++            + "JOIN \"depts2\" as d ON e.\"deptno\"=d.\"deptno\" "
++            + "WHERE \"inceptionDate\" >= TIMESTAMP'2019-01-01' "
++            + "AND \"inceptionDate\" < TIMESTAMP'2022-01-01'"
++            + "GROUP BY e.\"deptno\", FLOOR(\"inceptionDate\" TO YEAR)")
++        .checkingThatResultContains("EnumerableAggregate(group=[{0, 1}], num_emps=[COUNT()])\n"
++            + "  EnumerableCalc(expr#0..2=[{inputs}], expr#3=[FLAG(YEAR)], expr#4=[FLOOR($t0, $t3)"
++            + "], deptno=[$t2], $f1=[$t4])\n"
++            + "    EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], expr#5=[Sarg[[2019-01-01 00:00:00."
++            + ".2022-01-01 00:00:00)]], expr#6=[SEARCH($t0, $t5)], proj#0..1=[{exprs}], "
++            + "$condition=[$t6])\n"
++            + "        EnumerableTableScan(table=[[hr, depts2]])\n"
++            + "      EnumerableCalc(expr#0..4=[{inputs}], deptno=[$t1])\n"
++            + "        EnumerableTableScan(table=[[hr, emps]])")
++        .ok();
++  }
++
+   @Test void testAggregateMaterializationAggregateFuncs18() {
+     sql("select \"empid\", \"deptno\", count(*) + 1 as c, sum(\"empid\") as s\n"
+             + "from \"emps\" group by \"empid\", \"deptno\"",
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializedViewTester.java b/core/src/test/java/org/apache/calcite/test/MaterializedViewTester.java
+index 47a8af6df..575d25fcf 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializedViewTester.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializedViewTester.java
+@@ -109,6 +109,9 @@ public abstract class MaterializedViewTester {
+   private TestConfig build(MaterializedViewFixture f) {
+     return Frameworks.withPlanner((cluster, relOptSchema, rootSchema) -> {
+       cluster.getPlanner().setExecutor(new RexExecutorImpl(DataContexts.EMPTY));
++      if (f.relMetadataProvider != null) {
++        cluster.setMetadataProvider(f.relMetadataProvider);
++      }
+       try {
+         final SchemaPlus defaultSchema;
+         if (f.schemaSpec == null) {
+diff --git a/core/src/test/java/org/apache/calcite/test/TestMetadataHandlers.java b/core/src/test/java/org/apache/calcite/test/TestMetadataHandlers.java
+new file mode 100644
+index 000000000..714c57538
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/TestMetadataHandlers.java
+@@ -0,0 +1,115 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.apache.calcite.avatica.util.DateTimeUtils;
++import org.apache.calcite.plan.RelOptPredicateList;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.core.TableScan;
++import org.apache.calcite.rel.metadata.BuiltInMetadata;
++import org.apache.calcite.rel.metadata.ReflectiveRelMetadataProvider;
++import org.apache.calcite.rel.metadata.RelMdRowCount;
++import org.apache.calcite.rel.metadata.RelMdSelectivity;
++import org.apache.calcite.rel.metadata.RelMdUtil;
++import org.apache.calcite.rel.metadata.RelMetadataProvider;
++import org.apache.calcite.rel.metadata.RelMetadataQuery;
++import org.apache.calcite.rex.RexCall;
++import org.apache.calcite.rex.RexExecutor;
++import org.apache.calcite.rex.RexLiteral;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.rex.RexSimplify;
++import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.util.Sarg;
++import org.apache.calcite.util.TimestampString;
++import org.apache.calcite.util.Util;
++
++import com.google.common.collect.Range;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++
++/**
++ * Metadata handlers that are used in {@link MaterializedViewRelOptRulesTest}.
++ */
++public class TestMetadataHandlers {
++  /**
++   * Modify the rowCount of the materialized view to be lower than the base table.
++   */
++  public static class TestRelMdRowCount extends RelMdRowCount {
++    public static final RelMetadataProvider SOURCE =
++        ReflectiveRelMetadataProvider.reflectiveSource(
++            new TestRelMdRowCount(), BuiltInMetadata.RowCount.Handler.class);
++
++    public Double getRowCount(TableScan rel, RelMetadataQuery mq) {
++      if (rel.getTable().getQualifiedName().toString().equalsIgnoreCase("[hr, mv_hour]")) {
++        // rollup to 24 buckets
++        return 24d;
++      } else if (rel.getTable().getQualifiedName().toString().equalsIgnoreCase("[hr, mv_minute]")) {
++        // rollup to 24*60 buckets
++        return 1440d;
++      } else if (rel.getTable().getQualifiedName().toString().equalsIgnoreCase("[hr, events]")) {
++        // table has one million rows
++        return 1000000d;
++      } else {
++        return 1000d;
++      }
++    }
++  }
++
++  /**
++   * Modify the selectivity of SArg to be more selective for a smaller range.
++   */
++  @SuppressWarnings("BetaApi")
++  public static class TestRelMdSelectivity extends RelMdSelectivity {
++
++    public static final RelMetadataProvider SOURCE =
++        ReflectiveRelMetadataProvider.reflectiveSource(
++            new TestRelMdSelectivity(), BuiltInMetadata.Selectivity.Handler.class);
++
++    public Double getSelectivity(RelNode rel, RelMetadataQuery mq,
++        @Nullable RexNode predicate) {
++      if (predicate == null) {
++        return RelMdUtil.guessSelectivity(predicate);
++      }
++      final RexExecutor executor =
++          Util.first(rel.getCluster().getPlanner().getExecutor(), RexUtil.EXECUTOR);
++      final RexSimplify rexSimplify = new RexSimplify(rel.getCluster().getRexBuilder(),
++          RelOptPredicateList.EMPTY, executor);
++      RexNode e = rexSimplify.simplify(predicate);
++      if (e.getKind() == SqlKind.SEARCH) {
++        RexCall call = (RexCall) e;
++        Sarg sarg = ((RexLiteral) call.getOperands().get(1)).getValueAs(Sarg.class);
++        double selectivity = 0.d;
++        for (Object o : sarg.rangeSet.asRanges()) {
++          Range r = (Range) o;
++          if (!r.hasLowerBound() || !r.hasUpperBound()
++              || !(r.lowerEndpoint() instanceof TimestampString)
++              || !(r.lowerEndpoint() instanceof TimestampString)) {
++            // ignore predicates where the type isn't a timestamp
++            return RelMdUtil.guessSelectivity(predicate);
++          }
++          long lowerBound = ((TimestampString) r.lowerEndpoint()).getMillisSinceEpoch();
++          long upperBound = ((TimestampString) r.upperEndpoint()).getMillisSinceEpoch();
++          // only used for a range less than one day
++          selectivity += (upperBound - lowerBound) / ((double) DateTimeUtils.MILLIS_PER_DAY);
++        }
++        return selectivity;
++      }
++      return RelMdUtil.guessSelectivity(predicate);
++    }
++  }
++}
+diff --git a/testkit/src/main/java/org/apache/calcite/test/schemata/hr/DepartmentPlus.java b/testkit/src/main/java/org/apache/calcite/test/schemata/hr/DepartmentPlus.java
+index f4120c2ae..286c614c6 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/schemata/hr/DepartmentPlus.java
++++ b/testkit/src/main/java/org/apache/calcite/test/schemata/hr/DepartmentPlus.java
+@@ -30,4 +30,10 @@ public class DepartmentPlus extends Department {
+     super(deptno, name, employees, location);
+     this.inceptionDate = inceptionDate;
+   }
++
++  public DepartmentPlus(Timestamp inceptionDate, int deptno, String name,
++      List<Employee> employees, Location location) {
++    super(deptno, name, employees, location);
++    this.inceptionDate = inceptionDate;
++  }
+ }

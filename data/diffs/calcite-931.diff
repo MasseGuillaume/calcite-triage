@@ -1,0 +1,855 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 95123124b..057634dea 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -323,7 +323,8 @@ public class SqlToRelConverter {
+     this.exprConverter = new SqlNodeToRexConverterImpl(convertletTable);
+     this.explainParamCount = 0;
+     this.config = new ConfigBuilder().withConfig(config).build();
+-    this.relBuilder = config.getRelBuilderFactory().create(cluster, null);
++    this.relBuilder = config.getRelBuilderFactory().create(cluster, null,
++        this::shouldMergeProject);
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -616,6 +617,11 @@ public class SqlToRelConverter {
+     throw new AssertionError();
+   }
+ 
++  // Don't merge projects which are leaves, they are needed in a rel tree to proper map rex
++  private Boolean shouldMergeProject(RelBuilder relBuilder) {
++    return !leaves.contains(relBuilder.peek());
++  }
++
+   /**
+    * Converts a SELECT statement's parse tree into a relational expression.
+    */
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 9b7a6e9bd..21d24578b 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -106,6 +106,7 @@ import java.util.Objects;
+ import java.util.Set;
+ import java.util.SortedSet;
+ import java.util.TreeSet;
++import java.util.function.Function;
+ import java.util.stream.Collectors;
+ import javax.annotation.Nonnull;
+ 
+@@ -128,6 +129,9 @@ import static org.apache.calcite.util.Static.RESOURCE;
+  * <p>It is not thread-safe.
+  */
+ public class RelBuilder {
++
++  public static final Function<RelBuilder, Boolean> DEFAULT_PROJECT_MERGE_STRATEGY = rb -> true;
++
+   protected final RelOptCluster cluster;
+   protected final RelOptSchema relOptSchema;
+   private final RelFactories.FilterFactory filterFactory;
+@@ -146,9 +150,15 @@ public class RelBuilder {
+   private final Deque<Frame> stack = new ArrayDeque<>();
+   private final boolean simplify;
+   private final RexSimplify simplifier;
++  private final Function<RelBuilder, Boolean> mergeProjectStrategy;
++
++  protected RelBuilder(Context context, RelOptCluster cluster, RelOptSchema relOptSchema) {
++    this(context, cluster, relOptSchema, DEFAULT_PROJECT_MERGE_STRATEGY);
++  }
+ 
+   protected RelBuilder(Context context, RelOptCluster cluster,
+-      RelOptSchema relOptSchema) {
++      RelOptSchema relOptSchema, Function<RelBuilder, Boolean> mergeProjectStrategy) {
++    this.mergeProjectStrategy = mergeProjectStrategy;
+     this.cluster = cluster;
+     this.relOptSchema = relOptSchema;
+     if (context == null) {
+@@ -215,7 +225,8 @@ public class RelBuilder {
+             return null;
+           }
+         });
+-    return new RelBuilder(config.getContext(), clusters[0], relOptSchemas[0]);
++    return new RelBuilder(config.getContext(), clusters[0], relOptSchemas[0],
++        DEFAULT_PROJECT_MERGE_STRATEGY);
+   }
+ 
+   /** Converts this RelBuilder to a string.
+@@ -239,7 +250,8 @@ public class RelBuilder {
+   /** Creates a {@link RelBuilderFactory}, a partially-created RelBuilder.
+    * Just add a {@link RelOptCluster} and a {@link RelOptSchema} */
+   public static RelBuilderFactory proto(final Context context) {
+-    return (cluster, schema) -> new RelBuilder(context, cluster, schema);
++    return (cluster, schema, projecMergeStrategy) -> new RelBuilder(context, cluster, schema,
++        projecMergeStrategy);
+   }
+ 
+   /** Creates a {@link RelBuilderFactory} that uses a given set of factories. */
+@@ -1263,7 +1275,7 @@ public class RelBuilder {
+    * sub-classes may disable merge by overriding to return {@code false}. */
+   @Experimental
+   protected boolean shouldMergeProject() {
+-    return true;
++    return mergeProjectStrategy.apply(this);
+   }
+ 
+   /** Creates a {@link Project} of the given
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilderFactory.java b/core/src/main/java/org/apache/calcite/tools/RelBuilderFactory.java
+index 2aefca633..72b34967a 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilderFactory.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilderFactory.java
+@@ -21,6 +21,8 @@ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptSchema;
+ import org.apache.calcite.rel.core.RelFactories;
+ 
++import java.util.function.Function;
++
+ /** A partially-created RelBuilder.
+  *
+  * <p>Add a cluster, and optionally a schema,
+@@ -35,7 +37,12 @@ import org.apache.calcite.rel.core.RelFactories;
+  */
+ public interface RelBuilderFactory {
+   /** Creates a RelBuilder. */
+-  RelBuilder create(RelOptCluster cluster, RelOptSchema schema);
++  default RelBuilder create(RelOptCluster cluster, RelOptSchema schema) {
++    return create(cluster, schema, rb -> true);
++  }
++
++  RelBuilder create(RelOptCluster cluster, RelOptSchema schema,
++                    Function<RelBuilder, Boolean> mergeProjectStartegy);
+ }
+ 
+ // End RelBuilderFactory.java
+diff --git a/core/src/test/java/org/apache/calcite/test/MutableRelTest.java b/core/src/test/java/org/apache/calcite/test/MutableRelTest.java
+index a2158f012..7b43996e6 100644
+--- a/core/src/test/java/org/apache/calcite/test/MutableRelTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MutableRelTest.java
+@@ -151,7 +151,10 @@ public class MutableRelTest {
+         + "  select * from emp\n"
+         + "  where emp.deptno = dept.deptno\n"
+         + "  and emp.sal > 100)";
+-    checkConvertMutableRel("Correlate", sql);
++    checkConvertMutableRel("Correlate", sql,
++        false,
++        ImmutableList.of(
++        ProjectMergeRule.INSTANCE));
+   }
+ 
+   @Test public void testConvertUnion() {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 3db0cccd2..eb96ccfeb 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -1786,6 +1786,7 @@ public class RelOptRulesTest extends RelOptTestBase {
+ 
+   @Test public void testReduceConstants2() throws Exception {
+     HepProgram program = new HepProgramBuilder()
++        .addRuleInstance(ProjectMergeRule.INSTANCE)
+         .addRuleInstance(ReduceExpressionsRule.PROJECT_INSTANCE)
+         .addRuleInstance(ReduceExpressionsRule.FILTER_INSTANCE)
+         .addRuleInstance(ReduceExpressionsRule.JOIN_INSTANCE)
+diff --git a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+index 55ba31855..a8cddac01 100644
+--- a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+@@ -27,6 +27,7 @@ import org.apache.calcite.schema.impl.TableFunctionImpl;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.util.Smalls;
+ 
++import org.hsqldb.jdbcDriver;
+ import org.junit.Ignore;
+ import org.junit.Test;
+ 
+@@ -38,6 +39,7 @@ import java.sql.SQLException;
+ import java.sql.Statement;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Properties;
+ 
+ import static org.hamcrest.CoreMatchers.containsString;
+ import static org.hamcrest.CoreMatchers.equalTo;
+@@ -126,7 +128,9 @@ public class TableFunctionTest {
+     assertThat(CalciteAssert.toString(resultSet), is(result));
+   }
+ 
+-  /** As {@link #testScannableTableFunction()} but with named parameters. */
++  /**
++   * As {@link #testScannableTableFunction()} but with named parameters.
++   */
+   @Test public void testScannableTableFunctionWithNamedParameters()
+       throws SQLException, ClassNotFoundException {
+     Connection connection = DriverManager.getConnection("jdbc:calcite:");
+@@ -159,7 +163,9 @@ public class TableFunctionTest {
+     connection.close();
+   }
+ 
+-  /** As {@link #testScannableTableFunction()} but with named parameters. */
++  /**
++   * As {@link #testScannableTableFunction()} but with named parameters.
++   */
+   @Test public void testMultipleScannableTableFunctionWithNamedParameters()
+       throws SQLException, ClassNotFoundException {
+     try (Connection connection = DriverManager.getConnection("jdbc:calcite:");
+@@ -414,7 +420,7 @@ public class TableFunctionTest {
+     final String q2 = "select *\n"
+         + "from (values 2, 5) as t (c)\n"
+         + "cross apply table(\"s\".\"fibonacci2\"(t.c))";
+-    for (String q : new String[] {q1, q2}) {
++    for (String q : new String[]{q1, q2}) {
+       with()
+           .with(CalciteConnectionProperty.CONFORMANCE,
+               SqlConformanceEnum.LENIENT)
+@@ -430,9 +436,11 @@ public class TableFunctionTest {
+     }
+   }
+ 
+-  /** Test case for
++  /**
++   * Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2382">[CALCITE-2382]
+-   * Sub-query lateral joined to table function</a>. */
++   * Sub-query lateral joined to table function</a>.
++   */
+   @Test public void testInlineViewLateralTableFunction() throws SQLException {
+     try (Connection connection = DriverManager.getConnection("jdbc:calcite:")) {
+       CalciteConnection calciteConnection =
+@@ -457,6 +465,88 @@ public class TableFunctionTest {
+       assertThat(CalciteAssert.toString(resultSet), equalTo(expected));
+     }
+   }
++
++
++  /**
++   * Tests a join of table function and some other table
++   */
++  @Test public void testTableFunctionJoinWithOtherTable()
++      throws SQLException, ClassNotFoundException {
++    Connection connection = DriverManager.getConnection("jdbc:calcite:");
++    CalciteConnection calciteConnection =
++        connection.unwrap(CalciteConnection.class);
++    SchemaPlus rootSchema = calciteConnection.getRootSchema();
++    SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
++    final TableFunction table = TableFunctionImpl.create(Smalls.MAZE_METHOD);
++    schema.add("Maze", table);
++    final String sql = "select *\n"
++        + "from table(\"s\".\"Maze\"(5, 3, 1)) mz \n"
++        + "join (values ('abcde'), ('xyz')) as tmptbl(somestr) on tmptbl.somestr = mz.s ";
++    ResultSet resultSet = connection.createStatement().executeQuery(sql);
++    final String result = "S=abcde; SOMESTR=abcde\n";
++    assertThat(CalciteAssert.toString(resultSet), is(result));
++  }
++
++  /**
++   * Tests a join of table function and some jdbc table
++   */
++  @Test public void testTableFunctionJoinWithJdbcTable()
++      throws SQLException {
++    String hsqldbMemUrl = "jdbc:hsqldb:mem:.";
++    try (Connection baseConnection = DriverManager.getConnection(hsqldbMemUrl);
++         Statement baseStmt = baseConnection.createStatement()) {
++      baseStmt.execute("CREATE TABLE BASEJDBC (\n"
++          + "S VARCHAR(10),\n"
++          + "VALS DOUBLE)");
++      baseStmt.execute("INSERT INTO BASEJDBC VALUES ('abcde', 1.0)");
++      baseStmt.execute("INSERT INTO BASEJDBC VALUES ('xyz', null)");
++
++      baseStmt.close();
++      baseConnection.commit();
++
++      Properties info = new Properties();
++      final String model = "inline:"
++          + "{\n"
++          + "  version: '1.0',\n"
++          + "  defaultSchema: 'BASEJDBC',\n"
++          + "  schemas: [\n"
++          + "     {\n"
++          + "       type: 'jdbc',\n"
++          + "       name: 'BASEJDBC',\n"
++          + "       jdbcDriver: '" + jdbcDriver.class.getName() + "',\n"
++          + "       jdbcUrl: '" + hsqldbMemUrl + "',\n"
++          + "       jdbcCatalog: null,\n"
++          + "       jdbcSchema: null\n"
++          + "     },\n"
++          + "    {\n"
++          + "      type: 'custom',\n"
++          + "      name: 'C', \n"
++          + "      factory: 'org.apache.calcite.schema.impl.AbstractSchema$Factory',\n"
++          + "      tables: [\n"
++          + "        {\n"
++          + "          name: 'CTMTBL',\n"
++          + "          type: 'view',\n"
++          + "          sql: 'SELECT S, VALS from BASEJDBC.BASEJDBC'\n"
++          + "        }\n"
++          + "      ]\n"
++          + "    }\n"
++          + "  ]\n"
++          + "}";
++      info.put("model", model);
++
++      CalciteConnection calciteConnection =
++          DriverManager.getConnection("jdbc:calcite:", info).unwrap(CalciteConnection.class);
++      SchemaPlus rootSchema = calciteConnection.getRootSchema();
++      SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
++      final TableFunction table = TableFunctionImpl.create(Smalls.MAZE_METHOD);
++      schema.add("Maze", table);
++      final String sql = "select *\n"
++          + "from table(\"s\".\"Maze\"(5, 3, 1)) mz \n"
++          + "join \"C\".\"CTMTBL\" tmptbl on tmptbl.s = mz.s ";
++      ResultSet resultSet = calciteConnection.createStatement().executeQuery(sql);
++    }
++  }
++
+ }
+ 
+ // End TableFunctionTest.java
+diff --git a/core/src/test/resources/org/apache/calcite/test/HepPlannerTest.xml b/core/src/test/resources/org/apache/calcite/test/HepPlannerTest.xml
+index 1e5676854..217eb368c 100644
+--- a/core/src/test/resources/org/apache/calcite/test/HepPlannerTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/HepPlannerTest.xml
+@@ -167,8 +167,9 @@ LogicalIntersect(all=[false])
+     </Resource>
+     <Resource name="planBefore">
+       <![CDATA[
+-LogicalProject(EXPR$0=[UPPER(LOWER($1))])
+-  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++LogicalProject(EXPR$0=[UPPER($0)])
++  LogicalProject(ENAME=[LOWER($1)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+     <Resource name="planAfter">
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index ba38082ab..bcfdb804a 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -1945,14 +1945,18 @@ LogicalMinus(all=[false])
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-LogicalProject(EXPR$0=[+(+($0, $1), $0)])
+-  LogicalFilter(condition=[>(+($0, $1), 50)])
+-    LogicalValues(tuples=[[{ 10, 1 }, { 30, 3 }]])
++LogicalProject(EXPR$0=[+($0, $1)])
++  LogicalProject(Z=[+($0, $1)], X=[$0])
++    LogicalProject(X=[$0], Y=[$1])
++      LogicalFilter(condition=[>(+($0, $1), 50)])
++        LogicalValues(tuples=[[{ 10, 1 }, { 30, 3 }]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+             <![CDATA[
+-LogicalValues(tuples=[[]])
++LogicalProject(EXPR$0=[+($0, $1)])
++  LogicalProject(Z=[+($0, $1)], X=[$0])
++    LogicalValues(tuples=[[]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -1965,9 +1969,11 @@ LogicalValues(tuples=[[]])
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-LogicalProject(EXPR$0=[+(+($0, $1), $0)])
+-  LogicalFilter(condition=[>(+($0, $1), 50)])
+-    LogicalValues(tuples=[[{ 10, 1 }, { 30, 3 }]])
++LogicalProject(EXPR$0=[+($0, $1)])
++  LogicalProject(Z=[+($0, $1)], X=[$0])
++    LogicalProject(X=[$0], Y=[$1])
++      LogicalFilter(condition=[>(+($0, $1), 50)])
++        LogicalValues(tuples=[[{ 10, 1 }, { 30, 3 }]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -2194,8 +2200,9 @@ LogicalCalc(expr#0=[{inputs}], expr#1=['TABLE        '], expr#2=['t'], U=[$t1],
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-LogicalProject(EXPR$0=[IS TRUE(null)])
+-  LogicalValues(tuples=[[{ 0 }]])
++LogicalProject(EXPR$0=[IS TRUE(=($1, $0))])
++  LogicalProject(EXPR$0=[2], EXPR$1=[null])
++    LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -2537,9 +2544,10 @@ LogicalProject(EMPNO=[$0])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
+-            LogicalProject(TWICEDEPTNO=[*($0, 2)])
+-              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(TWICEDEPTNO=[$0])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalProject(TWICEDEPTNO=[*($0, 2)])
++                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -2550,9 +2558,10 @@ LogicalProject(EMPNO=[$0])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalProject(TWICEDEPTNO=[*($0, 2)])
+-            LogicalFilter(condition=[=($cor0.DEPTNO, *($0, 2))])
+-              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(TWICEDEPTNO=[$0])
++            LogicalProject(TWICEDEPTNO=[*($0, 2)])
++              LogicalFilter(condition=[=($cor0.DEPTNO, *($0, 2))])
++                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -2575,9 +2584,10 @@ LogicalProject(EMPNO=[$0])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
+-            LogicalProject(TWICEDEPTNO=[*($0, 2)])
+-              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(TWICEDEPTNO=[$0])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalProject(TWICEDEPTNO=[*($0, 2)])
++                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -3865,8 +3875,9 @@ LogicalAggregate(group=[{0, 1, 2}], groups=[[{0, 1, 2}, {0, 1}, {0}, {}]])
+             <![CDATA[
+ LogicalProject(DEPTNO=[$0], EXPR$1=[$2])
+   LogicalAggregate(group=[{0, 1}], EXPR$1=[MAX($2)])
+-    LogicalProject(DEPTNO=[$7], FOUR=[4], MGR=[$3])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$7], FOUR=[$9], MGR=[$3])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3887,8 +3898,9 @@ LogicalAggregate(group=[{0}], EXPR$1=[MAX($2)])
+             <![CDATA[
+ LogicalProject(DEPTNO=[$0], EXPR$1=[$2])
+   LogicalAggregate(group=[{0, 1}], EXPR$1=[MAX($2)])
+-    LogicalProject(DEPTNO=[$7], FOUR=[4], ENAME=[$1])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$7], FOUR=[$9], ENAME=[$1])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3909,8 +3921,9 @@ LogicalAggregate(group=[{0}], EXPR$1=[MAX($2)])
+             <![CDATA[
+ LogicalProject(DEPTNO=[$0], EXPR$1=[$4])
+   LogicalAggregate(group=[{0, 1, 2, 3}], EXPR$1=[MAX($4)])
+-    LogicalProject(DEPTNO=[$7], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)], MGR=[$3])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(DEPTNO=[$7], FOUR=[$9], TWO_PLUS_THREE=[$10], DEPTNO42=[$11], MGR=[$3])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3932,8 +3945,9 @@ LogicalProject(DEPTNO=[$0], EXPR$1=[$2])
+             <![CDATA[
+ LogicalProject(DEPTNO=[$1], EXPR$1=[$2])
+   LogicalAggregate(group=[{0, 1}], EXPR$1=[MAX($2)])
+-    LogicalProject(FOUR=[4], DEPTNO=[$7], MGR=[$3])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(FOUR=[$9], DEPTNO=[$7], MGR=[$3])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3955,7 +3969,8 @@ LogicalAggregate(group=[{1}], EXPR$1=[MAX($2)])
+ LogicalProject(DEPTNO=[$1], EXPR$1=[$2])
+   LogicalAggregate(group=[{0, 1}], EXPR$1=[MAX($2)])
+     LogicalProject($f0=[+(42, 24)], DEPTNO=[$7], MGR=[$3])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3976,7 +3991,8 @@ LogicalAggregate(group=[{1}], EXPR$1=[MAX($2)])
+             <![CDATA[
+ LogicalAggregate(group=[{0, 1}], EXPR$2=[MAX($2)])
+   LogicalProject(EXPR$0=[4], EXPR$1=[+(2, 3)], MGR=[$3])
+-    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], DEPTNO42=[+($7, 42)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -3997,8 +4013,9 @@ LogicalProject(EXPR$0=[$0], EXPR$1=[+(2, 3)], EXPR$2=[$1])
+         <Resource name="planBefore">
+             <![CDATA[
+ LogicalAggregate(group=[{0, 1}], EXPR$2=[MAX($2)])
+-  LogicalProject(EXPR$0=[4], EXPR$1=[+(2, 3)], FIVE=[5])
+-    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(EXPR$0=[4], EXPR$1=[+(2, 3)], FIVE=[$11])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], FIVE=[5], DEPTNO42=[+($7, 42)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -4020,7 +4037,8 @@ LogicalProject(EXPR$0=[$0], EXPR$1=[+(2, 3)], EXPR$2=[$1])
+             <![CDATA[
+ LogicalAggregate(group=[{0, 1}], EXPR$2=[MAX($2)])
+   LogicalProject(EXPR$0=[4], EXPR$1=[+(2, 3)], $f2=[5])
+-    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], FOUR=[4], TWO_PLUS_THREE=[+(2, 3)], FIVE=[5], DEPTNO42=[+($7, 42)])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -5123,8 +5141,9 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[$10], NAME=[$11])
+   LogicalJoin(condition=[AND(=($0, $10), =($9, $12))], joinType=[inner])
+     LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f9=[+($7, $0)])
+-      LogicalFilter(condition=[=($0, 10)])
+-        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++        LogicalFilter(condition=[=($0, 10)])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalProject(DEPTNO=[$0], NAME=[$1], $f2=[+($0, 5)])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+@@ -5134,8 +5153,9 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+ LogicalProject(EMPNO=[10], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], DEPTNO0=[10], NAME=[$11])
+   LogicalJoin(condition=[=($9, 15)], joinType=[inner])
+     LogicalProject(EMPNO=[10], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f9=[+($7, 10)])
+-      LogicalFilter(condition=[=($0, 10)])
+-        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EMPNO=[10], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++        LogicalFilter(condition=[=($0, 10)])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalProject(DEPTNO=[10], NAME=[$1], $f2=[15])
+       LogicalFilter(condition=[=($0, 10)])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+@@ -5209,7 +5229,7 @@ LogicalProject(DEPTNO=[$0])
+   LogicalJoin(condition=[=($0, $2)], joinType=[inner])
+     SemiJoin(condition=[=($0, $2)], joinType=[inner])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-      LogicalProject(DEPTNO=[$7], $f0=[true])
++      LogicalProject(DEPTNO9=[$7], $f0=[true])
+         LogicalFilter(condition=[>($5, 100)])
+           LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalTableScan(table=[[CATALOG, CUSTOMER, ACCOUNT]])
+@@ -5222,7 +5242,7 @@ LogicalProject(DEPTNO=[$0])
+     SemiJoin(condition=[=($0, $1)], joinType=[inner])
+       LogicalProject(DEPTNO=[$0])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-      LogicalProject(DEPTNO=[$1])
++      LogicalProject(DEPTNO9=[$1])
+         LogicalFilter(condition=[>($0, 100)])
+           LogicalProject(SAL=[$5], DEPTNO=[$7])
+             LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+@@ -5264,8 +5284,9 @@ group by x, y]]>
+             <![CDATA[
+ LogicalProject(X=[$0], EXPR$1=[$2], Y=[$1])
+   LogicalAggregate(group=[{0, 1}], EXPR$1=[SUM($2)])
+-    LogicalProject(X=[$7], Y=[$0], Z=[$5])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(X=[$0], Y=[$1], Z=[$2])
++      LogicalProject(X=[$7], Y=[$0], Z=[$5], ZZ=[*($5, 2)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -5288,8 +5309,9 @@ group by rollup(x, y)]]>
+             <![CDATA[
+ LogicalProject(X=[$0], EXPR$1=[$2], Y=[$1])
+   LogicalAggregate(group=[{0, 1}], groups=[[{0, 1}, {0}, {}]], EXPR$1=[SUM($2)])
+-    LogicalProject(X=[$7], Y=[$0], Z=[$5])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(X=[$0], Y=[$1], Z=[$2])
++      LogicalProject(X=[$7], Y=[$0], Z=[$5], ZZ=[*($5, 2)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -5385,16 +5407,18 @@ from (
+         </Resource>
+         <Resource name="planAfter">
+             <![CDATA[
+-LogicalProject($0=[$2], $1=[$3])
++LogicalProject(COL1=[$2], COL2=[$3])
+   LogicalWindow(window#0=[window(partition {1} order by [0] range between UNBOUNDED PRECEDING and CURRENT ROW aggs [SUM($2), SUM($3)])])
+-    LogicalProject(SAL=[$5], DEPTNO=[$7])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalProject(SAL=[$1], DEPTNO=[$2])
++      LogicalProject(EMPNO=[$0], SAL=[$5], DEPTNO=[$7])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-LogicalProject(COL1=[SUM(100) OVER (PARTITION BY $7 ORDER BY $5 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], COL2=[SUM(1000) OVER (PARTITION BY $7 ORDER BY $5 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)])
+-  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++LogicalProject(COL1=[$1], COL2=[$2])
++  LogicalProject(EMPNO=[$0], COL1=[SUM(100) OVER (PARTITION BY $7 ORDER BY $5 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)], COL2=[SUM(1000) OVER (PARTITION BY $7 ORDER BY $5 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -5929,8 +5953,9 @@ group by e.job,d.name]]>
+ LogicalAggregate(group=[{2, 11}])
+   LogicalJoin(condition=[AND(=($2, $11), =($9, $12))], joinType=[inner])
+     LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f9=[+($7, $0)])
+-      LogicalFilter(condition=[=($0, 10)])
+-        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++        LogicalFilter(condition=[=($0, 10)])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalProject(DEPTNO=[$0], NAME=[$1], $f2=[+($0, 5)])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+@@ -5941,8 +5966,9 @@ LogicalAggregate(group=[{0, 2}])
+   LogicalJoin(condition=[AND(=($0, $2), =($1, $3))], joinType=[inner])
+     LogicalAggregate(group=[{2, 9}])
+       LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], $f9=[+($7, $0)])
+-        LogicalFilter(condition=[=($0, 10)])
+-          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++          LogicalFilter(condition=[=($0, 10)])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalAggregate(group=[{1, 2}])
+       LogicalProject(DEPTNO=[$0], NAME=[$1], $f2=[+($0, 5)])
+         LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+@@ -7914,21 +7940,23 @@ from e2]]>
+         </Resource>
+         <Resource name="planBefore">
+             <![CDATA[
+-LogicalProject(EMPNO=[$0], D=[IN(CASE(true, CAST($7):INTEGER, null), {
++LogicalProject(EMPNO=[$0], D=[IN($1, {
+ LogicalProject(DEPTNO=[$1])
+   LogicalFilter(condition=[<($0, 20)])
+     LogicalProject(EMPNO=[$0], DEPTNO=[CASE(true, CAST($7):INTEGER, null)])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ })])
+-  LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(EMPNO=[$0], DEPTNO=[CASE(true, CAST($7):INTEGER, null)])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+             <![CDATA[
+-LogicalProject(EMPNO=[$0], D=[CASE(=($9, 0), false, IS NULL(CASE(true, CAST($7):INTEGER, null)), null, IS NOT NULL($12), true, <($10, $9), null, false)])
+-  LogicalJoin(condition=[=($7, $11)], joinType=[left])
++LogicalProject(EMPNO=[$0], D=[CASE(=($2, 0), false, IS NULL($1), null, IS NOT NULL($5), true, <($3, $2), null, false)])
++  LogicalJoin(condition=[=($1, $4)], joinType=[left])
+     LogicalJoin(condition=[true], joinType=[inner])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EMPNO=[$0], DEPTNO=[CASE(true, CAST($7):INTEGER, null)])
++        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], c=[COUNT()], ck=[COUNT($0)])
+         LogicalProject(DEPTNO=[$1])
+           LogicalFilter(condition=[<($0, 20)])
+@@ -8642,12 +8670,13 @@ LogicalProject(NAME=[$0], ENAME=[$2])
+             <![CDATA[
+ LogicalProject(EMPNO=[$0])
+   LogicalFilter(condition=[IS NOT NULL($9)])
+-    LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{7}])
++    LogicalCorrelate(correlation=[$cor1], joinType=[left], requiredColumns=[{0, 7}])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
+-            LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(EMPNO=[$cor1.EMPNO], DEPTNO=[$0])
++            LogicalFilter(condition=[=($cor1.DEPTNO, $0)])
++              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+         <Resource name="planAfter">
+@@ -8655,15 +8684,16 @@ LogicalProject(EMPNO=[$0])
+ LogicalProject(EMPNO=[$0])
+   LogicalFilter(condition=[IS NOT NULL($1)])
+     LogicalProject(EMPNO=[$0], $f0=[$2])
+-      LogicalCorrelate(correlation=[$cor2], joinType=[left], requiredColumns=[{1}])
++      LogicalCorrelate(correlation=[$cor2], joinType=[left], requiredColumns=[{0, 1}])
+         LogicalProject(EMPNO=[$0], DEPTNO=[$7])
+           LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+         LogicalProject($f0=[$0])
+           LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+             LogicalProject($f0=[true])
+-              LogicalFilter(condition=[=($cor2.DEPTNO, $0)])
+-                LogicalProject(DEPTNO=[$0])
+-                  LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++              LogicalProject(EMPNO=[$cor2.EMPNO], DEPTNO=[$0])
++                LogicalFilter(condition=[=($cor2.DEPTNO, $0)])
++                  LogicalProject(DEPTNO=[$0])
++                    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+         <Resource name="sql">
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 4f5b8d900..2e017214a 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -500,8 +500,9 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
+-            LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(EXPR$0=[1])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+         <Resource name="sql">
+@@ -1723,10 +1724,11 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[<=($0, $cor1.DEPTNO)])
+-            LogicalProject(DEPTNO=[$0], NAME=[$1])
+-              LogicalFilter(condition=[>=($0, $cor1.DEPTNO)])
+-                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(EXPR$0=[1])
++            LogicalFilter(condition=[<=($0, $cor1.DEPTNO)])
++              LogicalProject(DEPTNO=[$0], NAME=[$1])
++                LogicalFilter(condition=[>=($0, $cor1.DEPTNO)])
++                  LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -1823,15 +1825,17 @@ LogicalProject(D2=[$0], D3=[$1])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[AND(=($0, $cor3.D2), IS NOT NULL($1))])
+-            LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
+-              LogicalProject(D1=[+($0, 1)])
+-                LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-              LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+-                LogicalProject($f0=[true])
+-                  LogicalFilter(condition=[AND(=($0, $cor0.D1), =($1, $cor0.D1), =($2, $cor3.D3))])
+-                    LogicalProject(D4=[+($0, 4)], D5=[+($0, 5)], D6=[+($0, 6)])
+-                      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(EXPR$0=[1])
++            LogicalFilter(condition=[AND(=($0, $cor3.D2), IS NOT NULL($1))])
++              LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++                LogicalProject(D1=[+($0, 1)])
++                  LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++                LogicalAggregate(group=[{}], agg#0=[MIN($0)])
++                  LogicalProject($f0=[true])
++                    LogicalProject(EXPR$0=[2])
++                      LogicalFilter(condition=[AND(=($0, $cor0.D1), =($1, $cor0.D1), =($2, $cor3.D3))])
++                        LogicalProject(D4=[+($0, 4)], D5=[+($0, 5)], D6=[+($0, 6)])
++                          LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -3323,7 +3327,7 @@ LogicalTableModify(table=[[SALES, EMPDEFAULTS]], operation=[INSERT], flattened=[
+             <![CDATA[
+ LogicalTableModify(table=[[SALES, EMPDEFAULTS]], operation=[INSERT], flattened=[true])
+   LogicalFilter(condition=[=($7, 20)])
+-    LogicalProject(EMPNO=[44], ENAME=['Fred'], JOB=[null], MGR=[null], HIREDATE=[null], SAL=[999999], COMM=[null], DEPTNO=[20], SLACKER=[null], EXTRA=[null], UPDATED=[?0])
++    LogicalProject(EMPNO=[44], ENAME=['Fred'], JOB=[null], MGR=[null], HIREDATE=[null], SAL=[CAST(999999):INTEGER], COMM=[null], DEPTNO=[CAST(20):INTEGER], SLACKER=[null], EXTRA=[null], UPDATED=[?0])
+       LogicalValues(tuples=[[{ 0 }]])
+ ]]>
+         </Resource>
+@@ -4983,8 +4987,9 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+       LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+         LogicalProject($f0=[true])
+-          LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
+-            LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++          LogicalProject(EXPR$0=[1])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/plus/src/main/java/org/apache/calcite/chinook/CodesFunction.java b/plus/src/main/java/org/apache/calcite/chinook/CodesFunction.java
+index 721bf4287..0efcf9df1 100644
+--- a/plus/src/main/java/org/apache/calcite/chinook/CodesFunction.java
++++ b/plus/src/main/java/org/apache/calcite/chinook/CodesFunction.java
+@@ -54,6 +54,7 @@ public class CodesFunction {
+           return Linq4j.<String[]>emptyEnumerable().asQueryable();
+         }
+         return Linq4j.asEnumerable(new String[][]{
++            new String[]{"ORIGINAL", name},
+             new String[]{"HASHCODE", "" + name.hashCode()},
+             new String[]{"BASE64",
+                 Base64.getEncoder().encodeToString(name.getBytes(StandardCharsets.UTF_8))}
+diff --git a/plus/src/test/resources/sql/cross-join-lateral.iq b/plus/src/test/resources/sql/cross-join-lateral.iq
+index 98928e547..0409d0739 100644
+--- a/plus/src/test/resources/sql/cross-join-lateral.iq
++++ b/plus/src/test/resources/sql/cross-join-lateral.iq
+@@ -23,12 +23,12 @@ CROSS JOIN LATERAL TABLE(AUX.CODES(SC.email)) TF limit 6;
+ +-----------------------+----------+------------------------------+
+ | EMAIL                 | TYPE     | CODEVALUE                    |
+ +-----------------------+----------+------------------------------+
+-| ftremblay@gmail.com   | BASE64   | ZnRyZW1ibGF5QGdtYWlsLmNvbQ== |
+-| ftremblay@gmail.com   | HASHCODE | 1248316799                   |
+ | leonekohler@surfeu.de | BASE64   | bGVvbmVrb2hsZXJAc3VyZmV1LmRl |
+ | leonekohler@surfeu.de | HASHCODE | -1984160245                  |
++| leonekohler@surfeu.de | ORIGINAL | leonekohler@surfeu.de        |
+ | luisg@embraer.com.br  | BASE64   | bHVpc2dAZW1icmFlci5jb20uYnI= |
+ | luisg@embraer.com.br  | HASHCODE | 934160737                    |
++| luisg@embraer.com.br  | ORIGINAL | luisg@embraer.com.br         |
+ +-----------------------+----------+------------------------------+
+ (6 rows)
+ 
+@@ -41,15 +41,29 @@ SELECT * FROM EXAMPLES.CODED_EMAILS;
+ +-----------------------+----------+------------------------------+
+ | EMAIL                 | TYPE     | CODEVALUE                    |
+ +-----------------------+----------+------------------------------+
+-| ftremblay@gmail.com   | BASE64   | ZnRyZW1ibGF5QGdtYWlsLmNvbQ== |
+-| ftremblay@gmail.com   | HASHCODE | 1248316799                   |
+ | leonekohler@surfeu.de | BASE64   | bGVvbmVrb2hsZXJAc3VyZmV1LmRl |
+ | leonekohler@surfeu.de | HASHCODE | -1984160245                  |
++| leonekohler@surfeu.de | ORIGINAL | leonekohler@surfeu.de        |
+ | luisg@embraer.com.br  | BASE64   | bHVpc2dAZW1icmFlci5jb20uYnI= |
+ | luisg@embraer.com.br  | HASHCODE | 934160737                    |
++| luisg@embraer.com.br  | ORIGINAL | luisg@embraer.com.br         |
+ +-----------------------+----------+------------------------------+
+ (6 rows)
+ 
+ !ok
+ 
++# Checks whether simple join between table functions and normal table
++SELECT SC.email EMAIL, TF.TYPE, TF.CODEVALUE
++FROM ENHANCED.SIMPLE_CUSTOMER SC
++JOIN TABLE(AUX.CODES('luisg@embraer.com.br')) TF ON TF.CODEVALUE = SC.EMAIL
++LIMIT 6;
+++----------------------+----------+----------------------+
++| EMAIL                | TYPE     | CODEVALUE            |
+++----------------------+----------+----------------------+
++| luisg@embraer.com.br | ORIGINAL | luisg@embraer.com.br |
+++----------------------+----------+----------------------+
++(1 row)
++
++!ok
++
+ # End cross-join-lateral.iq
+diff --git a/server/src/test/java/org/apache/calcite/test/ServerTest.java b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+index e4e20266e..835c19a91 100644
+--- a/server/src/test/java/org/apache/calcite/test/ServerTest.java
++++ b/server/src/test/java/org/apache/calcite/test/ServerTest.java
+@@ -307,7 +307,7 @@ public class ServerTest {
+       }
+ 
+       final String plan = ""
+-          + "EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[+($t1, $t2)], proj#0..1=[{exprs}], J=[$t3])\n"
++          + "EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[+($t1, $t2)], proj#0..1=[{exprs}], $f2=[$t3])\n"
+           + "  EnumerableTableScan(table=[[T]])\n";
+       try (ResultSet r = s.executeQuery("explain plan for " + sql)) {
+         assertThat(r.next(), is(true));
+diff --git a/server/src/test/resources/sql/table.iq b/server/src/test/resources/sql/table.iq
+index 5388654e8..ed89e0ff4 100755
+--- a/server/src/test/resources/sql/table.iq
++++ b/server/src/test/resources/sql/table.iq
+@@ -129,7 +129,7 @@ select * from t;
+ (2 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..1=[{inputs}], expr#2=[+($t0, $t1)], expr#3=[2], expr#4=[+($t2, $t3)], I=[$t0], J=[$t4], K=[$t1])
++EnumerableCalc(expr#0..1=[{inputs}], expr#2=[+($t0, $t1)], expr#3=[2], expr#4=[+($t2, $t3)], I=[$t0], $f1=[$t4], K=[$t1])
+   EnumerableTableScan(table=[[T]])
+ !plan
+ 

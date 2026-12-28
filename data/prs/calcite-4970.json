@@ -1,0 +1,507 @@
+{
+ "number": 4970,
+ "title": "[CALCITE-7551] Project/Filter/Join transpose and merge rules should not duplicate non-deterministic expressions (e.g. RAND())",
+ "state": "OPEN",
+ "isDraft": false,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-05-27T06:54:05Z",
+ "updatedAt": "2026-12-24T21:33:47Z",
+ "reviewDecision": null,
+ "mergeable": "CONFLICTING",
+ "additions": 334,
+ "deletions": 3,
+ "changedFiles": 8,
+ "url": "https://github.com/apache/calcite/pull/4970",
+ "body": "## Jira Link\n\n[CALCITE-7551](https://issues.apache.org/jira/browse/CALCITE-7551)\n\n## Changes Proposed\n\nSeveral optimizer and `RelBuilder`-level transformations inline a lower-projection expression into multiple positions of an upper expression without checking whether the inlined expression is non-deterministic. When the lower expression is non-deterministic (e.g. `RAND()`), this silently turns one evaluation into many, changing query semantics.\n\n### Reproduction\n\n```sql\nSELECT a, a + 1 AS b FROM (SELECT rand() AS a)\n```\n\nBefore the fix, `SqlToRelConverter` produces:\n\n```\nLogicalProject(A=[RAND()], B=[+(RAND(), 1)])\n  LogicalValues(tuples=[[{ 0 }]])\n```\n\nThe two `RAND()` calls are evaluated independently, so `B - A` is no longer always `1`. After the fix the inner projection is preserved and `A`, `B` share a single evaluation:\n\n```\nLogicalProject(A=[$0], B=[+($0, 1)])\n  LogicalProject(A=[RAND()])\n    LogicalValues(tuples=[[{ 0 }]])\n```\n\n### Scope\n\nThe bug only affects operators that can return *different values across call sites within a single statement* — i.e. operators with `isDeterministic() == false` (`SqlRandFunction`, `SqlRandIntegerFunction`). Per-statement-stable operators such as `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_USER`, etc. resolve to the same value at every occurrence in one execution, so duplicating them in the plan is observationally a no-op; they don't need to be blocked.\n\nThe guard uses `RexUtil.isDeterministic(...)`, which consults `SqlOperator.isDeterministic()` and correctly partitions the two sets.\n\n### Affected code paths and fixes\n\nThe guard only kicks in when the transform would *actually* duplicate a non-deterministic evaluation — not whenever a non-deterministic column merely exists. The precise condition depends on whether the lower project is **consumed** by the transform or **re-emitted** above the new node:\n\n| Component | Mechanism | Guard |\n|---|---|---|\n| `RelOptUtil.pushPastProjectUnlessBloat` | `pushShuttle(Project)` substitutes every `RexInputRef` with the underlying projection. Only `RexOver` was guarded; determinism was not. The bottom project is **consumed** (inlined away). | Count `RexInputRef` uses per bottom slot; return `null` only if a non-deterministic bottom expression is referenced **more than once** (a single reference yields a single inlined copy, which is safe). Covers `ProjectMergeRule` and `FilterProjectTransposeRule`'s helper call, plus the `RelBuilder` bloat merge that `SqlToRelConverter` relies on. |\n| `FilterProjectTransposeRule` | Pushes the filter below the project, but **re-emits** the original project above the new filter. So even one reference splits a single evaluation in two (one inlined into the pushed-down filter, one in the re-emitted project). | Skip only when the **filter condition references** a non-deterministic projected column (`RelOptUtil.InputFinder.bits`). Filters on deterministic columns are pushed even if the project computes an unrelated `RAND()`. |\n| `JoinProjectTransposeRule` | Uses `RexProgramBuilder.mergePrograms` + `mergedProgram.expandLocalRef`, inlining projected expressions into the new join condition while **re-emitting** the project above. | Skip a side only when the **join condition references** one of that side's non-deterministic projected columns (left at offset 0, right at `nLeftFields`). |\n| `SemiJoinProjectTransposeRule` | Same `mergePrograms` + `expandLocalRef` pattern as `JoinProjectTransposeRule`. | Skip only when the **semi-join condition references** a non-deterministic projected column on the LHS. |\n\nThe \"consumed vs re-emitted\" distinction is why the threshold differs: `ProjectMergeRule` blocks at `> 1` references (the bottom project disappears, so one reference = one surviving copy), while the transpose rules block at `>= 1` (the project survives on top, so a single referenced occurrence already yields two evaluations).\n\n### Tests\n\nBlocked cases (transform must not fire / not duplicate):\n\n- `RelOptRulesTest.testProjectMergeShouldIgnoreNonDeterministic`\n- `RelOptRulesTest.testFilterProjectTransposeShouldIgnoreNonDeterministic`\n- `RelOptRulesTest.testJoinProjectTransposeShouldIgnoreNonDeterministic`\n- `RelOptRulesTest.testSemiJoinProjectTransposeShouldIgnoreNonDeterministic`\n- `SqlToRelConverterTest.testRandNotDuplicatedInProjectionMerge`\n\nAllowed cases (transform still fires when the non-deterministic column is unrelated to the condition):\n\n- `RelOptRulesTest.testFilterProjectTransposeWithUnrelatedNonDeterministic`\n- `RelOptRulesTest.testJoinProjectTransposeWithUnrelatedNonDeterministic`\n- `RelOptRulesTest.testSemiJoinProjectTransposeWithUnrelatedNonDeterministic`\n\n### Confirmed unaffected (verified by additional probing during investigation)\n\n`CalcMergeRule` (RexProgram preserves CSE via local refs), `ProjectReduceExpressionsRule`, `ProjectValuesMergeRule`, `ProjectFilterTransposeRule`, `ProjectJoinTransposeRule`, `ProjectCorrelateTransposeRule`, `AggregateProjectMergeRule`, `FilterSetOpTransposeRule` (textual duplication only — each row flows through one branch of a `UNION ALL`, so per-row evaluation count is unchanged), `ProjectToWindowRule`.",
+ "author": {
+  "login": "darpan-e6"
+ },
+ "labels": {
+  "nodes": [
+   {
+    "name": "stale"
+   }
+  ]
+ },
+ "comments": {
+  "totalCount": 6,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAVU5wDo="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-06-05T04:39:40Z",
+    "body": "Can you please also fix this conflict?"
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "createdAt": "2026-06-05T07:36:28Z",
+    "body": "> Can you please also fix this conflict?\r\n\r\n@mihaibudiu Fixed the conflict"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-06-06T07:10:49Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=4970) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=4970&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=4970&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=4970&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [95.5% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=4970&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=4970&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=4970)\n\n"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-06-29T06:09:36Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=4970) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=4970&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=4970&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=4970&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [95.5% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=4970&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=4970&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=4970)\n\n"
+   },
+   {
+    "author": {
+     "login": "github-actions"
+    },
+    "createdAt": "2026-07-30T04:32:38Z",
+    "body": "This pull request has been marked as stale due to 30 days of inactivity. It will be closed in 90 days if no further activity occurs. If you think that’s incorrect or this pull request requires a review, please simply write any comment. If closed, you can revive the PR at any time and @mention a reviewer or discuss it on the dev@calcite.apache.org list. Thank you for your contributions."
+   },
+   {
+    "author": {
+     "login": "github-actions"
+    },
+    "createdAt": "2026-09-18T03:41:25Z",
+    "body": "This pull request has been marked as stale due to 30 days of inactivity. It will be closed in 90 days if no further activity occurs. If you think that’s incorrect or this pull request requires a review, please simply write any comment. If closed, you can revive the PR at any time and @mention a reviewer or discuss it on the dev@calcite.apache.org list. Thank you for your contributions."
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 20,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0wOC0xNFQwNjozMDoyM1q0MjAyNi0wOC0xNFQwNjozMDoyM1rPAAAAASYfe64="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-05-27T18:18:04Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "xiedeyantu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-05-28T02:04:15Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "xuzifu666"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-05-28T02:37:13Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-05-28T04:14:45Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-05-28T04:27:26Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-01T17:44:42Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-02T05:43:52Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-02T18:56:18Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-03T09:45:12Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-03T17:43:49Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-05T03:58:16Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "xiedeyantu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-05T09:46:59Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "xiedeyantu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-05T09:53:08Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-05T16:25:02Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-06T07:01:09Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-29T05:54:09Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-06-30T00:10:54Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-08-13T17:41:23Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-08-13T17:58:09Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "darpan-e6"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-08-14T06:30:23Z",
+    "body": ""
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 4,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0wNi0wNVQwOTo0Njo1OVrOh1MQQQ=="
+  },
+  "nodes": [
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java",
+    "comments": {
+     "totalCount": 15,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-05-27T18:18:04Z",
+       "body": "As discussed in Jira, this is a bit too conservative, since it will not distinguish CURRENT_TIMESTAMP from RAND. But fixing that may be in the scope of a separate PR - we need really two separate notions of nondeterminism."
+      },
+      {
+       "author": {
+        "login": "xiedeyantu"
+       },
+       "createdAt": "2026-05-28T02:04:15Z",
+       "body": "Agreed. We should complete the fine-grained judgment of the deterministic function first before completing this PR."
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-05-28T04:14:45Z",
+       "body": "As far as I understand, CURRENT_TIMESTAMP is actually different than non-deterministic functions like RAND().\n\n1. Non-deterministic function: it may return different values for every evaluations.\n1.1 Returns false to `isDeterministic()`.\n1.2 Returns false to `isDynamicFunction()`.\n\n2. Dynamic Function: It will return same value at every call site within one statement; can differ across executions\n2.1 Returns true to `isDeterministic()`.\n2.2 Returns true to `isDynamicFunction()`.\n\nAnd this path only blocks when we get `isDeterministic()` method response as false. Dynamic functions like `CURRENT_TIMESTAMP` can be duplicated and actually it is safe to duplicate them. "
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-06-01T17:44:42Z",
+       "body": "The JavaDoc of `isDynamicFunction` says:\r\n```\r\n/**\r\n * Returns whether it is unsafe to cache query plans referencing this\r\n * operator; false is assumed by default.\r\n */\r\npublic boolean isDynamicFunction() {\r\n```\r\nwhich is not exactly what you seem to imply."
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-06-02T05:43:52Z",
+       "body": "You're right, that comment mixed up the two flags. The \"same value at every call site within one statement\" property I attached to `isDynamicFunction()` is not in its JavaDoc; I generalized from `CURRENT_TIMESTAMP`'s behavior to `isDynamicFunction` as a whole, which is wrong, `isDynamicFunction` is overloaded (e.g. `SqlRandIntegerFunction` also returns `true`), and its actual contract is just plan-cache invalidation.\r\n\r\nScoping back to this PR: the bug only affects operators that can return *different values across call sites within a single statement*, i.e. operators with `isDeterministic() == false`, like `RAND` and `RAND_INTEGER`. The other operators that override `isDynamicFunction()` to `true` (`SqlAbstractTimeFunction`, `SqlCurrentDateFunction`, `SqlBaseContextVariable`) are per-statement-stable: duplicating them in the plan is observationally a no-op, because every occurrence resolves to the same value within an execution. So they are not affected by this bug and don't need to be blocked.\r\n\r\nThe guard in the fix uses `RexUtil.isDeterministic(...)`, which is exactly the right discriminator for the affected set. I'll update the PR description to drop the misleading framing of `isDynamicFunction()`."
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-06-02T18:56:18Z",
+       "body": "That is fine, but I think we have no method to discriminate between RAND and CURRENT_TIMESTAMP. Maybe we need to introduce such a tool?"
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-06-03T09:45:12Z",
+       "body": "Yes, makes sense. "
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-06-03T17:43:49Z",
+       "body": "That should probably be a separate JIRA issue and PR. Coming up with a good name for this property of CURRENT_TIMESTAMP may be difficult."
+      },
+      {
+       "author": {
+        "login": "xiedeyantu"
+       },
+       "createdAt": "2026-06-05T09:53:08Z",
+       "body": "After thinking about it carefully, I believe we should create this JIRA before this PR is merged. However, it shouldn't block the PR from being merged, since the stricter approach does not introduce any incorrect behavior. Am I right?"
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-06-05T16:25:02Z",
+       "body": "I think so too. Can you please open a new ticket for this (or check whether there is one already open)?"
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-06-29T05:54:09Z",
+       "body": "Is it possible to move this forward? @xiedeyantu Please let me know if anything is required from my side."
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-06-30T00:10:54Z",
+       "body": "I was assuming you would file a ticket. I can do that if you won't."
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-08-13T17:41:23Z",
+       "body": "Looks like discussion has been going on for a long time. [CALCITE-2823](https://issues.apache.org/jira/browse/CALCITE-2823)\r\n\r\nShould we go ahead and create a new ticket to decide the identifier for all 5 cases that @julianhyde is mentioning in the last comment of this ticket or should we use this existing ticket only?"
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-08-13T17:58:09Z",
+       "body": "We need a ticket that proposes a solution for handling the different classes of functions. I would file a new one."
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-08-14T06:30:23Z",
+       "body": "Got it. Thanks. I will brainstorm through the weekend and will also see what AI agents has to say about it. Will propose something based on that."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-05-27T18:24:46Z",
+       "body": "why is SqlToRel connected to these rules?"
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-05-28T04:27:26Z",
+       "body": "Because `SqlToRelConverter` builds its `RelNode` tree through `RelBuilder`, and `RelBuilder` eagerly merges adjacent projects at construction time using the same helper that the planner rules use. \n\nConcretely, `RelBuilder.project_` method uses the method `RelOptUtil.pushPastProjectUnlessBloat(nodeList, project, config.bloat())` which we are fixing as part of this PR, so I thought of putting a test here as well."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "xuzifu666"
+       },
+       "createdAt": "2026-05-28T02:37:13Z",
+       "body": "Blocks transpose (because RAND() exists in project)? eg:\n```\nSELECT * FROM (\n    SELECT RAND() as r, col1 as b FROM emp\n  ) \n  WHERE col1 > 0\n```"
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-06-05T03:58:16Z",
+       "body": "Did the changes, can you review again please?"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "xiedeyantu"
+       },
+       "createdAt": "2026-06-05T09:46:59Z",
+       "body": "Would it be possible to convert all the tests to SQL? Using builders increases the reading complexity and makes the test intent less obvious."
+      },
+      {
+       "author": {
+        "login": "darpan-e6"
+       },
+       "createdAt": "2026-06-06T07:01:09Z",
+       "body": "Thanks for the review, did the changes"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java",
+    "additions": 15,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/FilterProjectTransposeRule.java",
+    "additions": 12,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/JoinProjectTransposeRule.java",
+    "additions": 38,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rel/rules/SemiJoinProjectTransposeRule.java",
+    "additions": 21,
+    "deletions": 3
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java",
+    "additions": 100,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java",
+    "additions": 9,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml",
+    "additions": 127,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml",
+    "additions": 12,
+    "deletions": 0
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-06-29T05:42:47Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-7551": [
+   "body",
+   "title"
+  ]
+ }
+}

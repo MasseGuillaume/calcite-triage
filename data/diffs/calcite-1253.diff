@@ -1,0 +1,459 @@
+diff --git a/kafka/pom.xml b/kafka/pom.xml
+index 98658b7a7..078098774 100644
+--- a/kafka/pom.xml
++++ b/kafka/pom.xml
+@@ -63,12 +63,27 @@ limitations under the License.
+     <dependency>
+       <groupId>org.apache.kafka</groupId>
+       <artifactId>kafka-clients</artifactId>
++      <exclusions>
++        <exclusion>
++          <groupId>org.slf4j</groupId>
++          <artifactId>slf4j-api</artifactId>
++        </exclusion>
++      </exclusions>
+     </dependency>
+     <dependency>
+       <groupId>junit</groupId>
+       <artifactId>junit</artifactId>
+       <scope>test</scope>
+     </dependency>
++    <dependency>
++      <groupId>org.slf4j</groupId>
++      <artifactId>slf4j-api</artifactId>
++    </dependency>
++    <dependency>
++      <groupId>org.slf4j</groupId>
++      <artifactId>slf4j-log4j12</artifactId>
++      <scope>test</scope>
++    </dependency>
+   </dependencies>
+ 
+   <build>
+@@ -78,6 +93,20 @@ limitations under the License.
+         <artifactId>maven-dependency-plugin</artifactId>
+         <version>${maven-dependency-plugin.version}</version>
+         <executions>
++          <execution>
++            <id>analyze</id>
++            <goals>
++              <goal>analyze-only</goal>
++            </goals>
++            <configuration>
++              <failOnWarning>true</failOnWarning>
++              <!-- ignore "unused but declared" warnings -->
++              <ignoredUnusedDeclaredDependencies>
++                <ignoredUnusedDeclaredDependency>org.slf4j:slf4j-api</ignoredUnusedDeclaredDependency>
++                <ignoredUnusedDeclaredDependency>org.slf4j:slf4j-log4j12</ignoredUnusedDeclaredDependency>
++              </ignoredUnusedDeclaredDependencies>
++            </configuration>
++          </execution>
+           <execution>
+             <id>copy-dependencies</id>
+             <phase>package</phase>
+diff --git a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaStreamTable.java b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaStreamTable.java
+index 2347c5195..e893a3ab3 100644
+--- a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaStreamTable.java
++++ b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaStreamTable.java
+@@ -35,11 +35,22 @@ import org.apache.calcite.sql.SqlNode;
+ 
+ import org.apache.kafka.clients.consumer.Consumer;
+ import org.apache.kafka.clients.consumer.ConsumerConfig;
++import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+ import org.apache.kafka.clients.consumer.KafkaConsumer;
++import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
++import org.apache.kafka.common.PartitionInfo;
++import org.apache.kafka.common.TopicPartition;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.util.Collection;
+ import java.util.Collections;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
+ import java.util.Properties;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+@@ -50,7 +61,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
+  * implemented as a STREAM table.
+  */
+ public class KafkaStreamTable implements ScannableTable, StreamableTable {
++  private static final Logger LOGGER = LoggerFactory.getLogger(KafkaStreamTable.class);
++
+   final KafkaTableOptions tableOptions;
++  // Identify whether the method "seekToTimestamp" has been already called.
++  private boolean hasSeekToTimestamp = false;
+ 
+   KafkaStreamTable(final KafkaTableOptions tableOptions) {
+     this.tableOptions = tableOptions;
+@@ -60,10 +75,6 @@ public class KafkaStreamTable implements ScannableTable, StreamableTable {
+     final AtomicBoolean cancelFlag = DataContext.Variable.CANCEL_FLAG.get(root);
+     return new AbstractEnumerable<Object[]>() {
+       public Enumerator<Object[]> enumerator() {
+-        if (tableOptions.getConsumer() != null) {
+-          return new KafkaMessageEnumerator(tableOptions.getConsumer(),
+-              tableOptions.getRowConverter(), cancelFlag);
+-        }
+ 
+         Properties consumerConfig = new Properties();
+         consumerConfig.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
+@@ -77,14 +88,62 @@ public class KafkaStreamTable implements ScannableTable, StreamableTable {
+         if (tableOptions.getConsumerParams() != null) {
+           consumerConfig.putAll(tableOptions.getConsumerParams());
+         }
+-        Consumer consumer = new KafkaConsumer<>(consumerConfig);
+-        consumer.subscribe(Collections.singletonList(tableOptions.getTopicName()));
+-
++        Consumer consumer;
++        if (tableOptions.getConsumer() != null) {
++          consumer = tableOptions.getConsumer();
++        } else {
++          consumer = new KafkaConsumer<>(consumerConfig);
++        }
++        if (tableOptions.getTimestamp() != -1) {
++          // seek to special timestamp
++          consumer.subscribe(Collections.singletonList(tableOptions.getTopicName()),
++              new ConsumerRebalanceListener() {
++                @Override public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
++                }
++
++                @Override public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
++                  // consumer can seek to special offset after the consumer join the consumer group
++                  seekToTimestamp(consumer, tableOptions.getTopicName(),
++                      tableOptions.getTimestamp());
++                }
++              });
++        } else {
++          consumer.subscribe(Collections.singletonList(tableOptions.getTopicName()));
++        }
+         return new KafkaMessageEnumerator(consumer, tableOptions.getRowConverter(), cancelFlag);
+       }
+     };
+   }
+ 
++  /**
++   * Seek to special timestamp. The method can only be called only once, otherwise the consumer
++   * will seek to the specified offset again, which leads to consumption of old data.
++   *
++   * @param consumer  KafkaConsumer;
++   * @param topicName topic to subscribe;
++   * @param timestamp the timestamp need to seek;
++   */
++  private void seekToTimestamp(Consumer consumer, String topicName, long timestamp) {
++    if (hasSeekToTimestamp) {
++      // just execute seekToTimestamp once
++      return;
++    }
++    List<PartitionInfo> partitionInfoList = consumer.partitionsFor(topicName);
++    Map<TopicPartition, Long> topicPartitionTimestampMap = new HashMap<>();
++    for (PartitionInfo partitionInfo : partitionInfoList) {
++      topicPartitionTimestampMap.put(
++          new TopicPartition(partitionInfo.topic(), partitionInfo.partition()), timestamp);
++    }
++    Map<TopicPartition, OffsetAndTimestamp> partitionOffsetAndTimestampMap =
++        consumer.offsetsForTimes(topicPartitionTimestampMap);
++    for (TopicPartition topicPartition : partitionOffsetAndTimestampMap.keySet()) {
++      long offset = partitionOffsetAndTimestampMap.get(topicPartition).offset();
++      LOGGER.info("seek offset to {} for partition({})", offset, topicPartition.toString());
++      consumer.seek(topicPartition, offset);
++    }
++    hasSeekToTimestamp = true;
++  }
++
+   @Override public RelDataType getRowType(final RelDataTypeFactory typeFactory) {
+     return tableOptions.getRowConverter().rowDataType(tableOptions.getTopicName());
+   }
+diff --git a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableConstants.java b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableConstants.java
+index 22b24a3d2..ed488012f 100644
+--- a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableConstants.java
++++ b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableConstants.java
+@@ -24,6 +24,7 @@ interface KafkaTableConstants {
+   String SCHEMA_BOOTSTRAP_SERVERS = "bootstrap.servers";
+   String SCHEMA_ROW_CONVERTER = "row.converter";
+   String SCHEMA_CUST_CONSUMER = "consumer.cust";
++  String SCHEMA_TIMESTAMP = "timestamp";
+   String SCHEMA_CONSUMER_PARAMS = "consumer.params";
+ }
+ 
+diff --git a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableFactory.java b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableFactory.java
+index fdb8a6722..1786a033b 100644
+--- a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableFactory.java
++++ b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableFactory.java
+@@ -45,6 +45,8 @@ public class KafkaTableFactory implements TableFactory<KafkaStreamTable> {
+         (String) operand.getOrDefault(KafkaTableConstants.SCHEMA_BOOTSTRAP_SERVERS, null));
+     tableOptionBuilder.setTopicName(
+         (String) operand.getOrDefault(KafkaTableConstants.SCHEMA_TOPIC_NAME, null));
++    tableOptionBuilder.setTimestamp(
++        Long.valueOf((String) operand.getOrDefault(KafkaTableConstants.SCHEMA_TIMESTAMP, "-1")));
+ 
+     final KafkaRowConverter rowConverter;
+     if (operand.containsKey(KafkaTableConstants.SCHEMA_ROW_CONVERTER)) {
+diff --git a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableOptions.java b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableOptions.java
+index 57e49d568..0860768d1 100644
+--- a/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableOptions.java
++++ b/kafka/src/main/java/org/apache/calcite/adapter/kafka/KafkaTableOptions.java
+@@ -26,6 +26,7 @@ import java.util.Map;
+ public final class KafkaTableOptions {
+   private String bootstrapServers;
+   private String topicName;
++  private long timestamp;
+   private KafkaRowConverter rowConverter;
+   private Map<String, String> consumerParams;
+   //added to inject MockConsumer for testing.
+@@ -49,6 +50,15 @@ public final class KafkaTableOptions {
+     return this;
+   }
+ 
++  public long getTimestamp() {
++    return timestamp;
++  }
++
++  public KafkaTableOptions setTimestamp(final long timestamp) {
++    this.timestamp = timestamp;
++    return this;
++  }
++
+   public KafkaRowConverter getRowConverter() {
+     return rowConverter;
+   }
+diff --git a/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaAdapterTest.java b/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaAdapterTest.java
+index d2554f738..8edb7c76d 100644
+--- a/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaAdapterTest.java
++++ b/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaAdapterTest.java
+@@ -63,8 +63,8 @@ public class KafkaAdapterTest {
+             + ", MSG_VALUE_BYTES VARBINARY NOT NULL]")
+ 
+         .returnsUnordered(
+-            "MSG_PARTITION=0; MSG_TIMESTAMP=-1; MSG_OFFSET=0; MSG_KEY_BYTES=mykey0; MSG_VALUE_BYTES=myvalue0",
+-            "MSG_PARTITION=0; MSG_TIMESTAMP=-1; MSG_OFFSET=1"
++            "MSG_PARTITION=0; MSG_TIMESTAMP=0; MSG_OFFSET=0; MSG_KEY_BYTES=mykey0; MSG_VALUE_BYTES=myvalue0",
++            "MSG_PARTITION=0; MSG_TIMESTAMP=10000; MSG_OFFSET=1"
+                 + "; MSG_KEY_BYTES=mykey1; MSG_VALUE_BYTES=myvalue1")
+ 
+         .explainContains("PLAN=EnumerableInterpreter\n"
+@@ -95,8 +95,8 @@ public class KafkaAdapterTest {
+             + ", TIMESTAMP_TYPE VARCHAR]")
+ 
+         .returnsUnordered(
+-            "TOPIC_NAME=testtopic; PARTITION_ID=0; TIMESTAMP_TYPE=NoTimestampType",
+-            "TOPIC_NAME=testtopic; PARTITION_ID=0; TIMESTAMP_TYPE=NoTimestampType")
++            "TOPIC_NAME=testTopic; PARTITION_ID=0; TIMESTAMP_TYPE=LogAppendTime",
++            "TOPIC_NAME=testTopic; PARTITION_ID=0; TIMESTAMP_TYPE=LogAppendTime")
+ 
+         .explainContains("PLAN=EnumerableInterpreter\n"
+             + "  BindableTableScan(table=[[KAFKA, MOCKTABLE_CUST_ROW_CONVERTER, (STREAM)]])\n");
+@@ -108,6 +108,25 @@ public class KafkaAdapterTest {
+         .query("SELECT * FROM KAFKA.MOCKTABLE")
+         .failsAtValidation("Cannot convert stream 'MOCKTABLE' to relation");
+   }
++
++  @Test public void testSelectTimestamp() {
++    assertModel(MODEL)
++        .query("SELECT STREAM * FROM KAFKA.MOCKTABLE_CUST_ROW_CONVERTER_TIMESTAMP")
++        .limit(2)
++
++        .typeIs("[MSG_PARTITION INTEGER NOT NULL"
++            + ", MSG_TIMESTAMP BIGINT NOT NULL"
++            + ", MSG_OFFSET BIGINT NOT NULL"
++            + ", MSG_KEY_BYTES VARBINARY"
++            + ", MSG_VALUE_BYTES VARBINARY NOT NULL]")
++
++        .returnsUnordered(
++            "MSG_PARTITION=0; MSG_TIMESTAMP=50000; MSG_OFFSET=5; MSG_KEY_BYTES=mykey5; MSG_VALUE_BYTES=myvalue5",
++            "MSG_PARTITION=0; MSG_TIMESTAMP=60000; MSG_OFFSET=6; MSG_KEY_BYTES=mykey6; MSG_VALUE_BYTES=myvalue6")
++
++        .explainContains("PLAN=EnumerableInterpreter\n"
++            + "  BindableTableScan(table=[[KAFKA, MOCKTABLE_CUST_ROW_CONVERTER_TIMESTAMP, (STREAM)]])\n");
++  }
+ }
+ 
+ // End KafkaAdapterTest.java
+diff --git a/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaMockConsumer.java b/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaMockConsumer.java
+index 423b2ac92..f8513a679 100644
+--- a/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaMockConsumer.java
++++ b/kafka/src/test/java/org/apache/calcite/adapter/kafka/KafkaMockConsumer.java
+@@ -16,34 +16,122 @@
+  */
+ package org.apache.calcite.adapter.kafka;
+ 
++import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+ import org.apache.kafka.clients.consumer.ConsumerRecord;
+ import org.apache.kafka.clients.consumer.MockConsumer;
++import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
+ import org.apache.kafka.clients.consumer.OffsetResetStrategy;
++import org.apache.kafka.common.Node;
++import org.apache.kafka.common.PartitionInfo;
+ import org.apache.kafka.common.TopicPartition;
++import org.apache.kafka.common.record.TimestampType;
+ 
+ import java.nio.charset.StandardCharsets;
+ import java.util.Arrays;
++import java.util.Collection;
+ import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.regex.Pattern;
+ 
+ /**
+  * A mock consumer to test Kafka adapter.
+  */
+-public class KafkaMockConsumer extends MockConsumer {
++public class KafkaMockConsumer extends MockConsumer<byte[], byte[]> {
++  private String topic = "testTopic";
++
+   public KafkaMockConsumer(final OffsetResetStrategy offsetResetStrategy) {
+     super(OffsetResetStrategy.EARLIEST);
+ 
+-    assign(Arrays.asList(new TopicPartition("testtopic", 0)));
++    updatePartitions(topic,
++        Arrays.asList(new PartitionInfo(topic, 0, Node.noNode(), new Node[0], new Node[0])));
+ 
+     HashMap<TopicPartition, Long> beginningOffsets = new HashMap<>();
+-    beginningOffsets.put(new TopicPartition("testtopic", 0), 0L);
++    beginningOffsets.put(new TopicPartition(topic, 0), 0L);
+     updateBeginningOffsets(beginningOffsets);
++  }
+ 
++  /**
++   * Consumer calls {@link MockConsumer#rebalance(Collection)} to assign this TopicPartition.
++   */
++  public void doRebalance() {
++    rebalance(Arrays.asList(new TopicPartition(topic, 0)));
++  }
++
++  /**
++   * Calls {@link MockConsumer#addRecord(ConsumerRecord)} to add some test data,
++   * and the timestamp set from 10000 to 100000.
++   */
++  public void sendData() {
+     for (int idx = 0; idx < 10; ++idx) {
+-      addRecord(new ConsumerRecord<byte[], byte[]>("testtopic",
+-          0, idx, ("mykey" + idx).getBytes(StandardCharsets.UTF_8),
++      addRecord(new ConsumerRecord<byte[], byte[]>(topic, 0,
++          idx, idx * 10000, TimestampType.LOG_APPEND_TIME, -1, -1, -1,
++          ("mykey" + idx).getBytes(StandardCharsets.UTF_8),
+           ("myvalue" + idx).getBytes(StandardCharsets.UTF_8)));
+     }
+   }
++
++  /**
++   * Get the topicPartition collection for the special topic.
++   *
++   * @param topic topic name;
++   * @return TopicPartition collection;
++   */
++  private Collection<TopicPartition> getTopicPartitions(String topic) {
++    List<PartitionInfo> partitionInfoList = partitionsFor(topic);
++    Collection<TopicPartition> partitions = new HashSet<>();
++    for (PartitionInfo partitionInfo : partitionInfoList) {
++      partitions.add(new TopicPartition(partitionInfo.topic(), partitionInfo.partition()));
++    }
++    return partitions;
++  }
++
++  /**
++   * {@link MockConsumer} does not support offsetsForTimes, rewrite this method.
++   * No matter what the requested timestamp is, just return the special OffsetAndTimestamp.
++   *
++   * @param timestampsToSearch the mapping from partition to the timestamp to look up;
++   * @return a mapping from partition to the timestamp and offset of the first message
++   * with timestamp greater than or equal to the target timestamp;
++   */
++  @Override public Map<TopicPartition, OffsetAndTimestamp> offsetsForTimes(Map<TopicPartition, Long>
++                                                                     timestampsToSearch) {
++    Map<TopicPartition, OffsetAndTimestamp> fetchedOffsets = new HashMap<>();
++    for (TopicPartition topicPartition : timestampsToSearch.keySet()) {
++      fetchedOffsets.put(topicPartition, new OffsetAndTimestamp(5, 5000));
++    }
++    return fetchedOffsets;
++  }
++
++  @Override public void subscribe(Collection<String> topics) {
++    super.subscribe(topics);
++    doRebalance();
++    sendData();
++  }
++
++  @Override public void subscribe(Collection<String> topics,
++                                  final ConsumerRebalanceListener listener) {
++    super.subscribe(topics, listener);
++    doRebalance();
++    // trigger onPartitionsAssigned method
++    listener.onPartitionsAssigned(getTopicPartitions(topic));
++    sendData();
++  }
++
++  @Override public void subscribe(Pattern pattern) {
++    super.subscribe(pattern);
++    doRebalance();
++    sendData();
++  }
++
++  @Override public void subscribe(Pattern pattern, final ConsumerRebalanceListener listener) {
++    super.subscribe(pattern, listener);
++    doRebalance();
++    // trigger onPartitionsAssigned method
++    listener.onPartitionsAssigned(getTopicPartitions(topic));
++    sendData();
++  }
+ }
+ 
+ // End KafkaMockConsumer.java
+diff --git a/kafka/src/test/resources/kafka.model.json b/kafka/src/test/resources/kafka.model.json
+index 5643b81cb..295275308 100644
+--- a/kafka/src/test/resources/kafka.model.json
++++ b/kafka/src/test/resources/kafka.model.json
+@@ -26,15 +26,33 @@
+           "type": "custom",
+           "factory": "org.apache.calcite.adapter.kafka.KafkaTableFactory",
+           "operand": {
+-            "consumer.cust": "org.apache.calcite.adapter.kafka.KafkaMockConsumer"
++            "consumer.cust": "org.apache.calcite.adapter.kafka.KafkaMockConsumer",
++            "topic.name": "testTopic",
++            "bootstrap.servers": "127.0.0.1:9092"
+           }
+         }, {
+           "name": "MOCKTABLE_CUST_ROW_CONVERTER",
+           "type": "custom",
+           "factory": "org.apache.calcite.adapter.kafka.KafkaTableFactory",
+           "operand": {
++            "bootstrap.servers": "127.0.0.1:9092",
+             "consumer.cust": "org.apache.calcite.adapter.kafka.KafkaMockConsumer",
+             "row.converter": "org.apache.calcite.adapter.kafka.KafkaRowConverterTest",
++            "topic.name": "testTopic",
++            "consumer.params": {
++              "key.deserializer": "org.apache.kafka.common.serialization.StringDeserializer",
++              "value.deserializer": "org.apache.kafka.common.serialization.StringDeserializer"
++            }
++          }
++        }, {
++          "name": "MOCKTABLE_CUST_ROW_CONVERTER_TIMESTAMP",
++          "type": "custom",
++          "factory": "org.apache.calcite.adapter.kafka.KafkaTableFactory",
++          "operand": {
++            "bootstrap.servers": "127.0.0.1:9092",
++            "timestamp": "5000",
++            "consumer.cust": "org.apache.calcite.adapter.kafka.KafkaMockConsumer",
++            "topic.name": "testTopic",
+             "consumer.params": {
+               "key.deserializer": "org.apache.kafka.common.serialization.StringDeserializer",
+               "value.deserializer": "org.apache.kafka.common.serialization.StringDeserializer"
+diff --git a/site/_docs/kafka_adapter.md b/site/_docs/kafka_adapter.md
+index 818aae20e..3f11e7d07 100644
+--- a/site/_docs/kafka_adapter.md
++++ b/site/_docs/kafka_adapter.md
+@@ -46,8 +46,8 @@ A basic example of a model file is given below:
+           "name": "TABLE_NAME",
+           "type": "custom",
+           "factory": "org.apache.calcite.adapter.kafka.KafkaTableFactory",
+-          "row.converter": "com.example.CustKafkaRowConverter",
+           "operand": {
++            "row.converter": "com.example.CustKafkaRowConverter",
+             "bootstrap.servers": "host1:port,host2:port",
+             "topic.name": "kafka.topic.name",
+             "consumer.params": {

@@ -1,0 +1,941 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+index 4ee45fdac..661bdcee0 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+@@ -36,11 +36,13 @@ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.core.Union;
+ import org.apache.calcite.rel.core.Values;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexLocalRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
++import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.JoinConditionType;
+ import org.apache.calcite.sql.JoinType;
+ import org.apache.calcite.sql.SqlCall;
+@@ -130,7 +132,8 @@ public class RelToSqlConverter extends SqlImplementor
+       joinType = JoinType.COMMA;
+       condType = JoinConditionType.NONE.symbol(POS);
+     } else {
+-      sqlCondition = convertConditionToSqlNode(e.getCondition(),
++      sqlCondition = convertConditionToSqlNode(
++          simplifyDatetimePlus(e.getCondition(), e.getCluster().getRexBuilder()),
+           leftContext,
+           rightContext,
+           e.getLeft().getRowType().getFieldCount());
+@@ -159,11 +162,13 @@ public class RelToSqlConverter extends SqlImplementor
+       } else {
+         builder = x.builder(e, Clause.HAVING);
+       }
+-      builder.setHaving(builder.context.toSql(null, e.getCondition()));
++      RexNode condition = simplifyDatetimePlus(e.getCondition(), e.getCluster().getRexBuilder());
++      builder.setHaving(builder.context.toSql(null, condition));
+       return builder.result();
+     } else {
+       final Builder builder = x.builder(e, Clause.WHERE);
+-      builder.setWhere(builder.context.toSql(null, e.getCondition()));
++      RexNode condition = simplifyDatetimePlus(e.getCondition(), e.getCluster().getRexBuilder());
++      builder.setWhere(builder.context.toSql(null, condition));
+       return builder.result();
+     }
+   }
+@@ -179,7 +184,8 @@ public class RelToSqlConverter extends SqlImplementor
+         x.builder(e, Clause.SELECT);
+     final List<SqlNode> selectList = new ArrayList<>();
+     for (RexNode ref : e.getChildExps()) {
+-      SqlNode sqlExpr = builder.context.toSql(null, ref);
++      SqlNode sqlExpr = builder.context.toSql(null,
++          simplifyDatetimePlus(ref, e.getCluster().getRexBuilder()));
+       addSelect(selectList, sqlExpr, e.getRowType());
+     }
+ 
+@@ -543,6 +549,16 @@ public class RelToSqlConverter extends SqlImplementor
+     }
+   }
+ 
++  private RexNode simplifyDatetimePlus(RexNode node, RexBuilder builder) {
++    if (node != null && dialect.useTimestampAddInsteadOfDatetimePlus()) {
++      RexNode converted = RexUtil.convertDatetimePlusToTimestampAdd(builder, node);
++      if (converted != null) {
++        return converted;
++      }
++    }
++    return node;
++  }
++
+   /** Stack frame. */
+   private static class Frame {
+     private final int ordinalInParent;
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 0937667b6..d3c9797f6 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -638,6 +638,7 @@ public abstract class SqlImplementor {
+           // SqlCall requires exactly 2. So, convert to a left-deep binary tree.
+           return createLeftCall(op, nodeList);
+         }
++
+         return op.createCall(new SqlNodeList(nodeList, POS));
+       }
+     }
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexUtil.java b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+index 930857777..88221b4cf 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexUtil.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexUtil.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.rex;
+ 
++import org.apache.calcite.avatica.util.TimeUnit;
+ import org.apache.calcite.linq4j.function.Predicate1;
+ import org.apache.calcite.plan.RelOptPredicateList;
+ import org.apache.calcite.plan.RelOptUtil;
+@@ -35,6 +36,7 @@ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.IntervalSqlType;
+ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+@@ -50,6 +52,8 @@ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
+ 
++import java.math.BigDecimal;
++import java.math.RoundingMode;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collection;
+@@ -2065,6 +2069,26 @@ public class RexUtil {
+     return occurrences;
+   }
+ 
++  /**
++   * Converts any RexNodes containing the Datetime_plus operator to an equivalent
++   * RexNode containing TimestampAdd.
++   *
++   * @param node The node to search for datetime_plus expressions.
++   * @return A tree where all possible datetime_plus nodes have been converted to
++   * timestampadd nodes, or null if there were datetime_plus nodes that could not
++   * be converted.
++   */
++  public static RexNode convertDatetimePlusToTimestampAdd(RexBuilder builder,
++      RexNode node) {
++    try {
++      final DateTimePlusToTsAddVisitor visitor = new DateTimePlusToTsAddVisitor(builder);
++      return node.accept(visitor);
++    } catch (Util.FoundOne e) {
++      Util.swallow(e, null);
++      return null;
++    }
++  }
++
+   //~ Inner Classes ----------------------------------------------------------
+ 
+   /**
+@@ -2394,6 +2418,30 @@ public class RexUtil {
+     return Lists.transform(list, Object::toString);
+   }
+ 
++  /** Detects if the given RexNode has an interval data type. */
++  public static boolean isInterval(RexNode node) {
++    switch (node.getType().getSqlTypeName()) {
++    case INTERVAL_YEAR:
++    case INTERVAL_MONTH:
++    case INTERVAL_YEAR_MONTH:
++    case INTERVAL_DAY:
++    case INTERVAL_HOUR:
++    case INTERVAL_MINUTE:
++    case INTERVAL_SECOND:
++    case INTERVAL_DAY_HOUR:
++    case INTERVAL_DAY_MINUTE:
++    case INTERVAL_DAY_SECOND:
++      return true;
++    }
++
++    return false;
++  }
++
++  /** Detects if the given RexNode is an interval literal. */
++  public static boolean isIntervalLiteral(RexNode node) {
++    return node instanceof RexLiteral && isInterval(node);
++  }
++
+   /** Helps {@link org.apache.calcite.rex.RexUtil#toDnf}. */
+   private static class DnfHelper {
+     final RexBuilder rexBuilder;
+@@ -2661,6 +2709,106 @@ public class RexUtil {
+       return simplify.rexBuilder.makeCast(call.getType(), simplifiedNode, matchNullability);
+     }
+   }
++
++
++  /**
++   * Visitor class which transforms datetime_plus operators to timestamp_add operators.
++   */
++  private static class DateTimePlusToTsAddVisitor extends RexShuttle {
++    private final RexBuilder builder;
++
++    DateTimePlusToTsAddVisitor(RexBuilder builder) {
++      this.builder = builder;
++    }
++
++    private static TimeUnit getTimeUnitFromIntervalLiteral(RexNode intervalLiteral) {
++      final IntervalSqlType intervalType = (IntervalSqlType) intervalLiteral.getType();
++      return intervalType.getIntervalQualifier().getUnit();
++    }
++
++    private RexNode convertIntervalLiteralToInteger(TimeUnit unit,
++                                                    RexNode intervalLiteral, RexNode coefficient) {
++      final RexLiteral intervalAsInt = builder.makeExactLiteral(((RexLiteral) intervalLiteral)
++          .getValueAs(BigDecimal.class).divide(unit.multiplier, 0, RoundingMode.HALF_DOWN));
++
++      // No co-efficient. Just return the original literal.
++      if (null == coefficient) {
++        return intervalAsInt;
++      }
++
++      RexNode result;
++      // Unit literal. Omit.
++      if (intervalAsInt.getValueAs(BigDecimal.class).equals(BigDecimal.ONE)) {
++        result = coefficient;
++      } else {
++        // Multiply the interval-as-int by the coefficient.
++        result = builder.makeCall(SqlStdOperatorTable.MULTIPLY, intervalAsInt, coefficient);
++      }
++
++      return result;
++    }
++
++    @Override public RexNode visitCall(RexCall call) {
++      // Only transform DATETIME_PLUS calls that are applied to a
++      // datetime <op> single-field interval.
++      if (call.getOperator() != SqlStdOperatorTable.DATETIME_PLUS) {
++        return super.visitCall(call);
++      }
++
++      RexNode datetime = call.getOperands().get(0);
++      if (datetime.getType().getSqlTypeName() != SqlTypeName.DATE
++          && datetime.getType().getSqlTypeName() != SqlTypeName.TIME
++          && datetime.getType().getSqlTypeName() != SqlTypeName.TIMESTAMP) {
++        return super.visitCall(call);
++      }
++
++      // The datetime argument might be another call to DATETIME_PLUS.
++      // Recursively transform this as well.
++      datetime = datetime.accept(this);
++
++      // Check the type of the interval parameter.
++      if (!isInterval(call.getOperands().get(1))) {
++        throw new Util.FoundOne(call);
++      }
++
++      // Note that while we can CAST the interval argument to an integer, we wouldn't be able
++      // to represent this in a SQL dialect that doesn't support intervals (since there's no way
++      // to cast an interval). We will only try to do this conversion if the interval is either
++      // a literal, or a literal multiplied by an expression.
++      final RexNode interval = call.getOperands().get(1);
++
++      final RexNode intervalAsInt;
++      final TimeUnit unit;
++      if (interval instanceof RexLiteral) {
++        unit = getTimeUnitFromIntervalLiteral(interval);
++        intervalAsInt = convertIntervalLiteralToInteger(unit, interval, null);
++      } else if (interval instanceof RexCall
++            && ((RexCall) interval).getOperator() == SqlStdOperatorTable.MULTIPLY) {
++        // Identify which, if any operand is an interval literal.
++        final RexCall multiplyOp = (RexCall) interval;
++        final RexNode leftOp = multiplyOp.getOperands().get(0);
++        final RexNode rightOp = multiplyOp.getOperands().get(1);
++
++        if (isIntervalLiteral(leftOp)) {
++          unit = getTimeUnitFromIntervalLiteral(leftOp);
++          intervalAsInt = convertIntervalLiteralToInteger(unit, leftOp, rightOp);
++        } else if (isIntervalLiteral(rightOp)) {
++          unit = getTimeUnitFromIntervalLiteral(rightOp);
++          intervalAsInt = convertIntervalLiteralToInteger(unit, rightOp, leftOp);
++        } else {
++          // Neither are single field interval literals. Don't convert.
++          // We could do a deeper search if these are multiply functions but this wouldn't
++          // be very common.
++          throw new Util.FoundOne(call);
++        }
++      } else {
++        throw new Util.FoundOne(call);
++      }
++
++      return builder.makeCall(SqlStdOperatorTable.TIMESTAMP_ADD,
++          builder.makeFlag(unit), intervalAsInt, datetime);
++    }
++  }
+ }
+ 
+ // End RexUtil.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index f4de22d7f..77f41d564 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -471,13 +471,37 @@ public class SqlDialect {
+       SqlIntervalLiteral literal, int leftPrec, int rightPrec) {
+     SqlIntervalLiteral.IntervalValue interval =
+         (SqlIntervalLiteral.IntervalValue) literal.getValue();
++
++    final SqlIntervalQualifier qualifier;
++    final String intervalString = literal.getValue().toString();
++
++    // Correct invalid single-field interval literals, such as those holding weeks or quarters.
++    // These could have been created as part of the TimestampAddConvertlet.
++    if (interval.getIntervalQualifier().isSingleDatetimeField()) {
++      switch (interval.getIntervalQualifier().getStartUnit()) {
++      case WEEK:
++        qualifier = new SqlIntervalQualifier(TimeUnit.DAY, null, SqlParserPos.ZERO);
++        break;
++
++      case QUARTER:
++        qualifier = new SqlIntervalQualifier(TimeUnit.MONTH, null, SqlParserPos.ZERO);
++        break;
++
++      default:
++        qualifier = interval.getIntervalQualifier();
++        break;
++      }
++    } else {
++      qualifier = interval.getIntervalQualifier();
++    }
++
+     writer.keyword("INTERVAL");
+     if (interval.getSign() == -1) {
+       writer.print("-");
+     }
+-    writer.literal("'" + literal.getValue().toString() + "'");
+-    unparseSqlIntervalQualifier(writer, interval.getIntervalQualifier(),
+-        RelDataTypeSystem.DEFAULT);
++
++    writer.literal("'" + intervalString + "'");
++    unparseSqlIntervalQualifier(writer, qualifier, RelDataTypeSystem.DEFAULT);
+   }
+ 
+   /**
+@@ -645,6 +669,14 @@ public class SqlDialect {
+     return false;
+   }
+ 
++  /**
++   * Indicates that datetime_plus operations should be unparsed as timestampadd
++   * when possible.
++   */
++  public boolean useTimestampAddInsteadOfDatetimePlus() {
++    return false;
++  }
++
+   /** Returns whether this dialect supports window functions (OVER clause). */
+   public boolean supportsWindowFunctions() {
+     return true;
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java
+index df965dcf5..8a38b01cd 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/Db2SqlDialect.java
+@@ -16,11 +16,13 @@
+  */
+ package org.apache.calcite.sql.dialect;
+ 
++import org.apache.calcite.avatica.util.TimeUnit;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlIntervalLiteral;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
+ 
+ /**
+  * A <code>SqlDialect</code> implementation for the IBM DB2 database.
+@@ -82,13 +84,35 @@ public class Db2SqlDialect extends SqlDialect {
+     // If one operand is a time, the other must be labeled duration of HOURS, MINUTES, or SECONDS.
+     // If one operand is a timestamp, the other operand can be any of teh duration.
+ 
+-    SqlIntervalLiteral.IntervalValue interval =
++    final SqlIntervalLiteral.IntervalValue interval =
+         (SqlIntervalLiteral.IntervalValue) literal.getValue();
++    final SqlIntervalQualifier qualifier;
++
++    // Correct invalid single-field interval literals, such as those holding weeks or quarters.
++    // These could have been created as part of the TimestampAddConvertlet.
++    if (interval.getIntervalQualifier().isSingleDatetimeField()) {
++      switch (interval.getIntervalQualifier().getStartUnit()) {
++      case WEEK:
++        qualifier = new SqlIntervalQualifier(TimeUnit.DAY, null, SqlParserPos.ZERO);
++        break;
++
++      case QUARTER:
++        qualifier = new SqlIntervalQualifier(TimeUnit.MONTH, null, SqlParserPos.ZERO);
++        break;
++
++      default:
++        qualifier = interval.getIntervalQualifier();
++        break;
++      }
++    } else {
++      qualifier = interval.getIntervalQualifier();
++    }
++
+     if (interval.getSign() == -1) {
+       writer.print("-");
+     }
+     writer.literal(literal.getValue().toString());
+-    unparseSqlIntervalQualifier(writer, interval.getIntervalQualifier(),
++    unparseSqlIntervalQualifier(writer, qualifier,
+         RelDataTypeSystem.DEFAULT);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java
+index 89de617a2..626e5d107 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MssqlSqlDialect.java
+@@ -48,11 +48,22 @@ public class MssqlSqlDialect extends SqlDialect {
+           ReturnTypes.ARG0_NULLABLE_VARYING, null, null,
+           SqlFunctionCategory.STRING);
+ 
++  private static final SqlFunction MSSQL_DATEADD =
++      new SqlFunction("DATEADD", SqlStdOperatorTable.TIMESTAMP_ADD.getKind(),
++          SqlStdOperatorTable.TIMESTAMP_ADD.getReturnTypeInference(),
++          SqlStdOperatorTable.TIMESTAMP_ADD.getOperandTypeInference(),
++          SqlStdOperatorTable.TIMESTAMP_ADD.getOperandTypeChecker(),
++          SqlStdOperatorTable.TIMESTAMP_ADD.getFunctionType());
++
+   /** Creates a MssqlSqlDialect. */
+   public MssqlSqlDialect(Context context) {
+     super(context);
+   }
+ 
++  @Override public boolean useTimestampAddInsteadOfDatetimePlus() {
++    return true;
++  }
++
+   @Override public void unparseDateTimeLiteral(SqlWriter writer,
+       SqlAbstractDateTimeLiteral literal, int leftPrec, int rightPrec) {
+     writer.literal("'" + literal.toFormattedString() + "'");
+@@ -65,6 +76,8 @@ public class MssqlSqlDialect extends SqlDialect {
+         throw new IllegalArgumentException("MSSQL SUBSTRING requires FROM and FOR arguments");
+       }
+       SqlUtil.unparseFunctionSyntax(MSSQL_SUBSTRING, writer, call);
++    } else if (call.getOperator() == SqlStdOperatorTable.TIMESTAMP_ADD) {
++      SqlUtil.unparseFunctionSyntax(MSSQL_DATEADD, writer, call);
+     } else {
+       switch (call.getKind()) {
+       case FLOOR:
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+index 64463868a..7ca8d9e97 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -260,11 +260,17 @@ public class MysqlSqlDialect extends SqlDialect {
+     case MINUTE:
+     case HOUR:
+     case DAY:
+-    case WEEK:
+     case MONTH:
+-    case QUARTER:
+     case YEAR:
+       return timeUnit;
++
++    // Intervals cannot hold WEEK or QUARTERs. This can be the time unit
++    // if a TimestampAdd call was transformed to Datetime_plus through the
++    // TimestampAdd convertlet.
++    case WEEK:
++      return TimeUnit.DAY;
++    case QUARTER:
++      return TimeUnit.MONTH;
+     default:
+       throw new AssertionError(" Time unit " + timeUnit + "is not supported now.");
+     }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 304787e90..03247acf2 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -1449,44 +1449,455 @@ public class RelToSqlConverterTest {
+   }
+ 
+   /** Test case for
+-   * <a href="https://issues.apache.org/jira/browse/CALCITE-2625">[CALCITE-2625]
+-   * Removing Window Boundaries from SqlWindow of Aggregate Function which do not allow Framing</a>
+-   * */
+-  @Test public void testRowNumberFunctionForPrintingOfFrameBoundary() {
+-    String query = "SELECT row_number() over (order by \"hire_date\") FROM \"employee\"";
+-    String expected = "SELECT ROW_NUMBER() OVER (ORDER BY \"hire_date\")\n"
+-        + "FROM \"foodmart\".\"employee\"";
+-    sql(query).ok(expected);
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2339">[CALCITE-2339]
++   * Conversion of datetime_plus to timestampadd for dialects that only
++   * support timestampadd</a>. */
++  @Test public void testTimestampAddToTimestampAddMssql() {
++    String query = "SELECT TIMESTAMPADD(MONTH, 10, \"hire_date\") FROM \"employee\"";
++    String expected = "SELECT DATEADD(MONTH, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(YEAR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(YEAR, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(YEAR, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(YEAR, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(YEAR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(YEAR, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(DAY, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(DAY, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(DAY, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(DAY, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(HOUR, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(HOUR, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(MINUTE, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(MINUTE, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(MINUTE, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(MINUTE, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(SECOND, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(SECOND, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(QUARTER, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(QUARTER, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(WEEK, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(WEEK, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(WEEK, [employee_id], [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT DATEADD(QUARTER, [employee_id], [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
+   }
+ 
+-  @Test public void testRankFunctionForPrintingOfFrameBoundary() {
+-    String query = "SELECT rank() over (order by \"hire_date\") FROM \"employee\"";
+-    String expected = "SELECT RANK() OVER (ORDER BY \"hire_date\")\n"
+-        + "FROM \"foodmart\".\"employee\"";
+-    sql(query).ok(expected);
++  @Test public void testDatetimePlusToTimestampAddMssql() {
++    String query = "SELECT \"hire_date\" + INTERVAL '10' MONTH FROM \"employee\"";
++    String expected = "SELECT DATEADD(MONTH, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" - INTERVAL '10' MONTH FROM \"employee\"";
++    expected = "SELECT DATEADD(MONTH, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '-10' MONTH FROM \"employee\"";
++    expected = "SELECT DATEADD(MONTH, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' MONTH FROM \"employee\"";
++    expected = "SELECT DATEADD(MONTH, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '10' SECOND FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, 10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" - INTERVAL '10' SECOND FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '-10' SECOND FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' SECOND FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10, [hire_date])\nFROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + \"employee_id\" * INTERVAL -'10' SECOND FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10 * [employee_id], [hire_date])\n"
++        + "FROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' SECOND * \"employee_id\" FROM \"employee\"";
++    expected = "SELECT DATEADD(SECOND, -10 * [employee_id], [hire_date])\n"
++        + "FROM [foodmart].[employee]";
++    sql(query)
++            .withMssql()
++            .ok(expected);
+   }
+ 
+-  @Test public void testLeadFunctionForPrintingOfFrameBoundary() {
+-    String query = "SELECT lead(\"employee_id\",1,'NA') over "
+-        + "(partition by \"hire_date\" order by \"employee_id\") FROM \"employee\"";
+-    String expected = "SELECT LEAD(\"employee_id\", 1, 'NA') OVER "
+-        + "(PARTITION BY \"hire_date\" ORDER BY \"employee_id\")\n"
+-        + "FROM \"foodmart\".\"employee\"";
+-    sql(query).ok(expected);
++  @Test public void testDatetimePlusToDatetimePlusDb2() {
++    String query = "SELECT \"hire_date\" + INTERVAL '10' MONTH FROM \"employee\"";
++    String expected = "SELECT (employee.hire_date + 10 MONTH)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" - INTERVAL '10' MONTH FROM \"employee\"";
++    expected = "SELECT (employee.hire_date - 10 MONTH)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '-10' MONTH FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 MONTH)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' MONTH FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 MONTH)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '10' YEAR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 10 YEAR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '-10' YEAR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 YEAR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' YEAR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 YEAR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" - INTERVAL '10' YEAR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date - 10 YEAR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '10' HOUR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 10 HOUR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL '-10' HOUR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 HOUR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' HOUR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 HOUR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" - INTERVAL '10' HOUR FROM \"employee\"";
++    expected = "SELECT (employee.hire_date - 10 HOUR)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + \"employee_id\" * INTERVAL -'10' SECOND FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + employee.employee_id * -10 SECOND)\n"
++        + "FROM foodmart.employee AS employee";
++
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT \"hire_date\" + INTERVAL -'10' SECOND * \"employee_id\" FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + -10 SECOND * employee.employee_id)\n"
++        + "FROM foodmart.employee AS employee";
++
++    sql(query)
++            .withDb2()
++            .ok(expected);
++  }
++
++  @Test public void testTimestampAddToDatetimePlusDb2() {
++    String query = "SELECT TIMESTAMPADD(MONTH, 10, \"hire_date\") FROM \"employee\"";
++    String expected = "SELECT (employee.hire_date + 1 MONTH * 10)\n"
++        + "FROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(MONTH, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 1 MONTH * -10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 1 HOUR * -10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 1 HOUR * 10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 7 DAY * 10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 7 DAY * -10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++
++    query = "SELECT TIMESTAMPADD(QUARTER, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 3 MONTH * 10)\nFROM foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 7 DAY * employee.employee_id)\nFROM "
++        + "foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (employee.hire_date + 3 MONTH * employee.employee_id)\nFROM "
++        + "foodmart.employee AS employee";
++    sql(query)
++            .withDb2()
++            .ok(expected);
++  }
++
++  @Test public void testTimestampAddToDatetimePlusMySql() {
++    String query = "SELECT TIMESTAMPADD(MONTH, 10, \"hire_date\") FROM \"employee\"";
++    String expected = "SELECT (`hire_date` + INTERVAL '1' MONTH * 10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(MONTH, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '1' MONTH * -10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '1' HOUR * -10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '1' HOUR * 10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '7' DAY * 10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '7' DAY * -10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++
++    query = "SELECT TIMESTAMPADD(QUARTER, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '3' MONTH * 10)\nFROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '7' DAY * `employee_id`)\n"
++        + "FROM `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (`hire_date` + INTERVAL '3' MONTH * `employee_id`)\nFROM"
++        + " `foodmart`.`employee`";
++    sql(query)
++            .withMysql()
++            .ok(expected);
+   }
+ 
+-  @Test public void testLagFunctionForPrintingOfFrameBoundary() {
+-    String query = "SELECT lag(\"employee_id\",1,'NA') over "
+-        + "(partition by \"hire_date\" order by \"employee_id\") FROM \"employee\"";
+-    String expected = "SELECT LAG(\"employee_id\", 1, 'NA') OVER "
+-        + "(PARTITION BY \"hire_date\" ORDER BY \"employee_id\")\n"
++  @Test public void testTimestampAddToDatetimePlusPostgresql() {
++    String query = "SELECT TIMESTAMPADD(MONTH, 10, \"hire_date\") FROM \"employee\"";
++    String expected = "SELECT (\"hire_date\" + INTERVAL '1' MONTH * 10)\n"
+         + "FROM \"foodmart\".\"employee\"";
+-    sql(query).ok(expected);
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(MONTH, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '1' MONTH * -10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '1' HOUR * -10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(HOUR, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '1' HOUR * 10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '7' DAY * 10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, -10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '7' DAY * -10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++
++    query = "SELECT TIMESTAMPADD(QUARTER, 10, \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '3' MONTH * 10)\nFROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(WEEK, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '7' DAY * \"employee_id\")\n"
++        + "FROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
++
++    query = "SELECT TIMESTAMPADD(QUARTER, \"employee_id\", \"hire_date\") FROM \"employee\"";
++    expected = "SELECT (\"hire_date\" + INTERVAL '3' MONTH * \"employee_id\")\n"
++        + "FROM \"foodmart\".\"employee\"";
++    sql(query)
++            .withPostgresql()
++            .ok(expected);
+   }
+ 
+   /** Test case for
+-   * <a href="https://issues.apache.org/jira/browse/CALCITE-1798">[CALCITE-1798]
+-   * Generate dialect-specific SQL for FLOOR operator</a>. */
++     * <a href="https://issues.apache.org/jira/browse/CALCITE-1798">[CALCITE-1798]
++     * Generate dialect-specific SQL for FLOOR operator</a>. */
+   @Test public void testFloor() {
+     String query = "SELECT floor(\"hire_date\" TO MINUTE) FROM \"employee\"";
+     String expected = "SELECT TRUNC(hire_date, 'MI')\nFROM foodmart.employee";

@@ -1,0 +1,727 @@
+diff --git a/babel/src/main/codegen/config.fmpp b/babel/src/main/codegen/config.fmpp
+index 4e1f9c36d..d9fd9c24c 100644
+--- a/babel/src/main/codegen/config.fmpp
++++ b/babel/src/main/codegen/config.fmpp
+@@ -28,7 +28,10 @@ data: {
+     # Example: "org.apache.calcite.sql.*", "java.util.List".
+     imports: [
+       "org.apache.calcite.sql.SqlCreate",
++      "org.apache.calcite.sql.SqlInsertOverwrite",
+       "org.apache.calcite.sql.babel.SqlBabelCreateTable",
++      "org.apache.calcite.sql.babel.SqlInsertOverwriteDirectory",
++      "org.apache.calcite.sql.babel.SqlInsertOverwriteTable",
+       "org.apache.calcite.sql.babel.TableCollectionType",
+       "org.apache.calcite.sql.babel.postgresql.AndChain",
+       "org.apache.calcite.sql.babel.postgresql.SqlBegin",
+@@ -43,8 +46,10 @@ data: {
+     # not a reserved keyword, add it to the 'nonReservedKeywords' section.
+     keywords: [
+       "ANTI"
++      "DIRECTORY",
+       "DISCARD"
+       "IF"
++      "OVERWRITE"
+       "PLANS"
+       "SEED"
+       "SEMI"
+@@ -58,10 +63,12 @@ data: {
+     nonReservedKeywordsToAdd: [
+       # not in core, added in babel
+       "ANTI"
++      "DIRECTORY",
+       "DISCARD"
+       "IF"
+       "PLANS"
+       "SEED"
++      "OVERWRITE"
+       "SEMI"
+       "SEQUENCES"
+       "TEMP"
+@@ -571,7 +578,8 @@ data: {
+       "PostgresqlSqlBegin()",
+       "PostgresqlSqlDiscard()",
+       "PostgresqlSqlCommit()",
+-      "PostgresqlSqlRollback()"
++      "PostgresqlSqlRollback()",
++      "SqlInsertOverwrite()"
+     ]
+ 
+     # Binary operators tokens.
+diff --git a/babel/src/main/codegen/includes/parserImpls.ftl b/babel/src/main/codegen/includes/parserImpls.ftl
+index b481a29f0..d9cf2967b 100644
+--- a/babel/src/main/codegen/includes/parserImpls.ftl
++++ b/babel/src/main/codegen/includes/parserImpls.ftl
+@@ -154,6 +154,63 @@ SqlCreate SqlCreateTable(Span s, boolean replace) :
+     }
+ }
+ 
++/**
++ * Parses an INSERT OVERWRITE statement.
++ */
++SqlInsertOverwrite SqlInsertOverwrite() :
++{
++    final Span s;
++    final SqlNode target;
++    final SqlNodeList partitionList;
++    final boolean ifNotExists;
++    final SqlNodeList columnList;
++    final SqlNode source;
++    final boolean isLocal;
++    final SqlNode format;
++    final SqlNodeList optionList;
++}
++{
++    <INSERT> { s = span();}
++    <OVERWRITE>
++    (
++        <TABLE> target = CompoundIdentifier()
++        (
++            <PARTITION> <LPAREN> partitionList = ExpressionCommaList(s, ExprContext.ACCEPT_NON_QUERY) <RPAREN>
++            ifNotExists = IfNotExistsOpt()
++        |
++            {
++              partitionList = SqlNodeList.EMPTY;
++              ifNotExists = false;
++            }
++        )
++        (
++            columnList = ParenthesizedSimpleIdentifierList()
++        |
++            { columnList = SqlNodeList.EMPTY; }
++        )
++        source = OrderedQueryOrExpr(ExprContext.ACCEPT_QUERY)
++        {
++            return new SqlInsertOverwriteTable(s.end(source), target, partitionList, ifNotExists, columnList, source);
++        }
++    |
++        (
++            <LOCAL> { isLocal = true; }
++        |
++            { isLocal = false; }
++        )
++        <DIRECTORY> target = StringLiteral()
++        <USING> format = SimpleIdentifier()
++        (
++            <OPTIONS> <LPAREN> optionList = ExpressionCommaList(s, ExprContext.ACCEPT_NON_QUERY) <RPAREN>
++        |
++            { optionList = SqlNodeList.EMPTY; }
++        )
++        source = OrderedQueryOrExpr(ExprContext.ACCEPT_QUERY)
++        {
++            return new SqlInsertOverwriteDirectory(s.end(source), isLocal, target, format, optionList, source);
++        }
++    )
++}
+ 
+ /* Extra operators */
+ 
+diff --git a/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteDirectory.java b/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteDirectory.java
+new file mode 100644
+index 000000000..b5a91bd02
+--- /dev/null
++++ b/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteDirectory.java
+@@ -0,0 +1,72 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.babel;
++
++import org.apache.calcite.sql.SqlInsertOverwrite;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++/**
++ * A <code>SqlInsertOverwriteDirectory</code> is a node of a parse tree which represents an
++ * INSERT OVERWRITE DIRECTORY statement.
++ */
++public class SqlInsertOverwriteDirectory extends SqlInsertOverwrite {
++  private static final SqlSpecialOperator OPERATOR =
++        new SqlSpecialOperator("INSERT OVERWRITE DIRECTORY", SqlKind.INSERT_OVERWRITE);
++  private final boolean isLocal;
++  private final SqlNode format;
++  private final SqlNodeList optionList;
++
++  public SqlInsertOverwriteDirectory(SqlParserPos pos,
++      boolean isLocal,
++      SqlNode target,
++      SqlNode format,
++      SqlNodeList optionList,
++      SqlNode source) {
++    super(OPERATOR, target, source, pos);
++    this.isLocal = isLocal;
++    this.format = format;
++    this.optionList = optionList;
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    writer.startList(SqlWriter.FrameTypeEnum.SELECT);
++    if (isLocal) {
++      writer.keyword("INSERT OVERWRITE LOCAL DIRECTORY");
++    } else {
++      writer.keyword("INSERT OVERWRITE DIRECTORY");
++    }
++    getTarget().unparse(writer, leftPrec, rightPrec);
++    writer.newlineAndIndent();
++
++    writer.keyword("USING");
++    format.unparse(writer, leftPrec, rightPrec);
++    writer.newlineAndIndent();
++
++    if (!optionList.isEmpty()) {
++      writer.keyword("OPTIONS");
++      optionList.unparse(writer, leftPrec, rightPrec);
++      writer.newlineAndIndent();
++    }
++
++    getSource().unparse(writer, leftPrec, rightPrec);
++  }
++}
+diff --git a/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteTable.java b/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteTable.java
+new file mode 100644
+index 000000000..723ccf274
+--- /dev/null
++++ b/babel/src/main/java/org/apache/calcite/sql/babel/SqlInsertOverwriteTable.java
+@@ -0,0 +1,74 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.babel;
++
++import org.apache.calcite.sql.SqlInsertOverwrite;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlSpecialOperator;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++/**
++ * A <code>SqlInsertOverwriteTable</code> is a node of a parse tree which represents an
++ * INSERT OVERWRITE TABLE statement.
++ */
++public class SqlInsertOverwriteTable extends SqlInsertOverwrite {
++  private static final SqlSpecialOperator OPERATOR =
++      new SqlSpecialOperator("INSERT OVERWRITE TABLE", SqlKind.INSERT_OVERWRITE);
++  private final SqlNodeList partitionList;
++  private final boolean ifNotExists;
++  private final SqlNodeList columnList;
++
++  public SqlInsertOverwriteTable(SqlParserPos pos, SqlNode targetTable,
++      SqlNodeList partitionList, boolean ifNotExists, SqlNodeList columnList, SqlNode source) {
++    super(
++        OPERATOR,
++        targetTable,
++        source,
++        pos);
++    this.partitionList = partitionList;
++    this.ifNotExists = ifNotExists;
++    this.columnList = columnList;
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    writer.startList(SqlWriter.FrameTypeEnum.SELECT);
++    writer.keyword("INSERT OVERWRITE TABLE");
++    getTarget().unparse(writer, leftPrec, rightPrec);
++    writer.newlineAndIndent();
++
++    if (!partitionList.isEmpty()) {
++      writer.keyword("PARTITION");
++      partitionList.unparse(writer, leftPrec, rightPrec);
++      if (ifNotExists) {
++        writer.keyword("IF NOT EXISTS");
++      }
++      writer.newlineAndIndent();
++    }
++
++    if (!columnList.isEmpty()) {
++      SqlWriter.Frame frame = writer.startList("(", ")");
++      columnList.unparse(writer, leftPrec, rightPrec);
++      writer.endList(frame);
++      writer.newlineAndIndent();
++    }
++
++    getSource().unparse(writer, leftPrec, rightPrec);
++  }
++}
+diff --git a/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java b/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
+index 14df0a38a..35fbb7bb8 100644
+--- a/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
++++ b/babel/src/test/java/org/apache/calcite/test/BabelParserTest.java
+@@ -324,6 +324,143 @@ class BabelParserTest extends SqlParserTest {
+     sql(sql).ok(expected);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4455">[CALCITE-4455]
++   * Babel parser support Spark INSERT OVERWRITE TABLE/DIRECTORY statement</a>. */
++  @Test void testInsertOverwriteTable() {
++    sql("INSERT OVERWRITE TABLE target "
++        +  "^IF^ NOT EXISTS  SELECT * FROM source")
++        .fails("Non-query expression encountered in illegal context");
++
++    sql("INSERT OVERWRITE TABLE target SELECT * FROM source")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "SELECT *\n"
++            + "FROM `SOURCE`");
++
++    sql("INSERT OVERWRITE TABLE target PARTITION (d='', h='') SELECT * FROM source")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "PARTITION (`D` = ''), (`H` = '')\n"
++            + "SELECT *\n"
++            + "FROM `SOURCE`");
++
++    sql("INSERT OVERWRITE TABLE target PARTITION (d='', h='') IF NOT EXISTS SELECT * FROM source")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "PARTITION (`D` = ''), (`H` = '') IF NOT EXISTS\n"
++            + "SELECT *\n"
++            + "FROM `SOURCE`");
++
++    sql("INSERT OVERWRITE TABLE target "
++        + "(c1)"
++        + "SELECT * FROM source")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "(`C1`)\n"
++            + "SELECT *\n"
++            + "FROM `SOURCE`");
++
++    sql("INSERT OVERWRITE TABLE target "
++        + "PARTITION (d='', h='') IF NOT EXISTS "
++        + "(c1, c2, c3)"
++        + "SELECT * FROM source")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "PARTITION (`D` = ''), (`H` = '') IF NOT EXISTS\n"
++            + "(`C1`, `C2`, `C3`)\n"
++            + "SELECT *\n"
++            + "FROM `SOURCE`");
++
++    SqlDialect spark = SqlDialect.DatabaseProduct.SPARK.getDialect();
++
++    sql("INSERT OVERWRITE TABLE target "
++        + "(c1, c2, c3)"
++        + "VALUES ('a', 'b', 'c'), ('A', 'B', 'C')")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "(`C1`, `C2`, `C3`)\n"
++            + "VALUES (ROW('a', 'b', 'c')),\n"
++            + "(ROW('A', 'B', 'C'))")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE TABLE TARGET\n"
++            + "(C1, C2, C3)\n"
++            + "VALUES ('a', 'b', 'c'),\n"
++            + "('A', 'B', 'C')");
++
++    sql("INSERT OVERWRITE TABLE target "
++        + "PARTITION (d='', h='') IF NOT EXISTS "
++        + "(c1, c2, c3)"
++        + "VALUES ('a', 'b', 'c'), ('A', 'B', 'C')")
++        .ok("INSERT OVERWRITE TABLE `TARGET`\n"
++            + "PARTITION (`D` = ''), (`H` = '') IF NOT EXISTS\n"
++            + "(`C1`, `C2`, `C3`)\n"
++            + "VALUES (ROW('a', 'b', 'c')),\n"
++            + "(ROW('A', 'B', 'C'))")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE TABLE TARGET\n"
++            +  "PARTITION (D = ''), (H = '') IF NOT EXISTS\n"
++            + "(C1, C2, C3)\n"
++            + "VALUES ('a', 'b', 'c'),\n"
++            + "('A', 'B', 'C')");
++  }
++
++  @Test void testInsertOverwriteDirectory() {
++    SqlDialect spark = SqlDialect.DatabaseProduct.SPARK.getDialect();
++    sql("INSERT OVERWRITE LOCAL DIRECTORY '/tmp/destination' "
++        + "USING parquet "
++        + "SELECT * FROM test_table")
++        .ok("INSERT OVERWRITE LOCAL DIRECTORY '/tmp/destination'\n"
++            + "USING `PARQUET`\n"
++            + "SELECT *\n"
++            + "FROM `TEST_TABLE`")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE LOCAL DIRECTORY '/tmp/destination'\n"
++            + "USING PARQUET\n"
++            + "SELECT *\n"
++            + "FROM TEST_TABLE");
++
++    sql("INSERT OVERWRITE DIRECTORY '/tmp/destination' "
++        + "USING parquet "
++        + "SELECT * FROM test_table")
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING `PARQUET`\n"
++            + "SELECT *\n"
++            + "FROM `TEST_TABLE`")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING PARQUET\n"
++            + "SELECT *\n"
++            + "FROM TEST_TABLE");
++
++    sql("INSERT OVERWRITE DIRECTORY '/tmp/destination' "
++        + "USING parquet "
++        + "OPTIONS (col1=1, col2=2, col3='test') "
++        + "SELECT * FROM test_table")
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING `PARQUET`\n"
++            + "OPTIONS (`COL1` = 1), (`COL2` = 2), (`COL3` = 'test')\n"
++            + "SELECT *\n"
++            + "FROM `TEST_TABLE`")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING PARQUET\n"
++            + "OPTIONS (COL1 = 1), (COL2 = 2), (COL3 = 'test')\n"
++            + "SELECT *\n"
++            + "FROM TEST_TABLE");
++
++    sql("INSERT OVERWRITE DIRECTORY '/tmp/destination' "
++        + "USING parquet "
++        + "OPTIONS (col1=1, col2=2, col3='test') "
++        + "VALUES ('a', 'b', 'c'), ('A', 'B', 'C')")
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING `PARQUET`\n"
++            + "OPTIONS (`COL1` = 1), (`COL2` = 2), (`COL3` = 'test')\n"
++            + "VALUES (ROW('a', 'b', 'c')),\n"
++            + "(ROW('A', 'B', 'C'))")
++        .withDialect(spark)
++        .ok("INSERT OVERWRITE DIRECTORY '/tmp/destination'\n"
++            + "USING PARQUET\n"
++            + "OPTIONS (COL1 = 1), (COL2 = 2), (COL3 = 'test')\n"
++            + "VALUES ('a', 'b', 'c'),\n"
++            + "('A', 'B', 'C')");
++  }
++
++
+   @Test void testArrayLiteralFromString() {
+     sql("select array '{1,2,3}'")
+         .ok("SELECT (ARRAY[1, 2, 3])");
+diff --git a/babel/src/test/java/org/apache/calcite/test/BabelTest.java b/babel/src/test/java/org/apache/calcite/test/BabelTest.java
+index 42166a1d0..7736e57a9 100644
+--- a/babel/src/test/java/org/apache/calcite/test/BabelTest.java
++++ b/babel/src/test/java/org/apache/calcite/test/BabelTest.java
+@@ -159,6 +159,51 @@ class BabelTest {
+         .fails("(?s).*Encountered \":\" at .*");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-4455">[CALCITE-4455]
++   * Babel parser support Spark INSERT OVERWRITE TABLE/DIRECTORY statement</a>. */
++  @Test void testInsertOverwriteTable() {
++    final SqlValidatorFixture v = Fixtures.forValidator()
++        .withParserConfig(config -> config
++            .withParserFactory(SqlBabelParserImpl.FACTORY))
++        .withConformance(SqlConformanceEnum.BABEL);
++    v.withSql("INSERT OVERWRITE TABLE EMPNULLABLES "
++            + "SELECT * FROM EMP")
++        .ok();
++
++    v.withSql("INSERT OVERWRITE TABLE EMPNULLABLES "
++            + "SELECT * FROM ^EMP2^")
++        .fails("Object 'EMP2' not found");
++
++    v.withSql("INSERT OVERWRITE TABLE EMPNULLABLES "
++            + "PARTITION (DEPTNO=1) IF NOT EXISTS "
++            + "(EMPNO, ENAME, JOB)"
++            + "VALUES (0, 'b', 'c'), (1, 'B', 'C')")
++        .ok();
++
++    v.withSql("INSERT OVERWRITE TABLE ^EMPNULLABLES2^ "
++            + "PARTITION (DEPTNO=1) IF NOT EXISTS "
++            + "(EMPNO, ENAME, JOB)"
++            + "VALUES (0, 'b', 'c'), (1, 'B', 'C')")
++        .fails("Object 'EMPNULLABLES2' not found");
++  }
++
++  @Test void testInsertOverwriteDirectory() {
++    final SqlValidatorFixture v = Fixtures.forValidator()
++        .withParserConfig(config -> config
++            .withParserFactory(SqlBabelParserImpl.FACTORY))
++        .withConformance(SqlConformanceEnum.BABEL);
++    v.withSql("INSERT OVERWRITE DIRECTORY '/tmp/destination' "
++            + "USING parquet "
++            + "SELECT * FROM EMP")
++        .ok();
++
++    v.withSql("INSERT OVERWRITE DIRECTORY '/tmp/destination' "
++            + "USING parquet "
++            + "SELECT * FROM ^EMP2^")
++        .fails("Object 'EMP2' not found");
++  }
++
+   /** Tests that DATEADD, DATEDIFF, DATEPART, DATE_PART allow custom time
+    * frames. */
+   @Test void testTimeFrames() {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlInsertOverwrite.java b/core/src/main/java/org/apache/calcite/sql/SqlInsertOverwrite.java
+new file mode 100644
+index 000000000..d04aa799e
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlInsertOverwrite.java
+@@ -0,0 +1,70 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.sql.validate.SqlValidator;
++import org.apache.calcite.sql.validate.SqlValidatorScope;
++
++import com.google.common.collect.ImmutableList;
++
++import java.util.List;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Base class for INSERT OVERWRITE TABLE and INSERT OVERWRITE DIRECTORY statements.
++ */
++public abstract class SqlInsertOverwrite extends SqlCall {
++  protected static final SqlOperator INSERT_OVERWRITE_OPERATOR =
++      new SqlSpecialOperator("INSERT_OVERWRITE", SqlKind.INSERT_OVERWRITE);
++
++  private final SqlOperator operator;
++  private final SqlNode target;
++  private final SqlNode source;
++
++  @Override public SqlOperator getOperator() {
++    return operator;
++  }
++
++  public SqlNode getTarget() {
++    return target;
++  }
++
++  public SqlNode getSource() {
++    return source;
++  }
++
++  /** Creates a SqlInsertOverwrite. */
++  protected SqlInsertOverwrite(SqlOperator operator,
++      SqlNode target,
++      SqlNode source,
++      SqlParserPos pos) {
++    super(pos);
++    this.operator = requireNonNull(operator, "operator");
++    this.target = requireNonNull(target, "target");
++    this.source =  requireNonNull(source, "source");
++  }
++
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableList.of(target, source);
++  }
++
++  @Override public void validate(SqlValidator validator, SqlValidatorScope scope) {
++    validator.validateInsertOverwrite(this);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index b2b5556c5..077da1666 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -506,6 +506,9 @@ public enum SqlKind {
+   /** Procedure call. */
+   PROCEDURE_CALL,
+ 
++  /** INSERT OVERWRITE statement. */
++  INSERT_OVERWRITE,
++
+   /** New specification. */
+   NEW_SPECIFICATION,
+ 
+@@ -1260,11 +1263,12 @@ public enum SqlKind {
+    * Category consisting of all DML operators.
+    *
+    * <p>Consists of:
+-   * {@link #INSERT},
+-   * {@link #UPDATE},
+    * {@link #DELETE},
++   * {@link #INSERT},
++   * {@link #INSERT_OVERWRITE},
+    * {@link #MERGE},
+-   * {@link #PROCEDURE_CALL}.
++   * {@link #PROCEDURE_CALL},
++   * {@link #UPDATE}.
+    *
+    * <p>NOTE jvs 1-June-2006: For now we treat procedure calls as DML;
+    * this makes it easy for JDBC clients to call execute or
+@@ -1273,7 +1277,7 @@ public enum SqlKind {
+    * we'll need to refine this.
+    */
+   public static final EnumSet<SqlKind> DML =
+-      EnumSet.of(INSERT, DELETE, UPDATE, MERGE, PROCEDURE_CALL);
++      EnumSet.of(INSERT, DELETE, UPDATE, MERGE, PROCEDURE_CALL, INSERT_OVERWRITE);
+ 
+   /**
+    * Category consisting of all DDL operators.
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
+index 71a5eebb2..bb4c2b9e4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.sql.SqlDynamicParam;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlInsert;
++import org.apache.calcite.sql.SqlInsertOverwrite;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlLiteral;
+ import org.apache.calcite.sql.SqlMatchRecognize;
+@@ -235,6 +236,13 @@ public interface SqlValidator {
+    */
+   void validateIntervalQualifier(SqlIntervalQualifier qualifier);
+ 
++  /**
++   * Validates an INSERT_OVERWRITE statement.
++   *
++   * @param insertOverwrite INSERT_OVERWRITE statement
++   */
++  void validateInsertOverwrite(SqlInsertOverwrite insertOverwrite);
++
+   /**
+    * Validates an INSERT statement.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 1e649a1f7..3d8480537 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -58,6 +58,7 @@ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlInsert;
++import org.apache.calcite.sql.SqlInsertOverwrite;
+ import org.apache.calcite.sql.SqlIntervalLiteral;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlJoin;
+@@ -3080,6 +3081,28 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       }
+       break;
+ 
++    case INSERT_OVERWRITE:
++      final SqlInsertOverwrite insertOverwrite = (SqlInsertOverwrite) node;
++      if (insertOverwrite.getTarget() instanceof SqlIdentifier) {
++        final InsertOverwriteNamesapce insertOverwriteNamesapce =
++            new InsertOverwriteNamesapce(
++                this,
++                insertOverwrite,
++                enclosingNode,
++                parentScope);
++        registerNamespace(usingScope, null, insertOverwriteNamesapce, forceNullable);
++      }
++      if (insertOverwrite.getSource() != null) {
++        registerQuery(
++            parentScope,
++            usingScope,
++            insertOverwrite.getSource(),
++            enclosingNode,
++            null,
++            false);
++      }
++      break;
++
+     default:
+       throw Util.unexpected(node.getKind());
+     }
+@@ -4862,6 +4885,41 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     setValidatedNodeType(insert, targetRowTypeToValidate);
+   }
+ 
++  @Override public void validateInsertOverwrite(SqlInsertOverwrite insertOverwrite) {
++    RelDataType targetRowType = null;
++    //  targetRowType will be null because
++    //  `INSERT OVERWRITE DIRECTORY '/path'` has no target table.
++    if (insertOverwrite.getTarget() instanceof SqlIdentifier) {
++      final SqlValidatorNamespace targetNamespace = getNamespaceOrThrow(insertOverwrite);
++      validateNamespace(targetNamespace, unknownType);
++      final RelOptTable relOptTable =
++          SqlValidatorUtil.getRelOptTable(targetNamespace,
++              catalogReader.unwrap(Prepare.CatalogReader.class),
++              null,
++              null);
++      final SqlValidatorTable table = relOptTable == null
++          ? getTable(targetNamespace)
++          : relOptTable.unwrapOrThrow(SqlValidatorTable.class);
++      targetRowType = table.getRowType();
++    }
++
++    // Validate source query and set node type.
++    final SqlNode source = insertOverwrite.getSource();
++    if (source instanceof SqlSelect) {
++      final SqlSelect sqlSelect = (SqlSelect) source;
++      validateSelect(sqlSelect, unknownType);
++    } else if (source != null) {
++      final SqlValidatorScope scope = scopes.get(source);
++      validateQuery(source,
++          requireNonNull(scope, "scope"),
++          unknownType);
++    }
++    RelDataType realTargetRowType = targetRowType != null
++        ? targetRowType
++        : getValidatedNodeType(source);
++    setValidatedNodeType(insertOverwrite, realTargetRowType);
++  }
++
+   /**
+    * Validates insert values against the constraint of a modifiable view.
+    *
+@@ -6425,6 +6483,23 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++  /**
++   * Namespace for an INSERT_OVERWRITE statement.
++   */
++  public static class InsertOverwriteNamesapce extends DmlNamespace {
++    private final SqlInsertOverwrite node;
++
++    protected InsertOverwriteNamesapce(SqlValidatorImpl validator, SqlInsertOverwrite node,
++        SqlNode enclosingNode, SqlValidatorScope parentScope) {
++      super(validator, node.getTarget(), enclosingNode, parentScope);
++      this.node = requireNonNull(node, "node");
++    }
++
++    @Override public @Nullable SqlNode getNode() {
++      return node;
++    }
++  }
++
+   /**
+    * Namespace for an INSERT statement.
+    */

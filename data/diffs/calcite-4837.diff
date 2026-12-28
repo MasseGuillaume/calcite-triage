@@ -1,0 +1,206 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 42afb720f..491fd32ac 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -496,6 +496,7 @@ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NOT_EQUALS;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NOT_SUBMULTISET_OF;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NTH_VALUE;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NTILE;
++import static org.apache.calcite.sql.fun.SqlStdOperatorTable.NULLIF;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.OCTET_LENGTH;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.OR;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.OVERLAY;
+@@ -1033,6 +1034,8 @@ public class RexImpTable {
+ 
+       defineMethod(AGE, BuiltInMethod.AGE.method, NullPolicy.STRICT);
+ 
++      define(NULLIF, new NullifImplementor());
++
+       // Boolean operators
+       define(IS_NULL, new IsNullImplementor());
+       define(IS_NOT_NULL, new IsNotNullImplementor());
+@@ -1042,6 +1045,7 @@ public class RexImpTable {
+       define(IS_NOT_FALSE, new IsNotFalseImplementor());
+       define(IS_NOT_DISTINCT_FROM, new IsNotDistinctFromImplementor());
+       define(IS_DISTINCT_FROM, new IsDistinctFromImplementor());
++      define(NULLIF, new NullifImplementor());
+ 
+       // LIKE, ILIKE, RLIKE and SIMILAR
+       defineReflective(LIKE, BuiltInMethod.LIKE.method,
+@@ -3707,6 +3711,34 @@ public class RexImpTable {
+     }
+   }
+ 
++  /** Implementor for the SQL {@code NULLIF} operator. */
++  private static class NullifImplementor extends AbstractRexCallImplementor {
++    NullifImplementor() {
++      super("nullif", NullPolicy.ARG0, false);
++    }
++    @Override Expression implementSafe(final RexToLixTranslator translator,
++        final RexCall call, final List<Expression> argValueList) {
++      final Expression arg0 = argValueList.get(0);
++      final Expression arg1 = argValueList.get(1);
++      final Expression isEqual;
++      if (Primitive.is(arg0.getType()) && Primitive.is(arg1.getType())) {
++        isEqual = Expressions.equal(arg0, arg1);
++      } else {
++        final Expression boxedArg0 = Primitive.is(arg0.getType())
++            ? Expressions.box(arg0) : arg0;
++        final Expression boxedArg1 = Primitive.is(arg1.getType())
++            ? Expressions.box(arg1) : arg1;
++        isEqual =
++            Expressions.call(SqlFunctions.class, "eqAny", boxedArg0, boxedArg1);
++      }
++      // Box arg0 if it's a primitive type, so that the ternary expression
++      // can return null (Object) or the boxed value consistently
++      final Expression resultArg0 = Primitive.is(arg0.getType())
++          ? Expressions.box(arg0) : arg0;
++      return Expressions.condition(isEqual, NULL_EXPR, resultArg0);
++    }
++  }
++
+   /** Implementor for the {@code REINTERPRET} internal SQL operator. */
+   private static class ReinterpretImplementor extends AbstractRexCallImplementor {
+     ReinterpretImplementor() {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlNullifFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlNullifFunction.java
+index b34e7d158..d0b1a2a54 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlNullifFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlNullifFunction.java
+@@ -33,6 +33,7 @@ import java.util.List;
+ /**
+  * The <code>NULLIF</code> function.
+  */
++@Deprecated
+ public class SqlNullifFunction extends SqlFunction {
+   //~ Constructors -----------------------------------------------------------
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index 2a26a7892..04c88cb8e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -2052,7 +2052,10 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+           OperandTypes.NILADIC)
+           .withFunctionType(SqlFunctionCategory.MATCH_RECOGNIZE);
+ 
+-  public static final SqlFunction NULLIF = new SqlNullifFunction();
++  public static final SqlBasicFunction NULLIF =
++       SqlBasicFunction.create("NULLIF", SqlKind.NULLIF,
++      ReturnTypes.ARG0_FORCE_NULLABLE,
++      OperandTypes.COMPARABLE_UNORDERED_COMPARABLE_UNORDERED);
+ 
+   /**
+    * The COALESCE builtin function.
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 410543122..bd7b2ec46 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -11914,4 +11914,27 @@ class RelToSqlConverterTest {
+         .ok(expected2);
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7438">[CALCITE-7438]
++   Do not rewrite NULLIF to a CASE expression </a>. */
++  @Test void testNullIfAgg() {
++    final String query = "select NULLIF(count(\"brand_name\"),1), "
++        + "NULLIF(count(\"brand_name\") + 1,1) "
++        + "from \"product\"";
++    final String expected = "SELECT NULLIF(COUNT(\"brand_name\"), 1), "
++        + "NULLIF(COUNT(\"brand_name\") + 1, 1)\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).withLibrary(SqlLibrary.POSTGRESQL).withPostgresql().ok(expected);
++  }
++
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7438">[CALCITE-7438]
++   Do not rewrite NULLIF to a CASE expression </a>. */
++  @Test void testNullIfAddition() {
++    final String query = "select NULLIF(\"cases_per_pallet\" + 1,1) from \"product\"";
++    final String expected = "SELECT NULLIF(\"cases_per_pallet\" + 1, 1)\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).withLibrary(SqlLibrary.POSTGRESQL).withPostgresql().ok(expected);
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index f438a0ad9..5f34c0221 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -3770,7 +3770,7 @@ public class RelMetadataTest {
+     RelOptPredicateList list = mq.getPulledUpPredicates(rel);
+     // Uses "IS NOT DISTINCT FROM" rather than "=" because cannot guarantee not null.
+     assertThat(list.pulledUpPredicates,
+-        sortsAs("[IS NULL($0)]"));
++        sortsAs("[IS NOT DISTINCT FROM($0, NULLIF(1, 1))]"));
+   }
+ 
+   @Test void testPullUpPredicatesFromUnion0() {
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index a16c92009..b7bec2cf7 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -1191,7 +1191,7 @@ LogicalAggregate(group=[{0}], EXPR$1=[SUM($1)])
+   LogicalUnion(all=[true])
+     LogicalProject(DEPTNO=[$7], T=[1])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-    LogicalProject(DEPTNO=[$7], T=[CASE(=($5, 0), null:INTEGER, $5)])
++    LogicalProject(DEPTNO=[$7], T=[NULLIF($5, 0)])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+@@ -1203,7 +1203,7 @@ LogicalAggregate(group=[{0}], EXPR$1=[SUM($1)])
+       LogicalProject(DEPTNO=[$7], T=[1])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalAggregate(group=[{0}], EXPR$1=[SUM($1)])
+-      LogicalProject(DEPTNO=[$7], T=[CASE(=($5, 0), null:INTEGER, $5)])
++      LogicalProject(DEPTNO=[$7], T=[NULLIF($5, 0)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+     </Resource>
+@@ -8071,7 +8071,7 @@ empnullables t2 on nullif(t1.ename, t2.ename) = 'abc']]>
+     <Resource name="planBefore">
+       <![CDATA[
+ LogicalProject(DEPTNO=[$7])
+-  LogicalJoin(condition=[=(CASE(=($1, $10), null:VARCHAR(20), $1), 'abc')], joinType=[inner])
++  LogicalJoin(condition=[=(NULLIF($1, $10), 'abc')], joinType=[inner])
+     LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
+     LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
+ ]]>
+@@ -8079,7 +8079,7 @@ LogicalProject(DEPTNO=[$7])
+     <Resource name="planAfter">
+       <![CDATA[
+ LogicalProject(DEPTNO=[$7])
+-  LogicalJoin(condition=[=(CASE(=($1, $10), null:VARCHAR(20), $1), 'abc')], joinType=[inner])
++  LogicalJoin(condition=[=(NULLIF($1, $10), 'abc')], joinType=[inner])
+     LogicalFilter(condition=[IS NOT NULL($1)])
+       LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
+     LogicalTableScan(table=[[CATALOG, SALES, EMPNULLABLES]])
+diff --git a/core/src/test/resources/sql/agg.iq b/core/src/test/resources/sql/agg.iq
+index 5478f6bb6..238b4af07 100644
+--- a/core/src/test/resources/sql/agg.iq
++++ b/core/src/test/resources/sql/agg.iq
+@@ -2711,7 +2711,7 @@ from (values (1,2),(3,4));
+ (1 row)
+ 
+ !ok
+-EnumerableCalc(expr#0=[{inputs}], expr#1=[0:BIGINT], expr#2=[=($t0, $t1)], expr#3=[null:BIGINT], expr#4=[CASE($t2, $t3, $t0)], EXPR$0=[$t4])
++EnumerableCalc(expr#0=[{inputs}], expr#1=[0], expr#2=[NULLIF($t0, $t1)], EXPR$0=[$t2])
+   EnumerableAggregate(group=[{}], agg#0=[COUNT($0)])
+     EnumerableAggregate(group=[{0}])
+       EnumerableValues(tuples=[[{ '1' }, { '1' }]])
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 41b45d3c7..ccb81a5fa 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -11010,10 +11010,8 @@ public class SqlOperatorTest {
+     f.checkNull("nullif(cast(null as varchar(1)),'a')");
+     f.checkNull("nullif(cast(null as numeric(4,3)), 4.3)");
+ 
+-    // Error message reflects the fact that Nullif is expanded before it is
+-    // validated (like a C macro). Not perfect, but good enough.
+     f.checkFails("1 + ^nullif(1, date '2005-8-4')^ + 2",
+-        "(?s)Cannot apply '=' to arguments of type '<INTEGER> = <DATE>'\\..*",
++        "(?s)Cannot apply 'NULLIF' to arguments of type 'NULLIF\\(<INTEGER>, <DATE>\\)'\\..*",
+         false);
+ 
+     f.checkFails("1 + ^nullif(1, 2, 3)^ + 2",

@@ -1,0 +1,913 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 181a9f321..725c346c7 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -97,6 +97,7 @@ import static org.apache.calcite.sql.fun.SqlLibraryOperators.DAYNAME;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.DIFFERENCE;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.FROM_BASE64;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_DEPTH;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_EXTRACT;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_KEYS;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_LENGTH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.JSON_PRETTY;
+@@ -529,6 +530,7 @@ public class RexImpTable {
+     defineMethod(JSON_QUERY, BuiltInMethod.JSON_QUERY.method, NullPolicy.ARG0);
+     defineMethod(JSON_TYPE, BuiltInMethod.JSON_TYPE.method, NullPolicy.ARG0);
+     defineMethod(JSON_DEPTH, BuiltInMethod.JSON_DEPTH.method, NullPolicy.ARG0);
++    defineMethod(JSON_EXTRACT, BuiltInMethod.JSON_EXTRACT.method, NullPolicy.ARG0);
+     defineMethod(JSON_KEYS, BuiltInMethod.JSON_KEYS.method, NullPolicy.ARG0);
+     defineMethod(JSON_PRETTY, BuiltInMethod.JSON_PRETTY.method, NullPolicy.ARG0);
+     defineMethod(JSON_LENGTH, BuiltInMethod.JSON_LENGTH.method, NullPolicy.ARG0);
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 3c394226b..6f7846cc4 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -886,7 +886,7 @@ public interface CalciteResource {
+   @BaseMessage("Not a valid input for JSON_KEYS: ''{0}''")
+   ExInst<CalciteException> invalidInputForJsonKeys(String value);
+ 
+-  @BaseMessage("Invalid input for JSON_REMOVE: document: ''{0}'', jsonpath expressions: ''{1}''")
++  @BaseMessage("Not a valid input for JSON_REMOVE: document: ''{0}'', jsonpath expressions: ''{1}''")
+   ExInst<CalciteException> invalidInputForJsonRemove(String value, String pathSpecs);
+ 
+   @BaseMessage("Not a valid input for JSON_STORAGE_SIZE: ''{0}''")
+@@ -894,6 +894,9 @@ public interface CalciteResource {
+ 
+   @BaseMessage("Not a valid input for REGEXP_REPLACE: ''{0}''")
+   ExInst<CalciteException> invalidInputForRegexpReplace(String value);
++
++  @BaseMessage("Not a valid input for JSON_EXTRACT: document: ''{0}'', jsonpath expressions: ''{1}''")
++  ExInst<CalciteException> invalidInputForJsonExtract(String jsonDoc, String pathSpecs);
+ }
+ 
+ // End CalciteResource.java
+diff --git a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+index f77b87eca..9f8cf048d 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+@@ -644,6 +644,35 @@ public class JsonFunctions {
+     }
+   }
+ 
++  public static String jsonExtract(String input, String... pathSpecs) {
++    return jsonExtract(jsonValueExpression(input), pathSpecs);
++  }
++
++  public static String jsonExtract(JsonValueContext input, String... pathSpecs) {
++    try {
++      DocumentContext ctx = JsonPath.parse(input.obj,
++          Configuration
++              .builder()
++              .options(Option.SUPPRESS_EXCEPTIONS)
++              .jsonProvider(JSON_PATH_JSON_PROVIDER)
++              .mappingProvider(JSON_PATH_MAPPING_PROVIDER)
++              .build());
++      List<Object> arrayList = new ArrayList<Object>();
++      Object value;
++      for (String pathSpec : pathSpecs) {
++        value = ctx.read(pathSpec);
++        if (pathSpec != null && value != null) {
++          arrayList.add(value);
++        }
++      }
++      return arrayList.size() > 0
++          ? pathSpecs.length == 1 ? jsonize(arrayList.get(0)) : jsonize(arrayList) : null;
++    } catch (Exception ex) {
++      throw RESOURCE.invalidInputForJsonExtract(
++          input.toString(), Arrays.toString(pathSpecs)).ex();
++    }
++  }
++
+   public static boolean isJsonValue(String input) {
+     try {
+       dejsonize(input);
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlDatePartFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlDatePartFunction.java
+index e6c5bde48..f7e39f86c 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlDatePartFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlDatePartFunction.java
+@@ -73,8 +73,14 @@ public class SqlDatePartFunction extends SqlFunction {
+ 
+   public boolean checkOperandTypes(SqlCallBinding callBinding,
+       boolean throwOnFailure) {
+-    return OperandTypes.DATETIME.checkSingleOperandType(callBinding,
+-        callBinding.operand(0), 0, throwOnFailure);
++    // Use #checkOperandTypes instead of #checkSingleOperandType to enable implicit
++    // type coercion. REVIEW Danny 2019-09-10, because we declare that the operand
++    // type family is DATETIME, that means it allows arguments of type DATE, TIME
++    // or TIMESTAMP, so actually we can not figure out which type we want precisely.
++    // For example, the YEAR(date) function, it actually allows a DATE/TIMESTAMP operand,
++    // but we declare the required operand type family to be DATETIME.
++    // We just need some refactoring for the SqlDatePartFunction.
++    return OperandTypes.DATETIME.checkOperandTypes(callBinding, throwOnFailure);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlDotOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlDotOperator.java
+index 3739a40ff..b145a7634 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlDotOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlDotOperator.java
+@@ -143,6 +143,8 @@ public class SqlDotOperator extends SqlSpecialOperator {
+     }
+     final RelDataType operandType = callBinding.getOperandType(0);
+     final SqlSingleOperandTypeChecker checker = getChecker(operandType);
++    // Actually operand0 always comes from parsing the SqlIdentifier, so there
++    // is no need to make implicit type coercion.
+     return checker.checkSingleOperandType(callBinding, right, 0,
+         throwOnFailure);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonExtractFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonExtractFunction.java
+new file mode 100644
+index 000000000..9dc5f0d05
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonExtractFunction.java
+@@ -0,0 +1,80 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.fun;
++
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlCallBinding;
++import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.SqlFunctionCategory;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlOperandCountRange;
++import org.apache.calcite.sql.type.OperandTypes;
++import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlOperandTypeChecker;
++import org.apache.calcite.sql.type.SqlTypeFamily;
++import org.apache.calcite.sql.type.SqlTypeTransforms;
++import org.apache.calcite.sql.validate.SqlValidator;
++
++import java.util.Locale;
++
++/**
++ * The <code>JSON_EXTRACT</code> function.
++ */
++public class SqlJsonExtractFunction extends SqlFunction {
++
++  public SqlJsonExtractFunction() {
++    super("JSON_EXTRACT",
++        SqlKind.OTHER_FUNCTION,
++        ReturnTypes.cascade(ReturnTypes.VARCHAR_2000,
++            SqlTypeTransforms.FORCE_NULLABLE),
++        null,
++        null,
++        SqlFunctionCategory.SYSTEM);
++  }
++
++  @Override public SqlOperandCountRange getOperandCountRange() {
++    return SqlOperandCountRanges.from(2);
++  }
++
++  @Override protected void checkOperandCount(SqlValidator validator,
++      SqlOperandTypeChecker argType, SqlCall call) {
++    assert call.operandCount() >= 2;
++  }
++
++  @Override public boolean checkOperandTypes(SqlCallBinding callBinding, boolean throwOnFailure) {
++    final int operandCount = callBinding.getOperandCount();
++    if (!OperandTypes.ANY.checkSingleOperandType(
++        callBinding, callBinding.operand(0), 0, throwOnFailure)) {
++      return false;
++    }
++    for (int i = 1; i < operandCount; i++) {
++      if (!OperandTypes.CHARACTER.checkSingleOperandType(
++          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  @Override public String getAllowedSignatures(String opNameToUse) {
++    return String.format(Locale.ROOT, "'%s(<%s>, <%s>, <%s>...)'", getName(), SqlTypeFamily.ANY,
++        SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER);
++  }
++}
++
++// End SqlJsonExtractFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonRemoveFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonRemoveFunction.java
+index 3e7cb8561..b9fac789d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonRemoveFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlJsonRemoveFunction.java
+@@ -55,13 +55,12 @@ public class SqlJsonRemoveFunction extends SqlFunction {
+         callBinding, callBinding.operand(0), 0, throwOnFailure)) {
+       return false;
+     }
++    final SqlTypeFamily[] families = new SqlTypeFamily[operandCount];
++    families[0] = SqlTypeFamily.ANY;
+     for (int i = 1; i < operandCount; i++) {
+-      if (!OperandTypes.CHARACTER.checkSingleOperandType(
+-          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
+-        return false;
+-      }
++      families[i] = SqlTypeFamily.CHARACTER;
+     }
+-    return true;
++    return OperandTypes.family(families).checkOperandTypes(callBinding, throwOnFailure);
+   }
+ 
+   @Override public String getAllowedSignatures(String opNameToUse) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index 51047fc60..c7995ad98 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -188,6 +188,9 @@ public abstract class SqlLibraryOperators {
+           ReturnTypes.VARCHAR_2000, null, OperandTypes.DATETIME,
+           SqlFunctionCategory.TIMEDATE);
+ 
++  @LibraryOperator(libraries = {MYSQL})
++  public static final SqlFunction JSON_EXTRACT = new SqlJsonExtractFunction();
++
+   @LibraryOperator(libraries = {MYSQL, POSTGRESQL})
+   public static final SqlFunction LEFT =
+       new SqlFunction("LEFT", SqlKind.OTHER_FUNCTION,
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpReplaceFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpReplaceFunction.java
+index 61a1e6788..f44428502 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpReplaceFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlRegexpReplaceFunction.java
+@@ -24,9 +24,13 @@ import org.apache.calcite.sql.SqlOperandCountRange;
+ import org.apache.calcite.sql.type.OperandTypes;
+ import org.apache.calcite.sql.type.ReturnTypes;
+ import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeTransforms;
+ 
++import java.util.ArrayList;
++import java.util.List;
++
+ /**
+  * The REGEXP_REPLACE(source_string, pattern, replacement [, pos, occurrence, match_type])
+  * searches for a regular expression pattern and replaces every occurrence of the pattern
+@@ -50,27 +54,28 @@ public class SqlRegexpReplaceFunction extends SqlFunction {
+ 
+   @Override public boolean checkOperandTypes(SqlCallBinding callBinding, boolean throwOnFailure) {
+     final int operandCount = callBinding.getOperandCount();
+-    for (int i = 0; i < 3; i++) {
+-      if (!OperandTypes.STRING.checkSingleOperandType(
+-          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
+-        return false;
+-      }
++    assert operandCount >= 3;
++    if (operandCount == 3) {
++      return OperandTypes.STRING_STRING_STRING
++          .checkOperandTypes(callBinding, throwOnFailure);
+     }
++    final List<SqlTypeFamily> families = new ArrayList<>();
++    families.add(SqlTypeFamily.STRING);
++    families.add(SqlTypeFamily.STRING);
++    families.add(SqlTypeFamily.STRING);
+     for (int i = 3; i < operandCount; i++) {
+-      if (i == 3 && !OperandTypes.INTEGER.checkSingleOperandType(
+-          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
+-        return false;
++      if (i == 3) {
++        families.add(SqlTypeFamily.INTEGER);
+       }
+-      if (i == 4 && !OperandTypes.INTEGER.checkSingleOperandType(
+-          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
+-        return false;
++      if (i == 4) {
++        families.add(SqlTypeFamily.INTEGER);
+       }
+-      if (i == 5 && !OperandTypes.STRING.checkSingleOperandType(
+-          callBinding, callBinding.operand(i), 0, throwOnFailure)) {
+-        return false;
++      if (i == 5) {
++        families.add(SqlTypeFamily.STRING);
+       }
+     }
+-    return true;
++    return OperandTypes.family(families.toArray(new SqlTypeFamily[0]))
++        .checkOperandTypes(callBinding, throwOnFailure);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+index d803beb1b..9c178889d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlStdOperatorTable.java
+@@ -1333,6 +1333,9 @@ public class SqlStdOperatorTable extends ReflectiveSqlOperatorTable {
+   @Deprecated // to be removed before 2.0
+   public static final SqlFunction JSON_STORAGE_SIZE = SqlLibraryOperators.JSON_STORAGE_SIZE;
+ 
++  @Deprecated // to be removed before 2.0
++  public static final SqlFunction JSON_EXTRACT = SqlLibraryOperators.JSON_EXTRACT;
++
+   public static final SqlJsonArrayAggAggFunction JSON_ARRAYAGG =
+       new SqlJsonArrayAggAggFunction(SqlKind.JSON_ARRAYAGG,
+           SqlJsonConstructorNullClause.ABSENT_ON_NULL);
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlSubstringFunction.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlSubstringFunction.java
+index 631e7782e..93d211bb5 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlSubstringFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlSubstringFunction.java
+@@ -28,14 +28,15 @@ import org.apache.calcite.sql.SqlOperandCountRange;
+ import org.apache.calcite.sql.SqlOperatorBinding;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.type.FamilyOperandTypeChecker;
+ import org.apache.calcite.sql.type.OperandTypes;
+ import org.apache.calcite.sql.type.ReturnTypes;
+ import org.apache.calcite.sql.type.SqlOperandCountRanges;
++import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
+ import org.apache.calcite.sql.validate.SqlValidator;
+-import org.apache.calcite.sql.validate.SqlValidatorScope;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
+@@ -95,68 +96,36 @@ public class SqlSubstringFunction extends SqlFunction {
+   public boolean checkOperandTypes(
+       SqlCallBinding callBinding,
+       boolean throwOnFailure) {
+-    SqlValidator validator = callBinding.getValidator();
+-    SqlValidatorScope scope = callBinding.getScope();
+-
+-    final List<SqlNode> operands = callBinding.operands();
++    List<SqlNode> operands = callBinding.operands();
+     int n = operands.size();
+     assert (3 == n) || (2 == n);
+-    if (!OperandTypes.STRING.checkSingleOperandType(
+-        callBinding,
+-        operands.get(0),
+-        0,
+-        throwOnFailure)) {
+-      return false;
+-    }
+     if (2 == n) {
+-      if (!OperandTypes.NUMERIC.checkSingleOperandType(
+-          callBinding,
+-          operands.get(1),
+-          0,
+-          throwOnFailure)) {
++      return OperandTypes.family(SqlTypeFamily.STRING, SqlTypeFamily.NUMERIC)
++          .checkOperandTypes(callBinding, throwOnFailure);
++    } else {
++      final FamilyOperandTypeChecker checker1 = OperandTypes.STRING_STRING_STRING;
++      final FamilyOperandTypeChecker checker2 = OperandTypes.family(
++          SqlTypeFamily.STRING,
++          SqlTypeFamily.NUMERIC,
++          SqlTypeFamily.NUMERIC);
++      // Put the STRING_NUMERIC_NUMERIC checker first because almost every other type
++      // can be coerced to STRING.
++      if (!OperandTypes.or(checker2, checker1)
++          .checkOperandTypes(callBinding, throwOnFailure)) {
+         return false;
+       }
+-    } else {
+-      RelDataType t1 = validator.deriveType(scope, operands.get(1));
+-      RelDataType t2 = validator.deriveType(scope, operands.get(2));
+-
++      // Reset the operands because they may be coerced during
++      // implicit type coercion.
++      operands = callBinding.getCall().getOperandList();
++      final SqlValidator validator = callBinding.getValidator();
++      final RelDataType t1 = validator.deriveType(callBinding.getScope(), operands.get(1));
++      final RelDataType t2 = validator.deriveType(callBinding.getScope(), operands.get(2));
+       if (SqlTypeUtil.inCharFamily(t1)) {
+-        if (!OperandTypes.STRING.checkSingleOperandType(
+-            callBinding,
+-            operands.get(1),
+-            0,
+-            throwOnFailure)) {
+-          return false;
+-        }
+-        if (!OperandTypes.STRING.checkSingleOperandType(
+-            callBinding,
+-            operands.get(2),
+-            0,
+-            throwOnFailure)) {
+-          return false;
+-        }
+-
+         if (!SqlTypeUtil.isCharTypeComparable(callBinding, operands,
+             throwOnFailure)) {
+           return false;
+         }
+-      } else {
+-        if (!OperandTypes.NUMERIC.checkSingleOperandType(
+-            callBinding,
+-            operands.get(1),
+-            0,
+-            throwOnFailure)) {
+-          return false;
+-        }
+-        if (!OperandTypes.NUMERIC.checkSingleOperandType(
+-            callBinding,
+-            operands.get(2),
+-            0,
+-            throwOnFailure)) {
+-          return false;
+-        }
+       }
+-
+       if (!SqlTypeUtil.inSameFamily(t1, t2)) {
+         if (throwOnFailure) {
+           throw callBinding.newValidationSignatureError();
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/SqlSingleOperandTypeChecker.java b/core/src/main/java/org/apache/calcite/sql/type/SqlSingleOperandTypeChecker.java
+index 5b194d044..2371b58cc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/SqlSingleOperandTypeChecker.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/SqlSingleOperandTypeChecker.java
+@@ -46,6 +46,13 @@ public interface SqlSingleOperandTypeChecker extends SqlOperandTypeChecker {
+    * <code>iFormalOperand</code> would be zero, even though the position of Z
+    * within call C is two.
+    *
++   * <p>Caution that we could not(shouldn't) implement implicit type coercion for this checker,
++   * implicit type coercion has side effect(modify the AST), if this single operand checker is
++   * subsumed in a composite rule(OR or AND), we can not make any side effect if we
++   * can not make sure that all the single operands type check are passed(with type coercion).
++   * But there is an exception: only if the call has just one operand, for this case,
++   * use {@link SqlOperandTypeChecker#checkOperandTypes} instead.
++   *
+    * @param callBinding    description of the call being checked; this is only
+    *                       provided for context when throwing an exception; the
+    *                       implementation should <em>NOT</em> examine the
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercion.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercion.java
+index 4b759b1b8..0bceb203b 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercion.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercion.java
+@@ -27,7 +27,7 @@ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ import java.util.List;
+ 
+ /**
+- * Default Strategies to coerce differing types that participate in
++ * Default strategies to coerce differing types that participate in
+  * operations into compatible ones.
+  *
+  * <p>Notes about type widening / tightest common types: Broadly, there are two cases that need
+@@ -65,19 +65,19 @@ public interface TypeCoercion {
+   /**
+    * Similar to {@link #getWiderTypeForTwo}, but can handle
+    * sequence types. {@link #getWiderTypeForTwo} doesn't satisfy the associative law,
+-   * i.e. (a op b) op c may not equal to a op (b op c). This is only a problem for StringType or
+-   * nested StringType in collection type like Array. Excluding these types,
++   * i.e. (a op b) op c may not equal to a op (b op c). This is only a problem for STRING or
++   * nested STRING in collection type like ARRAY. Excluding these types,
+    * {@link #getWiderTypeForTwo} satisfies the associative law. For instance,
+    * (DATE, INTEGER, VARCHAR) should have VARCHAR as the wider common type.
+    */
+   RelDataType getWiderTypeFor(List<RelDataType> typeList, boolean stringPromotion);
+ 
+   /**
+-   * Finds a wider type when one or both types are decimal type.
++   * Finds a wider type when one or both types are DECIMAL type.
+    * If the wider decimal type's precision/scale exceeds system limitation,
+    * this rule will truncate the decimal type to the max precision/scale.
+-   * For decimal and fractional types, returns a decimal type
+-   * which has the higher precision of the two.
++   * For DECIMAL and fractional types, returns a DECIMAL
++   * that has the higher precision of the two.
+    *
+    * <p>The default implementation depends on the max precision/scale of the type system,
+    * you can override it based on the specific system requirement in
+@@ -86,8 +86,8 @@ public interface TypeCoercion {
+   RelDataType getWiderTypeForDecimal(RelDataType type1, RelDataType type2);
+ 
+   /**
+-   * Determines common type for a comparison operator whose operands are String type and the
+-   * other(non String type) type.
++   * Determines common type for a comparison operator whose operands are STRING type and the
++   * other(non STRING type) type.
+    */
+   RelDataType commonTypeForBinaryComparison(RelDataType type1, RelDataType type2);
+ 
+@@ -128,22 +128,23 @@ public interface TypeCoercion {
+    * Type coercion with inferred type from passed in arguments and the {@link SqlTypeFamily}
+    * defined in the checkers, e.g. the {@link org.apache.calcite.sql.type.FamilyOperandTypeChecker}.
+    *
+-   * <p>Caution that We do not cast from numeric if desired type family is also
++   * <p>Caution that we do not cast from NUMERIC if desired type family is also
+    * {@link SqlTypeFamily#NUMERIC}.
+    *
+    * <p>If the {@link org.apache.calcite.sql.type.FamilyOperandTypeChecker}s are subsumed in a
+    * {@link org.apache.calcite.sql.type.CompositeOperandTypeChecker}, check them based on
+-   * their combination order. i.e. If we allows a (numeric, numeric) OR (string, numeric) family
+-   * but with arguments (op1, op2) of types (varchar(20), boolean), try to coerce op1
+-   * to numeric and op2 to numeric if the type coercion rules allow it, or else try to coerce
+-   * op2 to numeric and keep op1 the type as it is.
++   * their combination order. i.e. If we allow a NUMERIC_NUMERIC OR STRING_NUMERIC family
++   * composition and are with arguments (op1: VARCHAR(20), op2: BOOLEAN), try to coerce both op1
++   * and op2 to NUMERIC if the type coercion rules allow it, or else try to coerce
++   * op2 to NUMERIC and keep op1 the type as it is.
+    *
+    * <p>This is also very interrelated to the
+    * composition predicate for the checkers, if the predicate is AND, we would fail fast
+    * if the first family type coercion fails.
+-   * @param binding          call binding.
+-   * @param operandTypes     Types of the operands passed in.
+-   * @param expectedFamilies Expected SqlTypeFamily list by user specified.
++   *
++   * @param binding          Call binding
++   * @param operandTypes     Types of the operands passed in
++   * @param expectedFamilies Expected SqlTypeFamily list by user specified
+    * @return true if we successfully do any implicit cast.
+    */
+   boolean builtinFunctionCoercion(
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+index 0a2a5d716..8ec326cba 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+@@ -58,14 +58,14 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+    * <pre>
+    *
+    *       type1, type2  type3       select a, b, c from t1
+-   *         |      |      |
+-   *       type4  type5  type6              union
+-   *         |      |      |
++   *          \      \      \
++   *         type4  type5  type6              UNION
++   *          /      /      /
+    *       type7  type8  type9       select d, e, f from t2
+    * </pre>
+    * For struct type (type1, type2, type3) union type (type4, type5, type6),
+    * infer the first result column type type7 as the wider type of type1 and type4,
+-   * the second column type as the wider type of type2 and type5 and so forth.
++   * the second column type as the wider type of type2 and type5 and so on.
+    *
+    * @param scope       validator scope
+    * @param query       query node to update the field type for
+@@ -111,7 +111,7 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+   }
+ 
+   /**
+-   * Coerce operands in binary arithmetic expressions to Numeric types.
++   * Coerce operands in binary arithmetic expressions to NUMERIC types.
+    *
+    * <p>Rules:</p>
+    * <ul>
+@@ -192,7 +192,7 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+   }
+ 
+   /**
+-   * For numeric and string operands, cast string to data type of the other operand.
++   * For NUMERIC and STRING operands, cast STRING to data type of the other operand.
+    **/
+   protected boolean binaryArithmeticWithStrings(
+       SqlCallBinding binding,
+@@ -224,7 +224,7 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+   }
+ 
+   /**
+-   * Datetime and string equality: cast string type to datetime type, SqlToRelConverter already
++   * Datetime and STRING equality: cast STRING type to datetime type, SqlToRelConverter already
+    * make the conversion but we still keep this interface overridable
+    * so user can have their custom implementation.
+    */
+@@ -346,7 +346,7 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+   /**
+    * STRATEGIES
+    *
+-   * <p>with/Without subquery:</p>
++   * <p>With(Without) subquery:</p>
+    * <ul>
+    * <li>With subquery: find the common type through comparing the left hand side (LHS)
+    * expression types with corresponding right hand side (RHS) expression derived
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/package-info.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/package-info.java
+index 055203545..4fb46fec2 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/package-info.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/package-info.java
+@@ -16,7 +16,7 @@
+  */
+ 
+ /**
+- * Sql implicit type cast.
++ * <h1>SQL Implicit Type Cast</h1>
+  * <h2>Work Flow</h2>
+  * This package contains rules for implicit type coercion, it works during the process of sql
+  * validation. The transformation entrance are all kinds of checkers. i.e.
+@@ -47,30 +47,30 @@
+  *   the exception as is before.</li>
+  * </ul>
+  *
+- * <p> For some cases, although the validation passes, we still need the type coercion, e.g. for
++ * <p>For some cases, although the validation passes, we still need the type coercion, e.g. for
+  * expression 1 &gt; '1', Calcite will just return false without type coercion, we do type coercion
+  * eagerly here: the result expression would be transformed to "1 &gt; cast('1' as int)" and
+  * the result would be true.
+  *
+- * <h2>Conversion Expressions</h2>
++ * <h2>Conversion SQL Contexts</h2>
+  * The supported conversion contexts are:
+  * <a href="https://docs.google.com/document/d/1g2RUnLXyp_LjUlO-wbblKuP5hqEu3a_2Mt2k4dh6RwU/edit?usp=sharing">Conversion Expressions</a>
+- * <p>Strategies for finding common type:</p>
++ * <p>Strategies for Finding Common Type:</p>
+  * <ul>
+  *   <li>If the operator has expected data types, just take them as the desired one. i.e. the UDF.
+  *   </li>
+  *   <li>If there is no expected data type but data type families are registered, try to coerce
+- *   operand to the family's default data type, i.e. the String family will have a VARCHAR type.
++ *   operand to the family's default data type, i.e. the STRING family will have a VARCHAR type.
+  *   </li>
+  *   <li>If neither expected data type nor families are specified, try to find the tightest common
+- *   type of the node types, i.e. int and double will return double, the numeric precision does not
+- *   lose for this case.</li>
+- *   <li>If no tightest common type found, try to find a wider type, i.e. string and int
+- *   will return int, we allow some precision loss when widening decimal to fractional,
+- *   or promote to string type.</li>
++ *   type of the node types, i.e. INTEGER and DOUBLE will return DOUBLE, the numeric precision
++ *   does not lose for this case.</li>
++ *   <li>If no tightest common type is found, try to find a wider type, i.e. STRING and INT
++ *   will return int, we allow some precision loss when widening DECIMAL to fractional,
++ *   or promote to STRING.</li>
+  * </ul>
+  *
+- * <h2>Types Conversion Matrix</h2>
++ * <h2>Type Conversion Matrix</h2>
+  * See <a href="https://docs.google.com/spreadsheets/d/1GhleX5h5W8-kJKh7NMJ4vtoE78pwfaZRJl88ULX_MgU/edit?usp=sharing">CalciteImplicitCasts</a>
+  */
+ @PackageMarker
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 05072041d..6b262434c 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -338,6 +338,7 @@ public enum BuiltInMethod {
+       SqlJsonConstructorNullClause.class),
+   JSON_TYPE(JsonFunctions.class, "jsonType", String.class),
+   JSON_DEPTH(JsonFunctions.class, "jsonDepth", String.class),
++  JSON_EXTRACT(JsonFunctions.class, "jsonExtract", String.class),
+   JSON_KEYS(JsonFunctions.class, "jsonKeys", String.class),
+   JSON_PRETTY(JsonFunctions.class, "jsonPretty", String.class),
+   JSON_LENGTH(JsonFunctions.class, "jsonLength", String.class),
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index 1b670b6c8..e29189c08 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -288,7 +288,8 @@ InvalidInputForJsonDepth=Not a valid input for JSON_DEPTH: ''{0}''
+ ExceptionWhileSerializingToJson=Cannot serialize object to JSON: ''{0}''
+ InvalidInputForJsonLength=Not a valid input for JSON_LENGTH: ''{0}''
+ InvalidInputForJsonKeys=Not a valid input for JSON_KEYS: ''{0}''
+-InvalidInputForJsonRemove=Invalid input for JSON_REMOVE: document: ''{0}'', jsonpath expressions: ''{1}''
++InvalidInputForJsonRemove=Not a valid input for JSON_REMOVE: document: ''{0}'', jsonpath expressions: ''{1}''
+ InvalidInputForJsonStorageSize=Not a valid input for JSON_STORAGE_SIZE: ''{0}''
+ InvalidInputForRegexpReplace=Not a valid input for REGEXP_REPLACE: ''{0}''
++InvalidInputForJsonExtract=Not a valid input for JSON_EXTRACT: document: ''{0}'', jsonpath expressions: ''{1}''
+ # End CalciteResource.properties
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 7f9fc34ae..5601c4f4d 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -3874,6 +3874,15 @@ public class RelToSqlConverterTest {
+     });
+   }
+ 
++  @Test public void testJsonExtract() {
++    String query = "select json_extract(\"product_name\", '$[0]') from \"product\"";
++    final String expected = "SELECT JSON_EXTRACT(\"product_name\", '$[0]')\n"
++        + "FROM \"foodmart\".\"product\"";
++    sql(query).ok(expected);
++    // validate
++    sql(expected).exec();
++  }
++
+   /** Fluid interface to run tests. */
+   static class Sql {
+     private final SchemaPlus schema;
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index c9f8cb5e1..0abfe9036 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -8766,6 +8766,13 @@ public class SqlParserTest {
+             "JSON_REMOVE('[\"a\", [\"b\", \"c\"], \"d\"]', '$[1]', '$[0]')");
+   }
+ 
++  @Test public void testJsonExtract() {
++    checkExp("json_extract('[\"a\", [\"b\", \"c\"], \"d\"]', '$')",
++        "JSON_EXTRACT('[\"a\", [\"b\", \"c\"], \"d\"]', '$')");
++    checkExp("json_extract('[\"a\", [\"b\", \"c\"], \"d\"]', '$[1]', '$[0]')",
++        "JSON_EXTRACT('[\"a\", [\"b\", \"c\"], \"d\"]', '$[1]', '$[0]')");
++  }
++
+   @Test public void testJsonObjectAgg() {
+     checkExp("json_objectagg(k_column: v_column)",
+         "JSON_OBJECTAGG(KEY `K_COLUMN` VALUE `V_COLUMN` NULL ON NULL)");
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+index 20fce4b11..0174ed143 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+@@ -5021,7 +5021,7 @@ public abstract class SqlOperatorBaseTest {
+     tester.checkString("json_remove('[\"a\", [\"b\", \"c\"], \"d\"]', '$[0]', '$[0]')",
+         "[\"d\"]", "VARCHAR(2000)");
+     tester.checkFails("json_remove('[\"a\", [\"b\", \"c\"], \"d\"]', '$')",
+-        "(?s).*Invalid input for.*", true);
++        "(?s).*Not a valid input for.*", true);
+ 
+     // nulls
+     strictTester.checkFails("json_remove(^null^, '$')",
+@@ -5030,6 +5030,24 @@ public abstract class SqlOperatorBaseTest {
+     tester.checkNull("json_remove(cast(null as varchar), '$')");
+   }
+ 
++  @Test public void testJsonExtract() {
++    tester.checkString("json_extract('{\"foo\":100}', '$')",
++        "{\"foo\":100}", "VARCHAR(2000)");
++    tester.checkString("json_extract('{\"foo\":100}', '$.foo')",
++        "100", "VARCHAR(2000)");
++    tester.checkString("json_extract('{\"foo\":100}', '$.foo', '$.foo1')",
++        "[100]", "VARCHAR(2000)");
++    tester.checkString("json_extract('[10, 20, [30, 40]]', '$[1]')",
++        "20", "VARCHAR(2000)");
++    tester.checkString("json_extract('[10, 20, [30, 40]]', '$[1]', '$[0]')",
++        "[20,10]", "VARCHAR(2000)");
++    tester.checkString("json_extract('[10, 20, [30, 40]]', '$[2][*]')",
++        "[30,40]", "VARCHAR(2000)");
++
++    // nulls
++    tester.checkNull("json_extract(cast(null as varchar), '$')");
++  }
++
+   @Test public void testJsonObject() {
+     tester.checkString("json_object()", "{}", "VARCHAR(2000) NOT NULL");
+     tester.checkString("json_object('foo': 'bar')",
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 2d61e215c..012ba0574 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -7028,6 +7028,17 @@ public class JdbcTest {
+         .returns("A=29; B=35; C=37; D=36\n");
+   }
+ 
++  @Test public void testJsonExtract() {
++    CalciteAssert.that()
++        .query("SELECT JSON_EXTRACT(v, '$') AS c1\n"
++            + ",JSON_EXTRACT(v, '$.b') AS c2\n"
++            + ",JSON_EXTRACT(v, '$.a[0]') AS c3\n"
++            + ",JSON_EXTRACT(v,  '$.a[0]','$.b[0]') AS c4\n"
++            + "FROM (VALUES ('{\"a\": [10, true],\"b\": [11]}')) AS t(v)\n"
++            + "limit 10")
++        .returns("C1={\"a\":[10,true],\"b\":[11]}; C2=[11]; C3=10; C4=[10,11]\n");
++  }
++
+   /**
+    * Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2609">[CALCITE-2609]
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java b/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
+index 151f069fc..27519d5a7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
+@@ -536,6 +536,17 @@ public class SqlJsonFunctionsTest {
+     assertJsonStorageSize(JsonFunctions.JsonValueContext.withJavaObj(null), is(4));
+   }
+ 
++  @Test public void testJsonExtract() {
++    assertJsonExtract(
++        JsonFunctions.jsonValueExpression("{\"a\": 1, \"b\": [2]}"),
++        new String[]{"$.a"},
++        is("1"));
++    assertJsonExtract(
++        JsonFunctions.jsonValueExpression("{\"a\": 1, \"b\": [2]}"),
++        new String[]{"$.a", "$.b"},
++        is("[1,[2]]"));
++  }
++
+   @Test public void testJsonObjectAggAdd() {
+     Map<String, Object> map = new HashMap<>();
+     Map<String, Object> expected = new HashMap<>();
+@@ -744,6 +755,13 @@ public class SqlJsonFunctionsTest {
+         matcher);
+   }
+ 
++  private void assertJsonExtract(JsonFunctions.JsonValueContext input, String[] pathSpecs,
++      Matcher<? super String> matcher) {
++    assertThat(invocationDesc(BuiltInMethod.JSON_EXTRACT.getMethodName(), input, pathSpecs),
++        JsonFunctions.jsonExtract(input, pathSpecs),
++        matcher);
++  }
++
+   private void assertJsonStorageSize(String input,
+       Matcher<? super Integer> matcher) {
+     assertThat(invocationDesc(BuiltInMethod.JSON_STORAGE_SIZE.getMethodName(), input),
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 43621a7d6..4655d2843 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -921,11 +921,18 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     checkCharset(
+         "substring(_UTF16'10' FROM 1  FOR 2)",
+         Charset.forName("UTF-16LE"));
++    checkExp("substring('a', 1)");
++    checkExp("substring('a', 1, 3)");
++    // Implicit type coercion.
++    checkExpType("substring(12345, '1')", "VARCHAR NOT NULL");
++    checkExpType("substring('a', '1')", "VARCHAR(1) NOT NULL");
++    checkExpType("substring('a', 1, '3')", "VARCHAR(1) NOT NULL");
+   }
+ 
+   @Test public void testSubstringFails() {
+     checkWholeExpFails("substring('a' from 1 for 'b')",
+-        "(?s).*Cannot apply 'SUBSTRING' to arguments of type.*");
++        "(?s).*Cannot apply 'SUBSTRING' to arguments of type.*", false);
++    checkExpType("substring('a' from 1 for 'b')", "VARCHAR(1) NOT NULL");
+     checkWholeExpFails("substring(_UTF16'10' FROM '0' FOR '\\')",
+         "(?s).* not comparable to each other.*");
+     checkWholeExpFails("substring('10' FROM _UTF16'0' FOR '\\')",
+@@ -11449,11 +11456,20 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     checkExpType("json_keys('{\"foo\":\"bar\"}', 'strict $')", "VARCHAR(2000)");
+   }
+ 
++  @Test public void testJsonExtract() {
++    checkExp("json_extract('{\"foo\":\"bar\"}', '$')");
++    checkExpType("json_extract('{\"foo\":\"bar\"}', '$')", "VARCHAR(2000)");
++    checkFails("select ^json_extract('{\"foo\":\"bar\"}')^",
++        "(?s).*Invalid number of arguments.*");
++  }
++
+   @Test public void testJsonRemove() {
+     checkExp("json_remove('{\"foo\":\"bar\"}', '$')");
+     checkExpType("json_remove('{\"foo\":\"bar\"}', '$')", "VARCHAR(2000)");
++    checkExpType("json_remove('{\"foo\":\"bar\"}', 1, '2', 3)", "VARCHAR(2000)");
++    checkExpType("json_remove('{\"foo\":\"bar\"}', 1, 2, 3)", "VARCHAR(2000)");
+     checkFails("select ^json_remove('{\"foo\":\"bar\"}')^",
+-            "(?s).*Invalid number of arguments.*");
++        "(?s).*Invalid number of arguments.*");
+   }
+ 
+   @Test public void testJsonObjectAgg() {
+@@ -11479,6 +11495,31 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     checkExpFails("^100 is json value^", "(?s).*Cannot apply.*", false);
+   }
+ 
++  @Test public void testRegexpReplace() {
++    tester = tester.withOperatorTable(
++        SqlLibraryOperatorTableFactory.INSTANCE
++            .getOperatorTable(SqlLibrary.STANDARD, SqlLibrary.ORACLE));
++    checkExpType("REGEXP_REPLACE('a b c', 'a', 'X')", "VARCHAR NOT NULL");
++    checkExpType("REGEXP_REPLACE('abc def ghi', '[a-z]+', 'X', 2)",
++        "VARCHAR NOT NULL");
++    checkExpType("REGEXP_REPLACE('abc def ghi', '[a-z]+', 'X', 1, 3)",
++        "VARCHAR NOT NULL");
++    checkExpType("REGEXP_REPLACE('abc def GHI', '[a-z]+', 'X', 1, 3, 'c')",
++        "VARCHAR NOT NULL");
++    // Implicit type coercion.
++    checkExpType("REGEXP_REPLACE(null, '(-)', '###')", "VARCHAR");
++    checkExpType("REGEXP_REPLACE('100-200', null, '###')", "VARCHAR");
++    checkExpType("REGEXP_REPLACE('100-200', '(-)', null)", "VARCHAR");
++    checkExpType("REGEXP_REPLACE('abc def ghi', '[a-z]+', 'X', '2')",
++        "VARCHAR NOT NULL");
++    checkExpType("REGEXP_REPLACE('abc def ghi', '[a-z]+', 'X', '1', '3')",
++        "VARCHAR NOT NULL");
++    // The last argument to REGEXP_REPLACE should be specific character, but with
++    // implicit type coercion, the validation still passes.
++    checkExpType("REGEXP_REPLACE('abc def ghi', '[a-z]+', 'X', '1', '3', '1')",
++        "VARCHAR NOT NULL");
++  }
++
+   @Test public void testValidatorReportsOriginalQueryUsingReader()
+       throws Exception {
+     final String sql = "select a from b";
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index b2590c7aa..2a387a10e 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -1432,7 +1432,7 @@ i: implicit cast / e: explicit cast / x: not allowed
+ 
+ ##### Conversion Contexts and Strategies
+ * Set Operation(UNION/EXCEPT/INTERSECT): Compare every branch row data type and find the common type of each fields pair;
+-* Arithmetic Expression: For binary arithmetic(`+`, `-`, `&`, `^`, `/`, `%`), promote string operand to data type of the other numeric operand;
++* Arithmetic Expression: For binary arithmetic(`+`, `-`, `&`, `^`, `/`, `%`), promote STRING operand to data type of the other numeric operand;
+ For binary comparison(`=`, `<`, `<=`, `<>`, `>`, `>=`),  
+   - If operands are STRING and TIMESTAMP, promotes to TIMESTAMP
+   - Make `1=true` and `0=false` always evaluates true
+@@ -1440,7 +1440,7 @@ For binary comparison(`=`, `<`, `<=`, `<>`, `>`, `>=`),
+ * IN Expression: If with subquery, compare type of LHS and RHS, find the common type, if it is struct type, find wider type for every field;
+ If without subquery and RHS is a node list, compare every node to find the common type;
+ * CASE WHEN Expression(or COALESCE): Find then and else operands common wider type;
+-* Datetime String +/- INTERVAL: Promote string to timestamp;
++* Datetime String +/- INTERVAL: Promote STRING to TIMESTAMP;
+ * Builtin Function: Look up the families registered in the checker, find the family default type if checker rules allow it;
+ * User Defined Function: Try to coerce based on the declared argument types of the `eval()` method.
+ 
+@@ -2237,6 +2237,7 @@ semantics.
+ | o | GREATEST(expr [, expr ]*)                      | Returns the greatest of the expressions
+ | m | JSON_TYPE(jsonValue)                           | Returns a string value indicating the type of a *jsonValue*
+ | m | JSON_DEPTH(jsonValue)                          | Returns an integer value indicating the depth of a *jsonValue*
++| m | JSON_EXTRACT(jsonValue, path[, path])          | Returns data if the size of the *path* expressions has only one; Returns an array if the size of the *path* expressions is greater than 1
+ | m | JSON_PRETTY(jsonValue)                         | Returns a pretty-printing of *jsonValue*
+ | m | JSON_LENGTH(jsonValue [, path ])               | Returns a integer indicating the length of *jsonValue*
+ | m | JSON_KEYS(jsonValue [, path ])                 | Returns a string indicating the keys of a JSON *jsonValue*
+@@ -2266,7 +2267,7 @@ semantics.
+ Note:
+ 
+ * `JSON_TYPE` / `JSON_DEPTH` / `JSON_PRETTY` / `JSON_STORAGE_SIZE` return null if the argument is null
+-* `JSON_LENGTH` / `JSON_KEYS` / `JSON_REMOVE` return null if the first argument is null
++* `JSON_LENGTH` / `JSON_KEYS` / `JSON_REMOVE` / `JSON_EXTRACT` return null if the first argument is null
+ * `JSON_TYPE` generally returns an upper-case string flag indicating the type of the JSON input. Currently supported supported type flags are:
+   * INTEGER
+   * STRING

@@ -1,0 +1,847 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataType.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataType.java
+index 071a1152a..d32c9df2e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataType.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataType.java
+@@ -22,6 +22,9 @@ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.type.MeasureSqlType;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
++import org.apache.calcite.util.Util;
++
++import com.google.common.collect.ImmutableList;
+ 
+ import org.apiguardian.api.API;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -53,12 +56,6 @@ public interface RelDataType {
+   @Pure
+   boolean isStruct();
+ 
+-  // NOTE jvs 17-Dec-2004:  once we move to Java generics, getFieldList()
+-  // will be declared to return a read-only List<RelDataTypeField>,
+-  // and getFields() will be eliminated.  Currently,
+-  // anyone can mutate a type by poking into the array returned
+-  // by getFields!
+-
+   /**
+    * Gets the fields in a struct type. The field count is equal to the size of
+    * the returned list.
+@@ -111,6 +108,25 @@ public interface RelDataType {
+   @Nullable RelDataTypeField getField(String fieldName, boolean caseSensitive,
+       boolean elideRecord);
+ 
++  /** Returns declared fields whose names match, in field order.
++   *
++   * <p>Duplicate matches are retained. The returned list is immutable and is
++   * empty if no declared field has a matching name.
++   *
++   * @param fieldName Name to match
++   * @param caseSensitive Whether names must match exactly
++   * @return All matching declared fields
++   */
++  default List<RelDataTypeField> getFields(String fieldName, boolean caseSensitive) {
++    final ImmutableList.Builder<RelDataTypeField> matches = ImmutableList.builder();
++    for (RelDataTypeField field : getFieldList()) {
++      if (Util.matches(caseSensitive, field.getName(), fieldName)) {
++        matches.add(field);
++      }
++    }
++    return matches.build();
++  }
++
+   /**
+    * Queries whether this type allows null values.
+    *
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeImpl.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeImpl.java
+index d896ece7e..50ebf849f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeImpl.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeImpl.java
+@@ -106,19 +106,25 @@ public abstract class RelDataTypeImpl
+       throw new IllegalStateException("Trying to access field " + fieldName
+           + " in a type with no fields: " + this);
+     }
+-    final Map<String, RelDataTypeField> fieldMap = getFieldMap();
+-    if (caseSensitive && fieldMap != null) {
+-      RelDataTypeField field = fieldMap.get(fieldName);
+-      if (field != null) {
++    for (RelDataTypeField field : fieldList) {
++      if (Util.matches(caseSensitive, field.getName(), fieldName)) {
+         return field;
+       }
+-    } else {
+-      for (RelDataTypeField field : fieldList) {
+-        if (Util.matches(caseSensitive, field.getName(), fieldName)) {
+-          return field;
+-        }
+-      }
+     }
++    return resolveNestedOrDynamicField(fieldName, caseSensitive, elideRecord);
++  }
++
++  /** Searches nested fields, an {@code _extra} field, then a dynamic-star field
++   * after no declared field name matched.
++   *
++   * @param fieldName Name of field to find
++   * @param caseSensitive Whether names must match exactly
++   * @param elideRecord Whether to find fields nested within records
++   * @return Resolved field, or null if there is none
++   */
++  @Nullable RelDataTypeField resolveNestedOrDynamicField(String fieldName,
++      boolean caseSensitive, boolean elideRecord) {
++    final List<RelDataTypeField> fields = requireNonNull(fieldList, "fieldList");
+     if (elideRecord) {
+       final List<Slot> slots = new ArrayList<>();
+       getFieldRecurse(slots, this, 0, fieldName, caseSensitive);
+@@ -135,44 +141,45 @@ public abstract class RelDataTypeImpl
+       }
+     }
+     // Extra field
+-    if (!fieldList.isEmpty()) {
+-      final RelDataTypeField lastField = Iterables.getLast(fieldList);
++    if (!fields.isEmpty()) {
++      final RelDataTypeField lastField = Iterables.getLast(fields);
+       if (lastField.getName().equals("_extra")) {
+         return new RelDataTypeFieldImpl(
+             fieldName, -1, lastField.getType());
+       }
+     }
+ 
+-    // a dynamic * field will match any field name.
+-    if (fieldMap != null) {
+-      return fieldMap.get("");
+-    } else {
+-      for (RelDataTypeField field : fieldList) {
+-        if (field.isDynamicStar()) {
+-          // the requested field could be in the unresolved star
+-          return field;
+-        }
+-      }
+-    }
+-
+-    return null;
++    return getDynamicStarField();
+   }
+ 
+-  /** Returns a map from field names to fields.
++  /** Returns an optional case-sensitive map from field names to their first field.
+    *
+-   * <p>Matching is case-sensitive.
++   * <p>This implementation returns null. The method is retained for source
++   * and binary compatibility, but field lookup no longer consults it.
++   * Subclasses should override {@link #getField} and {@link #getFields}
++   * to customize lookup behavior.
+    *
+-   * <p>If several fields have the same name, the map contains the first.
+-   *
+-   * <p>A {@link RelDataTypeField#isDynamicStar() dynamic star field} is indexed
+-   * under its own name and "" (the empty string).
+-   *
+-   * <p>If the map is null, the type must do lookup the long way.
++   * @return Field map, or null if this type does not provide one
++   * @deprecated Use {@link #getField} for a single match or {@link #getFields}
++   *     for all declared matches
+    */
++  @Deprecated // to be removed before 2.0
+   protected @Nullable Map<String, RelDataTypeField> getFieldMap() {
+     return null;
+   }
+ 
++  /** Returns the first declared dynamic-star field, or null if there is none. */
++  @Nullable RelDataTypeField getDynamicStarField() {
++    if (fieldList != null) {
++      for (RelDataTypeField field : fieldList) {
++        if (field.isDynamicStar()) {
++          return field;
++        }
++      }
++    }
++    return null;
++  }
++
+   private static void getFieldRecurse(List<Slot> slots, RelDataType type,
+       int depth, String fieldName, boolean caseSensitive) {
+     while (slots.size() <= depth) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelRecordType.java b/core/src/main/java/org/apache/calcite/rel/type/RelRecordType.java
+index a63b107ca..24cf6fe0f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelRecordType.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelRecordType.java
+@@ -19,15 +19,18 @@ package org.apache.calcite.rel.type;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ 
+-import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableList;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import java.io.Serializable;
++import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.function.Function;
+ 
+ import static java.util.Objects.requireNonNull;
+ 
+@@ -38,11 +41,23 @@ public class RelRecordType extends RelDataTypeImpl implements Serializable {
+   /** Name resolution policy; usually {@link StructKind#FULLY_QUALIFIED}. */
+   private final StructKind kind;
+   private final boolean nullable;
+-  private final @Nullable Map<String, RelDataTypeField> fieldNameMap;
++
++  /** First dynamic star on a wide record, or -1. */
++  private final int dynamicStarFieldIndex;
++
++  /** Candidate indexes are derived from the fields and rebuilt on demand.
++   *
++   * <p>Type factories share canonical types through a global cache. Volatile
++   * publishes each completed, immutable index to readers that do not acquire
++   * the initialization lock. */
++  private transient volatile @Nullable Map<String, List<RelDataTypeField>> fieldNameMap;
++  private transient volatile @Nullable Map<CaseInsensitiveFieldName, List<RelDataTypeField>>
++      insensitiveFieldNameMap;
+ 
+   /** Minimum number of fields where it is worth populating {@link #fieldNameMap}
+    * to accelerate lookups by field name. */
+   private static final int THRESHOLD = 20;
++  private static final String FIELD_LIST_NAME = "fieldList";
+ 
+   //~ Constructors -----------------------------------------------------------
+ 
+@@ -58,19 +73,16 @@ public class RelRecordType extends RelDataTypeImpl implements Serializable {
+     super(fields);
+     this.nullable = nullable;
+     this.kind = requireNonNull(kind, "kind");
++    int dynamicStar = -1;
+     if (fields.size() > THRESHOLD) {
+-      final Map<String, RelDataTypeField> map = new HashMap<>();
+-      for (RelDataTypeField f : fields) {
+-        map.putIfAbsent(f.getName(), f);
+-        if (f.isDynamicStar()) {
+-          // the first dynamic star field is cached with a special name
+-          map.putIfAbsent("", f);
++      for (Ord<RelDataTypeField> field : Ord.zip(requireNonNull(fieldList, FIELD_LIST_NAME))) {
++        if (field.e.isDynamicStar()) {
++          dynamicStar = field.i;
++          break;
+         }
+       }
+-      this.fieldNameMap = ImmutableMap.copyOf(map);
+-    } else {
+-      this.fieldNameMap = null;
+     }
++    this.dynamicStarFieldIndex = dynamicStar;
+     computeDigest();
+   }
+ 
+@@ -111,8 +123,68 @@ public class RelRecordType extends RelDataTypeImpl implements Serializable {
+     return kind;
+   }
+ 
+-  @Override protected @Nullable Map<String, RelDataTypeField> getFieldMap() {
+-    return fieldNameMap;
++  @Override public @Nullable RelDataTypeField getField(String fieldName,
++      boolean caseSensitive, boolean elideRecord) {
++    final List<RelDataTypeField> matches = indexedFields(fieldName, caseSensitive);
++    if (matches == null) {
++      return super.getField(fieldName, caseSensitive, elideRecord);
++    }
++    if (!matches.isEmpty()) {
++      return matches.get(0);
++    }
++    return resolveNestedOrDynamicField(fieldName, caseSensitive, elideRecord);
++  }
++
++  @Override public List<RelDataTypeField> getFields(String fieldName, boolean caseSensitive) {
++    final List<RelDataTypeField> matches = indexedFields(fieldName, caseSensitive);
++    return matches != null ? matches : super.getFields(fieldName, caseSensitive);
++  }
++
++  @Override @Nullable RelDataTypeField getDynamicStarField() {
++    if (fieldList != null && fieldList.size() > THRESHOLD) {
++      return dynamicStarFieldIndex < 0 ? null : fieldList.get(dynamicStarFieldIndex);
++    }
++    return super.getDynamicStarField();
++  }
++
++  private @Nullable List<RelDataTypeField> indexedFields(String fieldName,
++      boolean caseSensitive) {
++    if (fieldList == null || fieldList.size() <= THRESHOLD) {
++      return null;
++    }
++    final Map<?, List<RelDataTypeField>> index = getFieldIndex(caseSensitive);
++    final Object key = caseSensitive ? fieldName : new CaseInsensitiveFieldName(fieldName);
++    return index.getOrDefault(key, ImmutableList.of());
++  }
++
++  private Map<?, List<RelDataTypeField>> getFieldIndex(boolean caseSensitive) {
++    Map<?, List<RelDataTypeField>> index =
++        caseSensitive ? fieldNameMap : insensitiveFieldNameMap;
++    if (index == null) {
++      synchronized (this) {
++        index = caseSensitive ? fieldNameMap : insensitiveFieldNameMap;
++        if (index == null) {
++          if (caseSensitive) {
++            fieldNameMap = createFieldIndex(Function.identity());
++            index = fieldNameMap;
++          } else {
++            insensitiveFieldNameMap = createFieldIndex(CaseInsensitiveFieldName::new);
++            index = insensitiveFieldNameMap;
++          }
++        }
++      }
++    }
++    return index;
++  }
++
++  private <K> Map<K, List<RelDataTypeField>> createFieldIndex(Function<String, K> keyFactory) {
++    final Map<K, List<RelDataTypeField>> entries = new HashMap<>();
++    for (RelDataTypeField field : requireNonNull(fieldList, FIELD_LIST_NAME)) {
++      final K key = keyFactory.apply(field.getName());
++      entries.computeIfAbsent(key, k -> new ArrayList<>()).add(field);
++    }
++    entries.replaceAll((key, fields) -> ImmutableList.copyOf(fields));
++    return Collections.unmodifiableMap(entries);
+   }
+ 
+   @Override protected void generateTypeString(StringBuilder sb, boolean withDetail) {
+@@ -131,7 +203,7 @@ public class RelRecordType extends RelDataTypeImpl implements Serializable {
+       break;
+     }
+     sb.append("(");
+-    for (Ord<RelDataTypeField> ord : Ord.zip(requireNonNull(fieldList, "fieldList"))) {
++    for (Ord<RelDataTypeField> ord : Ord.zip(requireNonNull(fieldList, FIELD_LIST_NAME))) {
+       if (ord.i > 0) {
+         sb.append(", ");
+       }
+@@ -189,11 +261,46 @@ public class RelRecordType extends RelDataTypeImpl implements Serializable {
+    * it back to a RelRecordType during deserialization.
+    */
+   private Object writeReplace() {
+-    return new SerializableRelRecordType(requireNonNull(fieldList, "fieldList"));
++    return new SerializableRelRecordType(requireNonNull(fieldList, FIELD_LIST_NAME));
+   }
+ 
+   //~ Inner Classes ----------------------------------------------------------
+ 
++  /** Hash key that delegates matching to String.equalsIgnoreCase on this JDK.
++   * Code-point folding only supplies a hash; it never decides equality. */
++  private static final class CaseInsensitiveFieldName
++      implements Comparable<CaseInsensitiveFieldName> {
++    private final String name;
++    private final int hash;
++
++    private CaseInsensitiveFieldName(String name) {
++      this.name = name;
++      int h = name.length();
++      int offset = 0;
++      while (offset < name.length()) {
++        final int codePoint = name.codePointAt(offset);
++        h = 31 * h + Character.toLowerCase(Character.toUpperCase(codePoint));
++        offset += Character.charCount(codePoint);
++      }
++      this.hash = h;
++    }
++
++    @Override public boolean equals(@Nullable Object obj) {
++      return this == obj
++          || obj instanceof CaseInsensitiveFieldName
++          && name.equalsIgnoreCase(((CaseInsensitiveFieldName) obj).name);
++    }
++
++    @Override public int hashCode() {
++      return hash;
++    }
++
++    @Override public int compareTo(CaseInsensitiveFieldName other) {
++      final int c = Integer.compare(name.length(), other.name.length());
++      return c == 0 ? name.compareToIgnoreCase(other.name) : c;
++    }
++  }
++
+   /**
+    * Skinny object which has the same information content as a
+    * {@link RelRecordType} but skips redundant stuff like digest and the
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/DelegatingScope.java b/core/src/main/java/org/apache/calcite/sql/validate/DelegatingScope.java
+index 16a0e3a53..075c09947 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/DelegatingScope.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/DelegatingScope.java
+@@ -598,13 +598,8 @@ public abstract class DelegatingScope implements SqlValidatorScope {
+       }
+       return false;
+     } else { // check if there are fields with the same name
+-      int count = 0;
+-      for (RelDataTypeField f : rowType.getFieldList()) {
+-        if (Util.matches(nameMatcher.isCaseSensitive(), f.getName(), columnName)) {
+-          count++;
+-        }
+-      }
+-      return count > 1;
++      return SqlNameMatchers.withCaseSensitive(nameMatcher.isCaseSensitive())
++          .fields(rowType, columnName).size() > 1;
+     }
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatcher.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatcher.java
+index dee642efa..a58f63802 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatcher.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatcher.java
+@@ -64,6 +64,26 @@ public interface SqlNameMatcher {
+    */
+   @Nullable RelDataTypeField field(RelDataType rowType, String fieldName);
+ 
++  /** Returns declared fields whose names match, in field order.
++   *
++   * <p>Duplicate matches are retained. The returned list is immutable and is
++   * empty if no declared field has a matching name. The default implementation
++   * uses {@link #matches}.
++   *
++   * @param rowType Row type whose declared fields are inspected
++   * @param fieldName Name to match
++   * @return All matching declared fields
++   */
++  default List<RelDataTypeField> fields(RelDataType rowType, String fieldName) {
++    final ImmutableList.Builder<RelDataTypeField> fields = ImmutableList.builder();
++    for (RelDataTypeField field : rowType.getFieldList()) {
++      if (matches(field.getName(), fieldName)) {
++        fields.add(field);
++      }
++    }
++    return fields.build();
++  }
++
+   /** Returns how many times a string occurs in a collection.
+    *
+    * <p>Similar to {@link java.util.Collections#frequency}. */
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatchers.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatchers.java
+index c01b7187a..935914dd9 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatchers.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlNameMatchers.java
+@@ -126,6 +126,10 @@ public class SqlNameMatchers {
+       return rowType.getField(fieldName, caseSensitive, false);
+     }
+ 
++    @Override public List<RelDataTypeField> fields(RelDataType rowType, String fieldName) {
++      return rowType.getFields(fieldName, caseSensitive);
++    }
++
+     @Override public int frequency(Iterable<String> names, String name) {
+       int n = 0;
+       for (String s : names) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index bbfa06cd0..f3df6fb57 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -4700,7 +4700,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       rowTypes = Collections.singleton(rowType);
+     }
+     for (RelDataType rowType0 : rowTypes) {
+-      if (nameMatcher.frequency(rowType0.getFieldNames(), name) > 1) {
++      if (nameMatcher.fields(rowType0, name).size() > 1) {
+         throw newValidationError(id, RESOURCE.columnInUsingNotUnique(name));
+       }
+     }
+diff --git a/core/src/test/java/org/apache/calcite/rel/type/RelDataTypeFieldTest.java b/core/src/test/java/org/apache/calcite/rel/type/RelDataTypeFieldTest.java
+new file mode 100644
+index 000000000..3c0e313f1
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/rel/type/RelDataTypeFieldTest.java
+@@ -0,0 +1,291 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.rel.type;
++
++import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.validate.SqlNameMatcher;
++import org.apache.calcite.sql.validate.SqlNameMatchers;
++
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.concurrent.Callable;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Tests field matching and resolution with case-sensitive and insensitive names. */
++class RelDataTypeFieldTest {
++  private final RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++  private final RelDataType integer = factory.createSqlType(SqlTypeName.INTEGER);
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testDeclaredMatches(boolean caseSensitive) {
++    for (int width : new int[] {20, 21}) {
++      final List<RelDataTypeField> fields = new ArrayList<>();
++      for (String name : Arrays.asList("A", "a", "a")) {
++        fields.add(new RelDataTypeFieldImpl(name, fields.size(), integer));
++      }
++      padFields(fields, width);
++      final RelDataType row = new RelRecordType(fields);
++      final List<RelDataTypeField> expected = fields.subList(caseSensitive ? 1 : 0, 3);
++      assertEquals(expected, row.getFields("a", caseSensitive));
++      assertSame(expected.get(0), row.getField("a", caseSensitive, false));
++      assertTrue(row.getFields("missing", caseSensitive).isEmpty());
++      assertNull(row.getField("missing", caseSensitive, false));
++      assertThrows(UnsupportedOperationException.class,
++          () -> row.getFields("a", caseSensitive).clear());
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testIndexedLookups(boolean caseSensitive) {
++    for (int width : new int[] {21, 128}) {
++      final AtomicInteger nameReads = new AtomicInteger();
++      final List<RelDataTypeField> fields = countingFields(width, nameReads);
++      final RelDataType row = new RelRecordType(fields);
++      final SqlNameMatcher matcher = SqlNameMatchers.withCaseSensitive(caseSensitive);
++      final String prefix = caseSensitive ? "c" : "C";
++      nameReads.set(0);
++      assertSame(fields.get(0), row.getField(prefix + "0", caseSensitive, false));
++      assertEquals(width, nameReads.get(), "Only the requested index should be built");
++      for (int i = 0; i < width; i++) {
++        assertSame(fields.get(i), row.getField(prefix + i, caseSensitive, false));
++        assertEquals(fields.subList(i, i + 1), matcher.fields(row, prefix + i));
++        assertEquals(1, matcher.fields(row, prefix + i).size());
++        assertTrue(row.getFields("missing" + i, caseSensitive).isEmpty());
++        assertEquals(0, matcher.fields(row, "missing" + i).size());
++      }
++      assertEquals(width, nameReads.get(), "Lookups should reuse the index");
++      assertNull(row.getField("missing", caseSensitive, false));
++      // A missing single-field lookup inspects the last field for _extra.
++      assertEquals(width + 1, nameReads.get());
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testConcurrentIndexInitialization(boolean caseSensitive) throws Exception {
++    final AtomicInteger nameReads = new AtomicInteger();
++    final List<RelDataTypeField> fields = countingFields(64, nameReads);
++    final RelDataType row = new RelRecordType(fields);
++    final CountDownLatch start = new CountDownLatch(1);
++    final ExecutorService executor = Executors.newFixedThreadPool(4);
++    nameReads.set(0);
++    try {
++      final List<Future<List<RelDataTypeField>>> results = new ArrayList<>();
++      final Callable<List<RelDataTypeField>> lookup = () -> {
++        start.await();
++        return row.getFields(caseSensitive ? "c0" : "C0", caseSensitive);
++      };
++      for (int i = 0; i < 4; i++) {
++        results.add(executor.submit(lookup));
++      }
++      start.countDown();
++      for (Future<List<RelDataTypeField>> result : results) {
++        assertEquals(fields.subList(0, 1), result.get());
++      }
++      assertEquals(fields.size(), nameReads.get(), "Concurrent lookups should build one index");
++    } finally {
++      executor.shutdownNow();
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testNestedExtraAndDynamicFields(boolean caseSensitive) {
++    for (int width : new int[] {20, 21}) {
++      final List<RelDataTypeField> fields = new ArrayList<>();
++      final RelDataType nested = factory.builder().add("inside", integer).build();
++      fields.add(new RelDataTypeFieldImpl("nested", 0, nested));
++      final RelDataTypeField star =
++          new RelDataTypeFieldImpl("**", 1, factory.createSqlType(SqlTypeName.DYNAMIC_STAR));
++      fields.add(star);
++      padFields(fields, width);
++      final RelDataType row = new RelRecordType(fields);
++      final String inside = caseSensitive ? "inside" : "INSIDE";
++      assertSame(nested.getFieldList().get(0), row.getField(inside, caseSensitive, true));
++      assertTrue(row.getFields(inside, caseSensitive).isEmpty());
++      assertSame(star, row.getField("missing", caseSensitive, false));
++      assertSame(star, row.getField("", caseSensitive, false));
++      assertTrue(row.getFields("missing", caseSensitive).isEmpty());
++      assertTrue(row.getFields("", caseSensitive).isEmpty());
++      fields.add(new RelDataTypeFieldImpl("_extra", fields.size(), integer));
++      final RelDataType extra = new RelRecordType(fields);
++      assertSame(nested.getFieldList().get(0), extra.getField(inside, caseSensitive, true));
++      final RelDataTypeField resolved = extra.getField("missing", caseSensitive, false);
++      assertNotNull(resolved);
++      assertEquals("missing", resolved.getName());
++      assertEquals(-1, resolved.getIndex());
++      assertSame(integer, resolved.getType());
++      assertTrue(extra.getFields("missing", caseSensitive).isEmpty());
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testDynamicStarAndEmptyNames(boolean caseSensitive) {
++    for (int width : new int[] {20, 21}) {
++      final List<RelDataTypeField> fields = new ArrayList<>();
++      final RelDataTypeField star =
++          new RelDataTypeFieldImpl("**", 0, factory.createSqlType(SqlTypeName.DYNAMIC_STAR));
++      final RelDataTypeField empty = new RelDataTypeFieldImpl("", 1, integer);
++      fields.add(star);
++      fields.add(empty);
++      padFields(fields, width);
++      final RelDataType row = new RelRecordType(fields);
++      assertSame(empty, row.getField("", caseSensitive, false));
++      assertEquals(Arrays.asList(empty), row.getFields("", caseSensitive));
++      assertSame(star, row.getField("missing", caseSensitive, false));
++      final List<RelDataTypeField> withoutStar = new ArrayList<>();
++      withoutStar.add(new RelDataTypeFieldImpl("", 0, integer));
++      padFields(withoutStar, width);
++      assertNull(new RelRecordType(withoutStar).getField("missing", caseSensitive, false));
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testMutableFields(boolean caseSensitive) {
++    final DynamicRecordTypeImpl row = new DynamicRecordTypeImpl(factory);
++    final SqlNameMatcher matcher = SqlNameMatchers.withCaseSensitive(caseSensitive);
++    for (int i = 0; i < 32; i++) {
++      row.getField("c" + i, caseSensitive, false);
++    }
++    assertTrue(matcher.fields(row, "new_column").isEmpty());
++    final RelDataTypeField added = row.getField("new_column", caseSensitive, false);
++    assertEquals(Arrays.asList(added),
++        matcher.fields(row, caseSensitive ? "new_column" : "NEW_COLUMN"));
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testInterfaceDefault(boolean caseSensitive) {
++    final RelDataType original = factory.builder().add("c", integer).build();
++    final RelDataType alias = factory.builder().add("alias", integer).build();
++    final AtomicInteger calls = new AtomicInteger();
++    final RelDataType row = new SingleColumnAliasRelDataType(original, alias) {
++      @Override public List<RelDataTypeField> getFields(String name, boolean caseSensitive) {
++        calls.incrementAndGet();
++        return super.getFields(name, caseSensitive);
++      }
++    };
++    assertEquals(original.getFieldList(),
++        SqlNameMatchers.withCaseSensitive(caseSensitive).fields(row, caseSensitive ? "c" : "C"));
++    assertEquals(1, calls.get(), "Matchers should dispatch through the RelDataType interface");
++    assertTrue(row.getFields("alias", caseSensitive).isEmpty());
++    assertSame(alias.getFieldList().get(0), row.getField("alias", caseSensitive, false));
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testUnicodeCaseMatching(boolean caseSensitive) {
++    final String[] specialNames = {"I", "i", "İ", "ı", "Σ", "σ", "ς", "ß", "ẞ", "SS",
++        "K", "K", "𐐀", "𐐨", "𐐀x", "𐐨X", "", "\uD800", "\uDC00",
++        "\uD800A", "\uD800a", "\uDC00I", "\uDC00i", "an", "c0"};
++    final List<String> names = new ArrayList<>(Arrays.asList(specialNames));
++    for (int variant = 0; variant < 256; variant++) {
++      final StringBuilder name = new StringBuilder();
++      for (int bit = 0; bit < 8; bit++) {
++        name.appendCodePoint((variant & (1 << bit)) == 0 ? 0x10400 : 0x10428);
++      }
++      names.add(name.toString());
++    }
++    final List<RelDataTypeField> fields = new ArrayList<>();
++    for (String name : names) {
++      fields.add(new RelDataTypeFieldImpl(name, fields.size(), integer));
++    }
++    final RelDataType row = new RelRecordType(fields);
++    for (String query : names) {
++      final List<RelDataTypeField> expected = scan(fields, query, caseSensitive);
++      assertEquals(expected, row.getFields(query, caseSensitive), query);
++      assertSame(expected.get(0), row.getField(query, caseSensitive, false), query);
++    }
++  }
++
++  @ParameterizedTest
++  @ValueSource(booleans = {true, false})
++  void testAllUnicodeCaseMappings(boolean caseSensitive) {
++    for (int codePoint = 0; codePoint <= Character.MAX_CODE_POINT; codePoint++) {
++      final int lower = Character.toLowerCase(codePoint);
++      final int upper = Character.toUpperCase(codePoint);
++      if (lower == codePoint && upper == codePoint) {
++        continue;
++      }
++      final String original = String.valueOf(Character.toChars(codePoint));
++      final String lowerName = String.valueOf(Character.toChars(lower));
++      final String upperName = String.valueOf(Character.toChars(upper));
++      final List<String> names = Arrays.asList(original, lowerName, upperName);
++      final List<RelDataTypeField> fields = new ArrayList<>();
++      for (String name : names) {
++        fields.add(new RelDataTypeFieldImpl(name, fields.size(), integer));
++      }
++      padFields(fields, 21);
++      final RelDataType row = new RelRecordType(fields);
++      for (String query : names) {
++        assertEquals(scan(fields, query, caseSensitive), row.getFields(query, caseSensitive),
++            () -> "Unicode field matching differs for " + original);
++      }
++    }
++  }
++
++  private static List<RelDataTypeField> scan(List<RelDataTypeField> fields,
++      String query, boolean caseSensitive) {
++    final List<RelDataTypeField> matches = new ArrayList<>();
++    for (RelDataTypeField field : fields) {
++      if (caseSensitive ? field.getName().equals(query)
++          : field.getName().equalsIgnoreCase(query)) {
++        matches.add(field);
++      }
++    }
++    return matches;
++  }
++
++  private void padFields(List<RelDataTypeField> fields, int width) {
++    while (fields.size() < width) {
++      fields.add(new RelDataTypeFieldImpl("c" + fields.size(), fields.size(), integer));
++    }
++  }
++
++  private List<RelDataTypeField> countingFields(int width, AtomicInteger nameReads) {
++    final List<RelDataTypeField> fields = new ArrayList<>();
++    for (int i = 0; i < width; i++) {
++      fields.add(new RelDataTypeFieldImpl("c" + i, i, integer) {
++        @Override public String getName() {
++          nameReads.incrementAndGet();
++          return super.getName();
++        }
++      });
++    }
++    return fields;
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/sql/validate/SqlNameMatchersTest.java b/core/src/test/java/org/apache/calcite/sql/validate/SqlNameMatchersTest.java
+new file mode 100644
+index 000000000..5baebef19
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/sql/validate/SqlNameMatchersTest.java
+@@ -0,0 +1,100 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.validate;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rel.type.RelDataTypeField;
++import org.apache.calcite.rel.type.RelDataTypeSystem;
++import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
++import org.apache.calcite.sql.type.SqlTypeName;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Arrays;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++/** Tests indexed matching and custom name-matching extension points. */
++class SqlNameMatchersTest {
++  @Test void testCustomMatchingPolicy() {
++    final RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RelDataTypeFactory.Builder builder = factory.builder();
++    builder.add("a_b", SqlTypeName.INTEGER).add("ab", SqlTypeName.INTEGER);
++    for (int i = 0; i < 32; i++) {
++      builder.add("c" + i, SqlTypeName.INTEGER);
++    }
++    final RelDataType row = builder.build();
++    final SqlNameMatcher matcher = new SqlNameMatcher() {
++      @Override public boolean isCaseSensitive() {
++        return true;
++      }
++
++      @Override public boolean matches(String string, String name) {
++        return string.replace("_", "").equals(name.replace("_", ""));
++      }
++
++      @Override public <K extends List<String>, V> V get(Map<K, V> map,
++          List<String> prefixNames, List<String> names) {
++        throw new UnsupportedOperationException();
++      }
++
++      @Override public String bestString() {
++        throw new UnsupportedOperationException();
++      }
++
++      @Override public RelDataTypeField field(RelDataType rowType, String fieldName) {
++        throw new UnsupportedOperationException();
++      }
++
++      @Override public int frequency(Iterable<String> names, String name) {
++        int count = 0;
++        for (String candidate : names) {
++          if (matches(candidate, name)) {
++            count++;
++          }
++        }
++        return count;
++      }
++
++      @Override public Set<String> createSet() {
++        throw new UnsupportedOperationException();
++      }
++    };
++    assertEquals(row.getFieldList().subList(0, 2), matcher.fields(row, "ab"));
++    assertEquals(2, matcher.fields(row, "ab").size());
++    assertEquals(2, matcher.frequency(row.getFieldNames(), "ab"));
++  }
++
++  @Test void testBuiltinMatchingCountsAllCaseCollisions() {
++    final RelDataTypeFactory factory = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
++    final RelDataTypeFactory.Builder builder = factory.builder();
++    builder.add("A", SqlTypeName.INTEGER).add("a", SqlTypeName.INTEGER);
++    for (int i = 0; i < 32; i++) {
++      builder.add("c" + i, SqlTypeName.INTEGER);
++    }
++    final RelDataType row = builder.build();
++    for (SqlNameMatcher matcher : Arrays.asList(SqlNameMatchers.withCaseSensitive(true),
++        SqlNameMatchers.withCaseSensitive(false), SqlNameMatchers.liberal())) {
++      assertEquals(matcher.frequency(row.getFieldNames(), "a"),
++          matcher.fields(row, "a").size());
++    }
++  }
++}

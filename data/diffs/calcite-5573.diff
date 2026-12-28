@@ -1,0 +1,391 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/PhysTypeImpl.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/PhysTypeImpl.java
+index 244a24688..44e8643ff 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/PhysTypeImpl.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/PhysTypeImpl.java
+@@ -244,7 +244,7 @@ public class PhysTypeImpl implements PhysType {
+       return this;
+     }
+     return new PhysTypeImpl(typeFactory,
+-        typeFactory.createTypeWithNullability(rowType, true),
++        typeFactory.createTypeWithNullableFields(rowType),
+         Primitive.box(javaRowClass), format);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
+index 5d97590ed..5fca809d2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/RelDataTypeFactory.java
+@@ -210,6 +210,25 @@ public interface RelDataTypeFactory {
+       RelDataType type,
+       boolean nullable);
+ 
++  /**
++   * Returns a row type in which all the fields are nullable.
++   *
++   * <p>An outer join uses this method for the type of an input on its
++   * null-generating side. For example, in {@code a LEFT JOIN b} all the
++   * fields of {@code b} become nullable.
++   *
++   * <p>The default implementation calls
++   * {@link #createTypeWithNullability(RelDataType, boolean)}, which also makes
++   * the fields of nested records nullable. Override this method to keep the
++   * nullability of the fields inside a nested record.
++   *
++   * @param rowType a row type
++   * @return the row type with all its fields nullable
++   */
++  default RelDataType createTypeWithNullableFields(RelDataType rowType) {
++    return createTypeWithNullability(rowType, true);
++  }
++
+   /**
+    * Creates a type that is the same as another type but with possibly
+    * different charset or collation. For types without a concept of charset or
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+index b2253c6f1..e3105e913 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexBuilder.java
+@@ -1395,10 +1395,7 @@ public class RexBuilder {
+       int offset,
+       boolean nullable) {
+     if (nullable && !type.isNullable()) {
+-      type =
+-          typeFactory.createTypeWithNullability(
+-              type,
+-              nullable);
++      type = typeFactory.createTypeWithNullableFields(type);
+     }
+     return new RexRangeRef(type, offset);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/JoinNamespace.java b/core/src/main/java/org/apache/calcite/sql/validate/JoinNamespace.java
+index 94e93fbd8..023af5c72 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/JoinNamespace.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/JoinNamespace.java
+@@ -49,14 +49,14 @@ class JoinNamespace extends AbstractNamespace {
+     switch (join.getJoinType()) {
+     case LEFT:
+     case LEFT_ASOF:
+-      rightType = typeFactory.createTypeWithNullability(rightType, true);
++      rightType = typeFactory.createTypeWithNullableFields(rightType);
+       break;
+     case RIGHT:
+-      leftType = typeFactory.createTypeWithNullability(leftType, true);
++      leftType = typeFactory.createTypeWithNullableFields(leftType);
+       break;
+     case FULL:
+-      leftType = typeFactory.createTypeWithNullability(leftType, true);
+-      rightType = typeFactory.createTypeWithNullability(rightType, true);
++      leftType = typeFactory.createTypeWithNullableFields(leftType);
++      rightType = typeFactory.createTypeWithNullableFields(rightType);
+       break;
+     // LEFT SEMI JOIN and LEFT ANTI JOIN can only come from Babel.
+     case LEFT_SEMI_JOIN:
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
+index 39f3e6856..d558bd647 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorScope.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.sql.validate;
+ 
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.StructKind;
+ import org.apache.calcite.sql.SqlCall;
+@@ -364,8 +365,12 @@ public interface SqlValidatorScope {
+     /** The row type of the found namespace, nullable if the lookup has
+      * looked into outer joins. */
+     public RelDataType rowType() {
+-      return namespace.getValidator().getTypeFactory()
+-          .createTypeWithNullability(namespace.getRowType(), nullable);
++      final RelDataTypeFactory typeFactory =
++          namespace.getValidator().getTypeFactory();
++      final RelDataType rowType = namespace.getRowType();
++      return nullable
++          ? typeFactory.createTypeWithNullableFields(rowType)
++          : typeFactory.createTypeWithNullability(rowType, false);
+     }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+index 19f40ac59..7a10614e0 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorUtil.java
+@@ -585,17 +585,17 @@ public class SqlValidatorUtil {
+     case LEFT:
+     case LEFT_ASOF:
+       rightType =
+-          typeFactory.createTypeWithNullability(
+-              requireNonNull(rightType, "rightType"), true);
++          typeFactory.createTypeWithNullableFields(
++              requireNonNull(rightType, "rightType"));
+       break;
+     case RIGHT:
+-      leftType = typeFactory.createTypeWithNullability(leftType, true);
++      leftType = typeFactory.createTypeWithNullableFields(leftType);
+       break;
+     case FULL:
+-      leftType = typeFactory.createTypeWithNullability(leftType, true);
++      leftType = typeFactory.createTypeWithNullableFields(leftType);
+       rightType =
+-          typeFactory.createTypeWithNullability(
+-              requireNonNull(rightType, "rightType"), true);
++          typeFactory.createTypeWithNullableFields(
++              requireNonNull(rightType, "rightType"));
+       break;
+     case SEMI:
+     case ANTI:
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 32fe1a813..097bf29fc 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -6263,9 +6263,9 @@ public class SqlToRelConverter {
+           int offset = 0;
+           for (SqlValidatorNamespace c : ancestorScope1.getChildren()) {
+             if (ancestorScope1.isChildNullable(i)) {
+-              for (final RelDataTypeField f : c.getRowType().getFieldList()) {
+-                builder.add(f.getName(), typeFactory.createTypeWithNullability(f.getType(), true));
+-              }
++              builder.addAll(
++                  typeFactory.createTypeWithNullableFields(c.getRowType())
++                      .getFieldList());
+             } else {
+               builder.addAll(c.getRowType().getFieldList());
+             }
+@@ -6322,7 +6322,8 @@ public class SqlToRelConverter {
+         offset += children.get(j).getRowType().getFieldCount();
+       }
+       return rexBuilder.makeRangeReference(
+-          children.get(index).getRowType(), offset, false);
++          children.get(index).getRowType(), offset,
++          scope.isChildNullable(index));
+     }
+ 
+     @Nullable RelDataTypeField getRootField(RexInputRef inputRef) {
+diff --git a/core/src/test/java/org/apache/calcite/adapter/enumerable/PhysTypeTest.java b/core/src/test/java/org/apache/calcite/adapter/enumerable/PhysTypeTest.java
+index 9bc6da776..c68da58e6 100644
+--- a/core/src/test/java/org/apache/calcite/adapter/enumerable/PhysTypeTest.java
++++ b/core/src/test/java/org/apache/calcite/adapter/enumerable/PhysTypeTest.java
+@@ -24,7 +24,9 @@ import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.test.ShallowNullableTypeFactory;
+ import org.apache.calcite.util.BuiltInMethod;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -78,6 +80,28 @@ public final class PhysTypeTest {
+     assertThat(columnType.toString(), physType.comparer(), is(Expressions.call(expected.method)));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8018">[CALCITE-8018]
++   * Add a method to the RelDataTypeFactory to return the null-padded version
++   * of a type</a>.
++   *
++   * <p>An enumerable join reads an input on its null-generating side with
++   * {@link PhysType#makeNullable(boolean)}. That input must get the type
++   * from {@link ShallowNullableTypeFactory#createTypeWithNullableFields},
++   * which keeps the fields inside a ROW NOT NULL. */
++  @Test void testMakeNullableUsesCreateTypeWithNullableFields() {
++    final JavaTypeFactory typeFactory =
++        new ShallowNullableTypeFactory(RelDataTypeSystem.DEFAULT);
++    final RelDataType integer = typeFactory.createSqlType(SqlTypeName.INTEGER);
++    final RelDataType row = typeFactory.builder().add("a", integer).build();
++    final RelDataType rowType =
++        typeFactory.builder().add("x", integer).add("r", row).build();
++    final PhysType physType =
++        PhysTypeImpl.of(typeFactory, rowType, JavaRowFormat.ARRAY, false);
++    assertThat(physType.makeNullable(true).getRowType().getFullTypeString(),
++        is("RecordType(INTEGER x, RecordType(INTEGER NOT NULL a) r) NOT NULL"));
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2677">[CALCITE-2677]
+    * Struct types with one field are not mapped correctly to Java Classes</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/test/ShallowNullableTypeFactory.java b/core/src/test/java/org/apache/calcite/test/ShallowNullableTypeFactory.java
+new file mode 100644
+index 000000000..5fdf53f20
+--- /dev/null
++++ b/core/src/test/java/org/apache/calcite/test/ShallowNullableTypeFactory.java
+@@ -0,0 +1,44 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.test;
++
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeSystem;
++import org.apache.calcite.util.Util;
++
++/**
++ * Type factory whose {@link #createTypeWithNullableFields(RelDataType)}
++ * makes each field nullable, but keeps the nullability of the fields inside
++ * a ROW.
++ *
++ * <p>For example, it changes
++ * {@code RecordType(INTEGER NOT NULL X, RecordType(INTEGER NOT NULL A) NOT NULL R)}
++ * to {@code RecordType(INTEGER X, RecordType(INTEGER NOT NULL A) R)}.
++ */
++public class ShallowNullableTypeFactory extends JavaTypeFactoryImpl {
++  public ShallowNullableTypeFactory(RelDataTypeSystem typeSystem) {
++    super(typeSystem);
++  }
++
++  @Override public RelDataType createTypeWithNullableFields(RelDataType rowType) {
++    return createStructType(rowType.getStructKind(),
++        Util.transform(rowType.getFieldList(),
++            field -> enforceTypeWithNullability(field.getType(), true)),
++        rowType.getFieldNames());
++  }
++}
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 8ffc876e6..50a62128d 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -40,6 +40,7 @@ import org.apache.calcite.rel.externalize.RelXmlWriter;
+ import org.apache.calcite.rel.logical.LogicalAsofJoin;
+ import org.apache.calcite.rel.logical.LogicalCalc;
+ import org.apache.calcite.rel.logical.LogicalFilter;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.logical.LogicalRepeatUnion;
+ import org.apache.calcite.rel.logical.LogicalSort;
+ import org.apache.calcite.rel.logical.LogicalTableModify;
+@@ -52,11 +53,15 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.fun.SqlLibrary;
++import org.apache.calcite.sql.parser.SqlParseException;
++import org.apache.calcite.sql.test.SqlTestFactory;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.sql.validate.SqlDelegatingConformance;
++import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.sql.validate.implicit.TypeCoercionImpl;
+ import org.apache.calcite.test.catalog.MockCatalogReaderExtended;
+@@ -89,6 +94,8 @@ import static org.hamcrest.Matchers.hasSize;
+ import static org.hamcrest.Matchers.hasToString;
+ import static org.junit.jupiter.api.Assertions.assertThrows;
+ 
++import static java.util.Objects.requireNonNull;
++
+ /**
+  * Unit test for {@link org.apache.calcite.sql2rel.SqlToRelConverter}.
+  * See {@link RelOptRulesTest} for an explanation of how to add tests;
+@@ -2721,6 +2728,96 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).withDecorrelate(false).withExpand(false).ok();
+   }
+ 
++  /** Converts a query with a {@link ShallowNullableTypeFactory}, without
++   * decorrelation and trimming, so that the plan keeps the ROW types. */
++  private RelNode toRelWithShallowNullable(String sql) {
++    return sql(sql)
++        .withFactory(f ->
++            f.withTypeFactoryFactory((conformance, typeSystem) ->
++                new ShallowNullableTypeFactory(typeSystem)))
++        .withDecorrelate(false)
++        .withTrim(false)
++        .toRel();
++  }
++
++  /** Validates a query with a {@link ShallowNullableTypeFactory}, and returns
++   * the validator's row type of its FROM clause. */
++  private static RelDataType validatedFromRowType(String sql)
++      throws SqlParseException {
++    final SqlTestFactory factory =
++        SqlTestFactory.INSTANCE.withTypeFactoryFactory(
++            (conformance, typeSystem) ->
++                new ShallowNullableTypeFactory(typeSystem));
++    final SqlValidator validator = factory.createValidator();
++    final SqlSelect select =
++        (SqlSelect) validator.validate(factory.createParser(sql).parseQuery());
++    return validator.getValidatedNodeType(requireNonNull(select.getFrom()));
++  }
++
++  /** Returns the types of the fields of a row type, with their
++   * nullability. */
++  private static List<String> fieldTypes(RelDataType rowType) {
++    return Util.transform(rowType.getFieldList(),
++        field -> field.getType().getFullTypeString());
++  }
++
++  /** Converts {@code a <joinType> JOIN b} with a
++   * {@link ShallowNullableTypeFactory}, and checks the row type of the Join
++   * and of the select list {@code b.r, a.r}. */
++  private void checkOuterJoinTypes(String joinType, String joinRowType,
++      String selectRowType) throws SqlParseException {
++    final String sql = "select b.r, a.r\n"
++        + "from (values (1, row(2, 3))) as a(x, r)\n"
++        + joinType + " join (values (1, row(4, 5))) as b(x, r)\n"
++        + "on a.x = b.x";
++    final RelNode rel = toRelWithShallowNullable(sql);
++    assertThat(rel, instanceOf(LogicalProject.class));
++    final RelDataType join = rel.getInput(0).getRowType();
++    assertThat(join.getFullTypeString(), is(joinRowType));
++    assertThat(rel.getRowType().getFullTypeString(), is(selectRowType));
++    // The validator types the join as a CrossType of its inputs; its fields
++    // have the same types as the fields of the Join
++    assertThat(fieldTypes(validatedFromRowType(sql)), is(fieldTypes(join)));
++  }
++
++  /**
++   * Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8018">[CALCITE-8018]
++   * Add a method to the RelDataTypeFactory to return the null-padded version
++   * of a type</a>.
++   *
++   * <p>An outer join makes the fields of its null-generating side nullable.
++   * {@link ShallowNullableTypeFactory} keeps the fields inside a ROW NOT NULL.
++   * The validator, the Join and the select list must all use this type. */
++  @Test void testOuterJoinUsesCreateTypeWithNullableFields() throws SqlParseException {
++    final String row =
++        "RecordType(INTEGER NOT NULL EXPR$0, INTEGER NOT NULL EXPR$1)";
++    // b is on the null-generating side: b.x and b.r become nullable,
++    // and the fields of b.r stay NOT NULL
++    checkOuterJoinTypes("left",
++        "RecordType(INTEGER NOT NULL X, " + row + " NOT NULL R, "
++            + "INTEGER X0, " + row + " R0) NOT NULL",
++        "RecordType(" + row + " R, " + row + " NOT NULL R0) NOT NULL");
++    // a is on the null-generating side
++    checkOuterJoinTypes("right",
++        "RecordType(INTEGER X, " + row + " R, "
++            + "INTEGER NOT NULL X0, " + row + " NOT NULL R0) NOT NULL",
++        "RecordType(" + row + " NOT NULL R, " + row + " R0) NOT NULL");
++    // a and b are on the null-generating side
++    checkOuterJoinTypes("full",
++        "RecordType(INTEGER X, " + row + " R, "
++            + "INTEGER X0, " + row + " R0) NOT NULL",
++        "RecordType(" + row + " R, " + row + " R0) NOT NULL");
++    // A correlated reference to b.r has the same type as b.r
++    final String lateral = "select t.r\n"
++        + "from (values (1, row(2, 3))) as a(x, r)\n"
++        + "left join (values (1, row(4, 5))) as b(x, r) on a.x = b.x,\n"
++        + "lateral (select b.r from (values 0)) as t(r)";
++    assertThat(
++        toRelWithShallowNullable(lateral).getRowType().getFullTypeString(),
++        is("RecordType(" + row + " R) NOT NULL"));
++  }
++
+   @Test void testUnnestSubQuery() {
+     final String sql = "select*from unnest(multiset(select*from dept))";
+     sql(sql).ok();

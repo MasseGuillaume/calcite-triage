@@ -1,0 +1,2111 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+index f33ae687b..ea8ba5b56 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumUtils.java
+@@ -34,8 +34,13 @@ import org.apache.calcite.linq4j.tree.ParameterExpression;
+ import org.apache.calcite.linq4j.tree.Primitive;
+ import org.apache.calcite.linq4j.tree.Types;
+ import org.apache.calcite.linq4j.tree.UnaryExpression;
++import org.apache.calcite.plan.RelOptCost;
++import org.apache.calcite.plan.RelOptCostFactory;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelNodes;
++import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
++import org.apache.calcite.rel.metadata.RelMdUtil;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexBuilder;
+@@ -655,6 +660,73 @@ public class EnumUtils {
+     return typeMatchedArguments;
+   }
+ 
++  /**
++   * Joins can be flipped, and for many algorithms, both versions are viable
++   * and have the same cost. To make the results stable between versions of
++   * the planner, make one of the versions slightly more expensive.
++   * @param cost original join cost
++   * @param rel join relation
++   * @param leftRowCount estimated number of rows of the left input
++   * @param rightRowCount estimated number of rows of the right input
++   * @return adjusted join cost
++   */
++  static double extraJoinCost(
++      double cost,
++      Join rel,
++      double leftRowCount,
++      double rightRowCount
++  ) {
++    switch (rel.getJoinType()) {
++    case SEMI:
++    case ANTI:
++      // SEMI and ANTI join cannot be flipped
++      return cost;
++    case LEFT:
++      // prefer LEFT over right
++      break;
++    case RIGHT:
++      // Hash join always builds lookup from the right input
++      // And it has its own costing to prefer smaller inputs on the right
++      if (!(rel instanceof EnumerableHashJoin)) {
++        cost = RelMdUtil.addEpsilon(cost);
++      }
++      break;
++    default:
++      break;
++    }
++    // Ensure plan stability
++    if (leftRowCount == rightRowCount
++        && RelNodes.COMPARATOR.compare(rel.getLeft(), rel.getRight()) > 0) {
++      cost = RelMdUtil.addEpsilon(cost);
++    }
++    return cost;
++  }
++
++  /**
++   * Joins can be flipped, and for many algorithms, both versions are viable
++   * and have the same cost. To make the results stable between versions of
++   * the planner, make one of the versions slightly more expensive.
++   * @param cost original join cost
++   * @param rel join relation
++   * @param leftRowCount estimated number of rows of the left input
++   * @param rightRowCount estimated number of rows of the right input
++   * @return adjusted join cost
++   */
++  static RelOptCost extraJoinCost(
++      RelOptCost cost,
++      Join rel,
++      double leftRowCount,
++      double rightRowCount
++  ) {
++    double rows = cost.getRows();
++    double newRows = extraJoinCost(rows, rel, leftRowCount, rightRowCount);
++    if (rows == newRows) {
++      return cost;
++    }
++    RelOptCostFactory costFactory = rel.getCluster().getPlanner().getCostFactory();
++    return cost.plus(costFactory.makeCost(newRows - rows, 0, 0));
++  }
++
+   /**
+    * Match an argument expression to method parameter type with best effort
+    * @param argument Argument Expression
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
+index 382fd11c5..6ecd8a34e 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableBatchNestedLoopJoin.java
+@@ -106,15 +106,18 @@ public class EnumerableBatchNestedLoopJoin extends Join implements EnumerableRel
+       return planner.getCostFactory().makeInfiniteCost();
+     }
+ 
+-    Double restartCount = mq.getRowCount(getLeft()) / variablesSet.size();
++    double restartCount = mq.getRowCount(getLeft()) / variablesSet.size();
+ 
+     RelOptCost rightCost = planner.getCost(getRight(), mq);
+     RelOptCost rescanCost =
+         rightCost.multiplyBy(Math.max(1.0, restartCount - 1));
+ 
++    // TODO: account for joinInfo.nonEquiConditions
++    double filterCost = leftRowCount * rightRowCount * OPERATOR_COST * joinInfo.leftKeys.size();
+     // TODO Add cost of last loop (the one that looks for the match)
+-    return planner.getCostFactory().makeCost(
+-        rowCount + leftRowCount, 0, 0).plus(rescanCost);
++    RelOptCost cost = planner.getCostFactory().makeCost(
++        rowCount + filterCost, 0, 0).plus(rescanCost);
++    return EnumUtils.extraJoinCost(cost, this, leftRowCount, rightRowCount);
+   }
+ 
+   @Override public RelWriter explainTerms(RelWriter pw) {
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java
+index 36004e882..5a14fbc53 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableHashJoin.java
+@@ -21,16 +21,15 @@ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptCost;
++import org.apache.calcite.plan.RelOptCostFactory;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelNodes;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.metadata.RelMdCollation;
+-import org.apache.calcite.rel.metadata.RelMdUtil;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexUtil;
+@@ -101,44 +100,23 @@ public class EnumerableHashJoin extends Join implements EnumerableRel {
+ 
+   @Override public RelOptCost computeSelfCost(RelOptPlanner planner,
+       RelMetadataQuery mq) {
+-    double rowCount = mq.getRowCount(this);
+-
+-    // Joins can be flipped, and for many algorithms, both versions are viable
+-    // and have the same cost. To make the results stable between versions of
+-    // the planner, make one of the versions slightly more expensive.
+-    switch (joinType) {
+-    case SEMI:
+-    case ANTI:
+-      // SEMI and ANTI join cannot be flipped
+-      break;
+-    case RIGHT:
+-      rowCount = RelMdUtil.addEpsilon(rowCount);
+-      break;
+-    default:
+-      if (RelNodes.COMPARATOR.compare(left, right) > 0) {
+-        rowCount = RelMdUtil.addEpsilon(rowCount);
+-      }
+-    }
+-
+-    // Cheaper if the smaller number of rows is coming from the LHS.
+-    // Model this by adding L log L to the cost.
++    RelOptCostFactory costFactory = planner.getCostFactory();
+     final double rightRowCount = right.estimateRowCount(mq);
+     final double leftRowCount = left.estimateRowCount(mq);
+-    if (Double.isInfinite(leftRowCount)) {
+-      rowCount = leftRowCount;
+-    } else {
+-      rowCount += Util.nLogN(leftRowCount);
+-    }
+-    if (Double.isInfinite(rightRowCount)) {
+-      rowCount = rightRowCount;
+-    } else {
+-      rowCount += rightRowCount;
++    if (Double.isInfinite(leftRowCount) || Double.isInfinite(rightRowCount)) {
++      return costFactory.makeInfiniteCost();
+     }
++    double rowCount = mq.getRowCount(this);
++    // The cost of calculating hash values
++    rowCount += (leftRowCount + rightRowCount) * OPERATOR_COST * joinInfo.leftKeys.size();
++    // Currently the right side is hashed
++    rowCount += rightRowCount * TUPLE_COST;
+     if (isSemiJoin()) {
+-      return planner.getCostFactory().makeCost(rowCount, 0, 0).multiplyBy(.01d);
+-    } else {
+-      return planner.getCostFactory().makeCost(rowCount, 0, 0);
++      rowCount *= 0.01d;
+     }
++    // TODO: account for joinInfo.nonEquiConditions
++    rowCount = EnumUtils.extraJoinCost(rowCount, this, leftRowCount, rightRowCount);
++    return costFactory.makeCost(rowCount, 0, 0);
+   }
+ 
+   @Override public Result implement(EnumerableRelImplementor implementor, Prefer pref) {
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+index 731a6c4be..09ed113f7 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableMergeJoin.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.metadata.RelMdCollation;
++import org.apache.calcite.rel.metadata.RelMdUtil;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexBuilder;
+@@ -113,11 +114,22 @@ public class EnumerableMergeJoin extends Join implements EnumerableRel {
+     // We assume that the inputs are sorted. The price of sorting them has
+     // already been paid. The cost of the join is therefore proportional to the
+     // input and output size.
++    // Note: this is wrong for cases as follows (in case all emp.id are less than dept.id):
++    // select * from emp join dept on (emp.id*0 = dept.id*0)
++    // In practice, mergeJoin would have to perform cartesian join even though it would return 0
++    // rows or so.
+     final double rightRowCount = right.estimateRowCount(mq);
+     final double leftRowCount = left.estimateRowCount(mq);
+     final double rowCount = mq.getRowCount(this);
+-    final double d = leftRowCount + rightRowCount + rowCount;
+-    return planner.getCostFactory().makeCost(d, 0, 0);
++    double cost = (leftRowCount + rightRowCount) * OPERATOR_COST * joinInfo.leftKeys.size();
++    if (leftRowCount > rightRowCount) {
++      // prefer leftRowCount <= rightRowCount
++      cost += RelMdUtil.addEpsilon(cost);
++    }
++    cost += rowCount;
++    // TODO: account for joinInfo.nonEquiConditions
++    cost = EnumUtils.extraJoinCost(cost, this, leftRowCount, rightRowCount);
++    return planner.getCostFactory().makeCost(cost, 0, 0);
+   }
+ 
+   public Result implement(EnumerableRelImplementor implementor, Prefer pref) {
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableNestedLoopJoin.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableNestedLoopJoin.java
+index 948ebe70d..c531a10ad 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableNestedLoopJoin.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableNestedLoopJoin.java
+@@ -25,12 +25,10 @@ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelNodes;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.metadata.RelMdCollation;
+-import org.apache.calcite.rel.metadata.RelMdUtil;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.util.BuiltInMethod;
+@@ -84,34 +82,30 @@ public class EnumerableNestedLoopJoin extends Join implements EnumerableRel {
+ 
+   @Override public RelOptCost computeSelfCost(RelOptPlanner planner,
+       RelMetadataQuery mq) {
+-    double rowCount = mq.getRowCount(this);
+-
+-    // Joins can be flipped, and for many algorithms, both versions are viable
+-    // and have the same cost. To make the results stable between versions of
+-    // the planner, make one of the versions slightly more expensive.
+-    switch (joinType) {
+-    case SEMI:
+-    case ANTI:
+-      // SEMI and ANTI join cannot be flipped
+-      break;
+-    case RIGHT:
+-      rowCount = RelMdUtil.addEpsilon(rowCount);
+-      break;
+-    default:
+-      if (RelNodes.COMPARATOR.compare(left, right) > 0) {
+-        rowCount = RelMdUtil.addEpsilon(rowCount);
+-      }
+-    }
+-
+     final double rightRowCount = right.estimateRowCount(mq);
+     final double leftRowCount = left.estimateRowCount(mq);
+-    if (Double.isInfinite(leftRowCount)) {
+-      rowCount = leftRowCount;
++    if (Double.isInfinite(leftRowCount) || Double.isInfinite(rightRowCount)) {
++      return planner.getCostFactory().makeInfiniteCost();
+     }
+-    if (Double.isInfinite(rightRowCount)) {
+-      rowCount = rightRowCount;
++    RelOptCost rightCost = planner.getCost(right, mq);
++    if (rightCost.isInfinite()) {
++      return rightCost;
+     }
+-    return planner.getCostFactory().makeCost(rowCount, 0, 0);
++    double rowCount = mq.getRowCount(this);
++    // The cost of evaluating join predicates:
++    // TODO: account for joinInfo.nonEquiConditions
++    double filterCost = leftRowCount * rightRowCount * OPERATOR_COST * joinInfo.leftKeys.size();
++    // Note: -1 here is because the total cost of the plan would include costs of left and right
++    // inputs anyway.
++    RelOptCost rescanCost = rightCost.multiplyBy(Math.max(1.0, leftRowCount - 1));
++    // Note: even if filter would reduce the resulting set to 1 row, we would still have to
++    // restart the inner relation several times.
++    // Inner relation is restarted multiple times, so an epsilon is added
++    // to represent startup cost.
++    RelOptCost cost = planner.getCostFactory()
++        .makeCost(rowCount + filterCost, 0, 0)
++        .plus(rescanCost);
++    return EnumUtils.extraJoinCost(cost, this, leftRowCount, rightRowCount);
+   }
+ 
+   public Result implement(EnumerableRelImplementor implementor, Prefer pref) {
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRel.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRel.java
+index c514091bb..425bd659e 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRel.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRel.java
+@@ -27,6 +27,11 @@ import org.apache.calcite.rel.RelNode;
+ public interface EnumerableRel
+     extends RelNode {
+ 
++  /** The cost of processing a single tuple **/
++  double TUPLE_COST = 4;
++  /** The cost of evaluating a single operator (e.g. EQUALS) */
++  double OPERATOR_COST = 1;
++
+   //~ Methods ----------------------------------------------------------------
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRelImplementor.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRelImplementor.java
+index e983ae404..eafd642a2 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRelImplementor.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableRelImplementor.java
+@@ -41,8 +41,10 @@ import org.apache.calcite.linq4j.tree.Statement;
+ import org.apache.calcite.linq4j.tree.Types;
+ import org.apache.calcite.linq4j.tree.UnaryExpression;
+ import org.apache.calcite.linq4j.tree.VisitorImpl;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.runtime.Bindable;
++import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.util.BuiltInMethod;
+@@ -101,7 +103,15 @@ public class EnumerableRelImplementor extends JavaRelImplementor {
+ 
+   public ClassDeclaration implementRoot(EnumerableRel rootRel,
+       EnumerableRel.Prefer prefer) {
+-    EnumerableRel.Result result = rootRel.implement(this, prefer);
++    EnumerableRel.Result result;
++    try {
++      result = rootRel.implement(this, prefer);
++    } catch (RuntimeException e) {
++      IllegalStateException ex = new IllegalStateException("Unable to implement "
++          + RelOptUtil.toString(rootRel, SqlExplainLevel.ALL_ATTRIBUTES));
++      ex.addSuppressed(e);
++      throw ex;
++    }
+     switch (prefer) {
+     case ARRAY:
+       if (result.physType.getFormat() == JavaRowFormat.ARRAY
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScan.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScan.java
+index 7039c4ca4..cb10d9123 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScan.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScan.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.adapter.enumerable;
+ 
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.interpreter.Row;
+ import org.apache.calcite.linq4j.Enumerable;
+ import org.apache.calcite.linq4j.Queryable;
+@@ -30,6 +31,7 @@ import org.apache.calcite.linq4j.tree.Primitive;
+ import org.apache.calcite.linq4j.tree.Types;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptTable;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelNode;
+@@ -42,6 +44,8 @@ import org.apache.calcite.schema.QueryableTable;
+ import org.apache.calcite.schema.ScannableTable;
+ import org.apache.calcite.schema.StreamableTable;
+ import org.apache.calcite.schema.Table;
++import org.apache.calcite.schema.TransientTable;
++import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.util.BuiltInMethod;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -65,6 +69,8 @@ public class EnumerableTableScan
+     super(cluster, traitSet, table);
+     assert getConvention() instanceof EnumerableConvention;
+     this.elementType = elementType;
++    assert canHandle(table)
++        : "EnumerableTableScan can't implement " + table + ", see EnumerableTableScan#canHandle";
+   }
+ 
+   /** Creates an EnumerableTableScan. */
+@@ -84,15 +90,59 @@ public class EnumerableTableScan
+   }
+ 
+   /** Returns whether EnumerableTableScan can generate code to handle a
+-   * particular variant of the Table SPI. */
++   * particular variant of the Table SPI.
++   * @deprecated
++   **/
++  @Deprecated
+   public static boolean canHandle(Table table) {
+-    // FilterableTable and ProjectableFilterableTable cannot be handled in
+-    // enumerable convention because they might reject filters and those filters
+-    // would need to be handled dynamically.
++    if (table instanceof TransientTable) {
++      // CALCITE-3673: TransientTable can't be implemented with Enumerable
++      return false;
++    }
++    // See org.apache.calcite.prepare.RelOptTableImpl.getClassExpressionFunction
+     return table instanceof QueryableTable
++        || table instanceof FilterableTable
++        || table instanceof ProjectableFilterableTable
+         || table instanceof ScannableTable;
+   }
+ 
++  /** Returns whether EnumerableTableScan can generate code to handle a
++   * particular variant of the Table SPI.
++   **/
++  public static boolean canHandle(RelOptTable relOptTable) {
++    Table table = relOptTable.unwrap(Table.class);
++    if (table != null && !canHandle(table)) {
++      return false;
++    }
++    boolean supportArray = CalciteSystemProperty.ENUMERABLE_ENABLE_TABLESCAN_ARRAY.value();
++    boolean supportMap = CalciteSystemProperty.ENUMERABLE_ENABLE_TABLESCAN_MAP.value();
++    boolean supportMultiset = CalciteSystemProperty.ENUMERABLE_ENABLE_TABLESCAN_MULTISET.value();
++    if (supportArray && supportMap && supportMultiset) {
++      return true;
++    }
++    // Struct fields are not supported in EnumerableTableScan
++    for (RelDataTypeField field : relOptTable.getRowType().getFieldList()) {
++      boolean unsupportedType = false;
++      switch (field.getType().getSqlTypeName()) {
++      case ARRAY:
++        unsupportedType = supportArray;
++        break;
++      case MAP:
++        unsupportedType = supportMap;
++        break;
++      case MULTISET:
++        unsupportedType = supportMultiset;
++        break;
++      default:
++        break;
++      }
++      if (unsupportedType) {
++        return false;
++      }
++    }
++    return true;
++  }
++
+   public static Class deduceElementType(Table table) {
+     if (table instanceof QueryableTable) {
+       final QueryableTable queryableTable = (QueryableTable) table;
+@@ -121,6 +171,11 @@ public class EnumerableTableScan
+ 
+   private Expression getExpression(PhysType physType) {
+     final Expression expression = table.getExpression(Queryable.class);
++    if (expression == null) {
++      throw new IllegalStateException(
++          "Unable to implement " + RelOptUtil.toString(this, SqlExplainLevel.ALL_ATTRIBUTES)
++          + ": " + table + ".getExpression(Queryable.class) returned null");
++    }
+     final Expression expression2 = toEnumerable(expression);
+     assert Types.isAssignableFrom(Enumerable.class, expression2.getType());
+     return toRows(physType, expression2);
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScanRule.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScanRule.java
+index 4518ee531..e5f203183 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScanRule.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableScanRule.java
+@@ -23,7 +23,6 @@ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.logical.LogicalTableScan;
+-import org.apache.calcite.schema.Table;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ 
+ import java.util.function.Predicate;
+@@ -45,7 +44,8 @@ public class EnumerableTableScanRule extends ConverterRule {
+    * @param relBuilderFactory Builder for relational expressions
+    */
+   public EnumerableTableScanRule(RelBuilderFactory relBuilderFactory) {
+-    super(LogicalTableScan.class, (Predicate<RelNode>) r -> true,
++    super(LogicalTableScan.class,
++        (Predicate<LogicalTableScan>) r -> EnumerableTableScan.canHandle(r.getTable()),
+         Convention.NONE, EnumerableConvention.INSTANCE, relBuilderFactory,
+         "EnumerableTableScanRule");
+   }
+@@ -53,10 +53,6 @@ public class EnumerableTableScanRule extends ConverterRule {
+   @Override public RelNode convert(RelNode rel) {
+     LogicalTableScan scan = (LogicalTableScan) rel;
+     final RelOptTable relOptTable = scan.getTable();
+-    final Table table = relOptTable.unwrap(Table.class);
+-    if (!EnumerableTableScan.canHandle(table)) {
+-      return null;
+-    }
+     final Expression expression = relOptTable.getExpression(Object.class);
+     if (expression == null) {
+       return null;
+diff --git a/core/src/main/java/org/apache/calcite/adapter/java/ReflectiveSchema.java b/core/src/main/java/org/apache/calcite/adapter/java/ReflectiveSchema.java
+index 86d151ba4..31cc7d36e 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/java/ReflectiveSchema.java
++++ b/core/src/main/java/org/apache/calcite/adapter/java/ReflectiveSchema.java
+@@ -48,9 +48,9 @@ import org.apache.calcite.util.BuiltInMethod;
+ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableListMultimap;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableMultimap;
+-import com.google.common.collect.Iterables;
+ import com.google.common.collect.Multimap;
+ 
+ import java.lang.reflect.Constructor;
+@@ -58,7 +58,7 @@ import java.lang.reflect.Field;
+ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Method;
+ import java.lang.reflect.Type;
+-import java.util.Collections;
++import java.util.Collection;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -106,37 +106,46 @@ public class ReflectiveSchema
+   }
+ 
+   private Map<String, Table> createTableMap() {
++    final ImmutableListMultimap.Builder<String, RelReferentialConstraint> constraintBuilder =
++        ImmutableListMultimap.builder();
++    // Unique-Key - Foreign-Key
++    Field[] fields = clazz.getFields();
++    for (Field field : fields) {
++      if (!RelReferentialConstraint.class.isAssignableFrom(field.getType())) {
++        continue;
++      }
++      RelReferentialConstraint rc;
++      try {
++        rc = (RelReferentialConstraint) field.get(target);
++      } catch (IllegalAccessException e) {
++        throw new RuntimeException(
++            "Error while accessing field " + field, e);
++      }
++      constraintBuilder.put(Util.last(rc.getSourceQualifiedName()), rc);
++    }
++    ImmutableListMultimap<String, RelReferentialConstraint> constraints = constraintBuilder.build();
++
+     final ImmutableMap.Builder<String, Table> builder = ImmutableMap.builder();
+-    for (Field field : clazz.getFields()) {
++    for (Field field : fields) {
+       final String fieldName = field.getName();
+-      final Table table = fieldRelation(field);
++      //noinspection rawtypes
++      final FieldTable table = fieldRelation(field);
+       if (table == null) {
+         continue;
+       }
+-      builder.put(fieldName, table);
+-    }
+-    Map<String, Table> tableMap = builder.build();
+-    // Unique-Key - Foreign-Key
+-    for (Field field : clazz.getFields()) {
+-      if (RelReferentialConstraint.class.isAssignableFrom(field.getType())) {
+-        RelReferentialConstraint rc;
+-        try {
+-          rc = (RelReferentialConstraint) field.get(target);
+-        } catch (IllegalAccessException e) {
+-          throw new RuntimeException(
+-              "Error while accessing field " + field, e);
+-        }
+-        FieldTable table =
+-            (FieldTable) tableMap.get(Util.last(rc.getSourceQualifiedName()));
+-        assert table != null;
+-        table.statistic = Statistics.of(
+-            ImmutableList.copyOf(
+-                Iterables.concat(
+-                    table.getStatistic().getReferentialConstraints(),
+-                    Collections.singleton(rc))));
++      ImmutableList<RelReferentialConstraint> tableConstraints = constraints.get(fieldName);
++      if (!tableConstraints.isEmpty()) {
++        Statistic oldStatistics = table.statistic;
++        table.statistic =
++            Statistics.of(
++                oldStatistics.getRowCount(),
++                oldStatistics.getKeys(),
++                tableConstraints,
++                oldStatistics.getCollations());
+       }
++      builder.put(fieldName, table);
+     }
+-    return tableMap;
++    return builder.build();
+   }
+ 
+   @Override protected Multimap<String, Function> getFunctionMultimap() {
+@@ -178,7 +187,7 @@ public class ReflectiveSchema
+ 
+   /** Returns a table based on a particular field of this schema. If the
+    * field is not of the right type to be a relation, returns null. */
+-  private <T> Table fieldRelation(final Field field) {
++  private <T> FieldTable<T> fieldRelation(final Field field) {
+     final Type elementType = getElementType(field.getType());
+     if (elementType == null) {
+       return null;
+@@ -192,7 +201,9 @@ public class ReflectiveSchema
+     }
+     @SuppressWarnings("unchecked")
+     final Enumerable<T> enumerable = toEnumerable(o);
+-    return new FieldTable<>(field, elementType, enumerable);
++    return new FieldTable<>(field, elementType, enumerable,
++        Statistics.of(estimateRowCount(o),
++            ImmutableList.of(), ImmutableList.of(), ImmutableList.of()));
+   }
+ 
+   /** Deduces the element type of a collection;
+@@ -222,6 +233,17 @@ public class ReflectiveSchema
+         "Cannot convert " + o.getClass() + " into a Enumerable");
+   }
+ 
++  private static Double estimateRowCount(final Object o) {
++    if (o.getClass().isArray()) {
++      return (double) java.lang.reflect.Array.getLength(o);
++    }
++    if (o instanceof Collection) {
++      //noinspection rawtypes
++      return (double) ((Collection) o).size();
++    }
++    return null;
++  }
++
+   /** Table that is implemented by reading from a Java object. */
+   private static class ReflectiveTable
+       extends AbstractQueryableTable
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+index 041213fdb..af2253446 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteSystemProperty.java
+@@ -79,6 +79,18 @@ public final class CalciteSystemProperty<T> {
+   public static final CalciteSystemProperty<Boolean> ENABLE_ENUMERABLE =
+       booleanProperty("calcite.enable.enumerable", true);
+ 
++  /** Whether the EnumerableTableScan should support ARRAY fields. */
++  public static final CalciteSystemProperty<Boolean> ENUMERABLE_ENABLE_TABLESCAN_ARRAY =
++      booleanProperty("calcite.enable.enumerable.tablescan.array", false);
++
++  /** Whether the EnumerableTableScan should support MAP fields. */
++  public static final CalciteSystemProperty<Boolean> ENUMERABLE_ENABLE_TABLESCAN_MAP =
++      booleanProperty("calcite.enable.enumerable.tablescan.map", false);
++
++  /** Whether the EnumerableTableScan should support MULTISET fields. */
++  public static final CalciteSystemProperty<Boolean> ENUMERABLE_ENABLE_TABLESCAN_MULTISET =
++      booleanProperty("calcite.enable.enumerable.tablescan.multiset", false);
++
+   /** Whether streaming is enabled in the default planner configuration. */
+   public static final CalciteSystemProperty<Boolean> ENABLE_STREAM =
+       booleanProperty("calcite.enable.stream", true);
+diff --git a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+index 49ac822d2..769dd27e1 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+@@ -147,6 +147,15 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+         this.expressionFunction, this.rowCount);
+   }
+ 
++  @Override public String toString() {
++    return "RelOptTableImpl{"
++        + "schema=" + schema
++        + ", names= " + names
++        + ", table=" + table
++        + ", rowType=" + rowType
++        + '}';
++  }
++
+   private static Function<Class, Expression> getClassExpressionFunction(
+       CalciteSchema.TableEntry tableEntry, Table table) {
+     return getClassExpressionFunction(tableEntry.schema.plus(), tableEntry.name,
+@@ -284,7 +293,9 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+       return LogicalTableScan.create(cluster, this);
+     }
+     if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()
+-        && table instanceof QueryableTable) {
++        && table instanceof QueryableTable
++        && (expressionFunction != null
++        || EnumerableTableScan.canHandle(this))) {
+       return EnumerableTableScan.create(cluster, this);
+     }
+     if (table instanceof ScannableTable
+@@ -292,10 +303,15 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+         || table instanceof ProjectableFilterableTable) {
+       return LogicalTableScan.create(cluster, this);
+     }
+-    if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()) {
++    // Some tests rely on the old behavior when tables were immediately converted to
++    // EnumerableTableScan
++    // Note: EnumerableTableScanRule can convert LogicalTableScan to EnumerableTableScan
++    if (CalciteSystemProperty.ENABLE_ENUMERABLE.value()
++        && ((table == null && expressionFunction != null)
++        || EnumerableTableScan.canHandle(this))) {
+       return EnumerableTableScan.create(cluster, this);
+     }
+-    throw new AssertionError();
++    return LogicalTableScan.create(cluster, this);
+   }
+ 
+   public List<RelCollation> getCollationList() {
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/Correlate.java b/core/src/main/java/org/apache/calcite/rel/core/Correlate.java
+index 49f69e8b7..489104843 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/Correlate.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/Correlate.java
+@@ -198,6 +198,8 @@ public abstract class Correlate extends BiRel {
+       return planner.getCostFactory().makeInfiniteCost();
+     }
+ 
++    // TODO: account for joinInfo.nonEquiConditions
++    double filterCost = leftRowCount * rightRowCount * requiredColumns.cardinality();
+     Double restartCount = mq.getRowCount(getLeft());
+     // RelMetadataQuery.getCumulativeCost(getRight()); does not work for
+     // RelSubset, so we ask planner to cost-estimate right relation
+@@ -206,7 +208,7 @@ public abstract class Correlate extends BiRel {
+         rightCost.multiplyBy(Math.max(1.0, restartCount - 1));
+ 
+     return planner.getCostFactory().makeCost(
+-        rowCount /* generate results */ + leftRowCount /* scan left results */,
++        rowCount /* generate results */ + filterCost,
+         0, 0).plus(rescanCost);
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/Sort.java b/core/src/main/java/org/apache/calcite/rel/core/Sort.java
+index 86112404b..81e29ca9e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/Sort.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/Sort.java
+@@ -133,10 +133,13 @@ public abstract class Sort extends SingleRel {
+       RelMetadataQuery mq) {
+     // Higher cost if rows are wider discourages pushing a project through a
+     // sort.
+-    final double rowCount = mq.getRowCount(this);
+-    final double bytesPerRow = getRowType().getFieldCount() * 4;
+-    final double cpu = Util.nLogN(rowCount) * bytesPerRow;
+-    return planner.getCostFactory().makeCost(rowCount, cpu, 0);
++    double rowCount = mq.getRowCount(this);
++    double fieldCost = getRowType().getFieldCount() * 0.1;
++    // Note: we intentionally pass the "sorting" cost as ROWS
++    // since VolcanoPlanner uses just ROWS for comparing the plans :(
++    // Note: it is hard to compare (rows=10, cpu=20) vs (rows=20, cpu=10),
++    return planner.getCostFactory().makeCost(
++        Util.nLogN(rowCount) * (4 + fieldCost), rowCount, 0);
+   }
+ 
+   @Override public List<RexNode> getChildExps() {
+diff --git a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUtil.java b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUtil.java
+index e7f948458..8a485b1b6 100644
+--- a/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUtil.java
++++ b/core/src/main/java/org/apache/calcite/rel/metadata/RelMdUtil.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.core.Aggregate;
+ import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.rel.core.Join;
++import org.apache.calcite.rel.core.JoinInfo;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Minus;
+ import org.apache.calcite.rel.core.Project;
+@@ -35,6 +36,7 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.rex.RexVisitorImpl;
++import org.apache.calcite.runtime.SqlFunctions;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlKind;
+@@ -717,9 +719,64 @@ public class RelMdUtil {
+         return max;
+       }
+     }
+-    double product = left * right;
+-
+-    return product * mq.getSelectivity(join, condition);
++    double product = 0.0;
++    // If one side of the join is unique, then the join can't multiply rows
++    JoinInfo joinInfo = join.analyzeCondition();
++
++    // select from dept d join       emp e on (d.id = e.X)
++    // select from dept d left join  emp e on (d.id = e.X)
++    // select from dept d right join emp e on (d.id = e.X)
++    // select from dept d full join  emp e on (d.id = e.X)
++    boolean leftUnique = SqlFunctions.isTrue(
++        mq.areColumnsUnique(join.getLeft(), ImmutableBitSet.of(joinInfo.leftKeys), true));
++
++    // select from emp e join       dept d on (e.X = d.id)
++    // select from emp e left join  dept d on (e.X = d.id)
++    // select from emp e right join dept d on (e.X = d.id)
++    // select from emp e full join  dept d on (e.X = d.id)
++    boolean rightUnique = SqlFunctions.isTrue(
++        mq.areColumnsUnique(join.getRight(), ImmutableBitSet.of(joinInfo.rightKeys), true));
++
++    RexNode filter = null;
++    JoinRelType joinType = join.getJoinType();
++    if (joinType.generatesNullsOnLeft() && leftUnique) {
++      // select from dept d right join emp e on (d.id = e.X)
++      product = right;
++    } else if (joinType.generatesNullsOnRight() && rightUnique) {
++      // select from emp e left join  dept d on (e.X = d.id)
++      product = left;
++    } else {
++      filter = condition;
++      if (leftUnique && rightUnique) {
++        product = Math.min(left, right);
++      } else if (leftUnique) {
++        // The number of rows can't exceed the number of rows on the right
++        // outer join is handled below (see max)
++        product = right;
++      } else if (rightUnique) {
++        // The number of rows can't exceed the number of rows on the left
++        // outer join is handled below (see max)
++        product = left;
++      } else {
++        product = left * right;
++      }
++    }
++    if (filter != null) {
++      Double selectivity = mq.getSelectivity(join, condition);
++      if (selectivity == null) {
++        return null;
++      }
++      product *= selectivity;
++    }
++    if (joinType.generatesNullsOnRight()) {
++      // Left join can't produce less rows than in the left input
++      product = Math.max(product, left);
++    }
++    if (joinType.generatesNullsOnLeft()) {
++      // Right join can't produce less rows than in the right input
++      product = Math.max(product, right);
++    }
++    return product;
+   }
+ 
+   /** Returns an estimate of the number of rows returned by a semi-join. */
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ListTransientTable.java b/core/src/main/java/org/apache/calcite/schema/impl/ListTransientTable.java
+index 06eca34f8..62635c859 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ListTransientTable.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ListTransientTable.java
+@@ -39,8 +39,12 @@ import org.apache.calcite.schema.ModifiableTable;
+ import org.apache.calcite.schema.ScannableTable;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.Schemas;
++import org.apache.calcite.schema.Statistic;
++import org.apache.calcite.schema.Statistics;
+ import org.apache.calcite.schema.TransientTable;
+ 
++import com.google.common.collect.ImmutableList;
++
+ import java.lang.reflect.Type;
+ import java.util.ArrayList;
+ import java.util.Collection;
+@@ -80,6 +84,10 @@ public class ListTransientTable extends AbstractQueryableTable
+         updateColumnList, sourceExpressionList, flattened);
+   }
+ 
++  @Override public Statistic getStatistic() {
++    return Statistics.of(rows.size(), ImmutableList.of());
++  }
++
+   @Override public Collection getModifiableCollection() {
+     return rows;
+   }
+diff --git a/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java b/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
+index 33e08ab7f..9b37513a3 100644
+--- a/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/volcano/TraitPropagationTest.java
+@@ -16,7 +16,6 @@
+  */
+ package org.apache.calcite.plan.volcano;
+ 
+-import org.apache.calcite.adapter.enumerable.EnumerableTableScan;
+ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.config.CalciteSystemProperty;
+ import org.apache.calcite.jdbc.CalcitePrepare;
+@@ -48,6 +47,7 @@ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalProject;
++import org.apache.calcite.rel.logical.LogicalTableScan;
+ import org.apache.calcite.rel.metadata.RelMdCollation;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.rules.SortRemoveRule;
+@@ -153,7 +153,7 @@ public class TraitPropagationTest {
+         }
+       };
+ 
+-      final RelNode rt1 = EnumerableTableScan.create(cluster, t1);
++      final RelNode rt1 = LogicalTableScan.create(cluster, t1);
+ 
+       // project s column
+       RelNode project = LogicalProject.create(rt1,
+@@ -279,11 +279,11 @@ public class TraitPropagationTest {
+     static final PhysTableRule INSTANCE = new PhysTableRule();
+ 
+     private PhysTableRule() {
+-      super(anyChild(EnumerableTableScan.class), "PhysScan");
++      super(anyChild(LogicalTableScan.class), "PhysScan");
+     }
+ 
+     public void onMatch(RelOptRuleCall call) {
+-      EnumerableTableScan rel = call.rel(0);
++      LogicalTableScan rel = call.rel(0);
+       call.transformTo(new PhysTable(rel.getCluster()));
+     }
+   }
+diff --git a/core/src/test/java/org/apache/calcite/sql/validate/LexEscapeTest.java b/core/src/test/java/org/apache/calcite/sql/validate/LexEscapeTest.java
+index 7b096e1d6..ecbf83a2e 100644
+--- a/core/src/test/java/org/apache/calcite/sql/validate/LexEscapeTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/validate/LexEscapeTest.java
+@@ -16,12 +16,10 @@
+  */
+ package org.apache.calcite.sql.validate;
+ 
+-import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+-import org.apache.calcite.adapter.enumerable.EnumerableProject;
+ import org.apache.calcite.config.Lex;
+ import org.apache.calcite.plan.RelTraitDef;
+-import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+@@ -84,11 +82,8 @@ public class LexEscapeTest {
+     SqlNode parse = planner.parse(sql);
+     SqlNode validate = planner.validate(parse);
+     RelNode convert = planner.rel(validate).rel;
+-    RelTraitSet traitSet =
+-        planner.getEmptyTraitSet().replace(EnumerableConvention.INSTANCE);
+-    RelNode transform = planner.transform(0, traitSet, convert);
+-    assertThat(transform, instanceOf(EnumerableProject.class));
+-    List<RelDataTypeField> fields = transform.getRowType().getFieldList();
++    assertThat(convert, instanceOf(LogicalProject.class));
++    List<RelDataTypeField> fields = convert.getRowType().getFieldList();
+     // Get field type from sql text and validate we parsed it after validation.
+     assertThat(fields.size(), is(4));
+     assertThat(fields.get(0).getType().getSqlTypeName(), is(SqlTypeName.VARCHAR));
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index badfe8ea1..9598f0feb 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -1113,8 +1113,8 @@ public class JdbcTest {
+             + "and p.\"brand_name\" = 'Washington'")
+         .explainMatches("including all attributes ",
+             CalciteAssert.checkMaskedResultContains(""
+-                + "EnumerableHashJoin(condition=[=($0, $38)], joinType=[inner]): rowcount = 7.050660528307499E8, cumulative cost = {1.0640240216183146E9 rows, 777302.0 cpu, 0.0 io}\n"
+-                + "  EnumerableHashJoin(condition=[=($2, $8)], joinType=[inner]): rowcount = 2.0087351932499997E7, cumulative cost = {2.117504719375143E7 rows, 724261.0 cpu, 0.0 io}\n"
++                + "EnumerableHashJoin(condition=[=($0, $38)], joinType=[inner]): rowcount = 1953.8324999999998, cumulative cost = {224176.8325 rows, 777302.0 cpu, 0.0 io}\n"
++                + "  EnumerableHashJoin(condition=[=($2, $8)], joinType=[inner]): rowcount = 13025.55, cumulative cost = {206233.44999999998 rows, 724261.0 cpu, 0.0 io}\n"
+                 + "    EnumerableTableScan(table=[[foodmart2, sales_fact_1997]]): rowcount = 86837.0, cumulative cost = {86837.0 rows, 86838.0 cpu, 0.0 io}\n"
+                 + "    EnumerableCalc(expr#0..28=[{inputs}], expr#29=['San Francisco':VARCHAR(30)], expr#30=[=($t9, $t29)], proj#0..28=[{exprs}], $condition=[$t30]): rowcount = 1542.1499999999999, cumulative cost = {11823.15 rows, 637423.0 cpu, 0.0 io}\n"
+                 + "      EnumerableTableScan(table=[[foodmart2, customer]]): rowcount = 10281.0, cumulative cost = {10281.0 rows, 10282.0 cpu, 0.0 io}\n"
+@@ -2703,7 +2703,8 @@ public class JdbcTest {
+         .query("select empno, desc from sales.emps,\n"
+             + "  (SELECT * FROM (VALUES (10, 'SameName')) AS t (id, desc)) as sn\n"
+             + "where emps.deptno = sn.id and sn.desc = 'SameName' group by empno, desc")
+-        .explainContains("EnumerableAggregate(group=[{0, 3}])\n"
++        .explainContains(""
++            + "EnumerableAggregate(group=[{0, 3}])\n"
+             + "  EnumerableNestedLoopJoin(condition=[=(CAST($1):INTEGER NOT NULL, $2)], joinType=[inner])\n"
+             + "    EnumerableTableScan(table=[[SALES, EMPS]])\n"
+             + "    EnumerableCalc(expr#0..1=[{inputs}], expr#2=['SameName'], expr#3=[=($t1, $t2)], proj#0..1=[{exprs}], $condition=[$t3])\n"
+@@ -2720,12 +2721,12 @@ public class JdbcTest {
+             + "from \"hr\".\"emps\"\n"
+             + " join \"hr\".\"depts\" using (\"deptno\")")
+         .explainContains(""
+-            + "EnumerableCalc(expr#0..3=[{inputs}], empid=[$t2], deptno=[$t0], name=[$t1])\n"
+-            + "  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])\n"
+-            + "    EnumerableCalc(expr#0..3=[{inputs}], proj#0..1=[{exprs}])\n"
+-            + "      EnumerableTableScan(table=[[hr, depts]])\n"
++            + "EnumerableCalc(expr#0..3=[{inputs}], empid=[$t0], deptno=[$t2], name=[$t3])\n"
++            + "  EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])\n"
+             + "    EnumerableCalc(expr#0..4=[{inputs}], proj#0..1=[{exprs}])\n"
+-            + "      EnumerableTableScan(table=[[hr, emps]])")
++            + "      EnumerableTableScan(table=[[hr, emps]])\n"
++            + "    EnumerableCalc(expr#0..3=[{inputs}], proj#0..1=[{exprs}])\n"
++            + "      EnumerableTableScan(table=[[hr, depts]])")
+         .returns("empid=100; deptno=10; name=Sales\n"
+             + "empid=150; deptno=10; name=Sales\n"
+             + "empid=110; deptno=10; name=Sales\n");
+@@ -2791,13 +2792,13 @@ public class JdbcTest {
+         .query(s)
+         .enable(CalciteAssert.DB != CalciteAssert.DatabaseInstance.ORACLE)
+         .explainContains(""
+-            + "EnumerableAggregate(group=[{0}], m0=[COUNT($1)])\n"
++            + "EnumerableAggregate(group=[{1}], m0=[COUNT($0)])\n"
+             + "  EnumerableAggregate(group=[{1, 3}])\n"
+             + "    EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])\n"
+-            + "      EnumerableCalc(expr#0..9=[{inputs}], expr#10=[CAST($t4):INTEGER], expr#11=[1997], expr#12=[=($t10, $t11)], time_id=[$t0], the_year=[$t4], $condition=[$t12])\n"
+-            + "        EnumerableTableScan(table=[[foodmart2, time_by_day]])\n"
+             + "      EnumerableCalc(expr#0..7=[{inputs}], time_id=[$t1], unit_sales=[$t7])\n"
+-            + "        EnumerableTableScan(table=[[foodmart2, sales_fact_1997]])")
++            + "        EnumerableTableScan(table=[[foodmart2, sales_fact_1997]])\n"
++            + "      EnumerableCalc(expr#0..9=[{inputs}], expr#10=[CAST($t4):INTEGER], expr#11=[1997], expr#12=[=($t10, $t11)], time_id=[$t0], the_year=[$t4], $condition=[$t12])\n"
++            + "        EnumerableTableScan(table=[[foodmart2, time_by_day]])")
+         .returns("c0=1997; m0=6\n");
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializationTest.java b/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
+index 7aa0a8c3b..38e223f4c 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializationTest.java
+@@ -85,7 +85,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
+  * query and one or more materializations (what Oracle calls materialized views)
+  * and checks that the materialization is used.
+  */
+-@Tag("slow")
+ public class MaterializationTest {
+   private static final Consumer<ResultSet> CONTAINS_M0 =
+       CalciteAssert.checkResultContains(
+@@ -427,6 +426,7 @@ public class MaterializationTest {
+     }
+   }
+ 
++  @Tag("slow")
+   @Test public void testFilterQueryOnFilterView() {
+     checkMaterialize(
+         "select \"deptno\", \"empid\", \"name\" from \"emps\" where \"deptno\" = 10",
+@@ -1074,6 +1074,7 @@ public class MaterializationTest {
+     checkNoMaterialize(mv, query, HR_FKUK_MODEL, true);
+   }
+ 
++  @Tag("slow")
+   @Test public void testSwapJoin() {
+     checkMaterialize(
+         "select count(*) as c from \"foodmart\".\"sales_fact_1997\" as s join \"foodmart\".\"time_by_day\" as t on s.\"time_id\" = t.\"time_id\"",
+@@ -1952,6 +1953,7 @@ public class MaterializationTest {
+             "expr#13=[OR($t10, $t12)], expr#14=[AND($t6, $t8, $t13)]"));
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinAggregateMaterializationNoAggregateFuncs10() {
+     checkMaterialize(
+         "select \"depts\".\"name\", \"dependents\".\"name\" as \"name2\", "
+@@ -2089,11 +2091,10 @@ public class MaterializationTest {
+             + "group by \"dependents\".\"empid\"",
+         HR_FKUK_MODEL,
+         CalciteAssert.checkResultContains(
+-            "EnumerableAggregate(group=[{4}], S=[$SUM0($6)])\n"
+-                + "  EnumerableCalc(expr#0..6=[{inputs}], expr#7=[=($t5, $t0)], proj#0..6=[{exprs}], $condition=[$t7])\n"
+-                + "    EnumerableNestedLoopJoin(condition=[true], joinType=[inner])\n"
+-                + "      EnumerableTableScan(table=[[hr, depts]])\n"
+-                + "      EnumerableTableScan(table=[[hr, m0]])"));
++            "EnumerableAggregate(group=[{0}], S=[$SUM0($2)])\n"
++                + "  EnumerableHashJoin(condition=[=($1, $3)], joinType=[inner])\n"
++                + "    EnumerableTableScan(table=[[hr, m0]])\n"
++                + "    EnumerableTableScan(table=[[hr, depts]])"));
+   }
+ 
+   @Test public void testJoinAggregateMaterializationAggregateFuncs8() {
+@@ -2109,11 +2110,10 @@ public class MaterializationTest {
+             + "group by \"depts\".\"name\"",
+         HR_FKUK_MODEL,
+         CalciteAssert.checkResultContains(
+-            "EnumerableAggregate(group=[{1}], S=[$SUM0($6)])\n"
+-                + "  EnumerableCalc(expr#0..6=[{inputs}], expr#7=[=($t5, $t0)], proj#0..6=[{exprs}], $condition=[$t7])\n"
+-                + "    EnumerableNestedLoopJoin(condition=[true], joinType=[inner])\n"
+-                + "      EnumerableTableScan(table=[[hr, depts]])\n"
+-                + "      EnumerableTableScan(table=[[hr, m0]])"));
++            "EnumerableAggregate(group=[{4}], S=[$SUM0($2)])\n"
++                + "  EnumerableHashJoin(condition=[=($1, $3)], joinType=[inner])\n"
++                + "    EnumerableTableScan(table=[[hr, m0]])\n"
++                + "    EnumerableTableScan(table=[[hr, depts]])"));
+   }
+ 
+   @Test public void testJoinAggregateMaterializationAggregateFuncs9() {
+@@ -2145,6 +2145,7 @@ public class MaterializationTest {
+         HR_FKUK_MODEL);
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinAggregateMaterializationAggregateFuncs11() {
+     checkMaterialize(
+         "select \"depts\".\"deptno\", \"dependents\".\"empid\", count(\"emps\".\"salary\") as s\n"
+@@ -2291,10 +2292,12 @@ public class MaterializationTest {
+             + "join \"emps\" on (\"emps\".\"deptno\" = \"depts\".\"deptno\")",
+         HR_FKUK_MODEL,
+         CalciteAssert.checkResultContains(
+-            "EnumerableCalc(expr#0..2=[{inputs}], empid=[$t0])\n"
+-                + "  EnumerableNestedLoopJoin(condition=[=(CAST($1):VARCHAR, CAST($2):VARCHAR)], joinType=[inner])\n"
+-                + "    EnumerableTableScan(table=[[hr, dependents]])\n"
+-                + "    EnumerableTableScan(table=[[hr, m0]])"));
++            "EnumerableCalc(expr#0..4=[{inputs}], empid=[$t2])\n"
++                + "  EnumerableHashJoin(condition=[=($1, $4)], joinType=[inner])\n"
++                + "    EnumerableCalc(expr#0=[{inputs}], expr#1=[CAST($t0):VARCHAR], proj#0..1=[{exprs}])\n"
++                + "      EnumerableTableScan(table=[[hr, m0]])\n"
++                + "    EnumerableCalc(expr#0..1=[{inputs}], expr#2=[CAST($t1):VARCHAR], proj#0..2=[{exprs}])\n"
++                + "      EnumerableTableScan(table=[[hr, dependents]])"));
+   }
+ 
+   @Test public void testJoinMaterialization9() {
+@@ -2311,6 +2314,7 @@ public class MaterializationTest {
+         CONTAINS_M0);
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinMaterialization10() {
+     checkMaterialize(
+         "select \"depts\".\"deptno\", \"dependents\".\"empid\"\n"
+@@ -2341,6 +2345,7 @@ public class MaterializationTest {
+             "PLAN=EnumerableTableScan(table=[[hr, m0]])"));
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinMaterialization12() {
+     checkMaterialize(
+         "select \"empid\", \"emps\".\"name\", \"emps\".\"deptno\", \"depts\".\"name\"\n"
+@@ -2408,6 +2413,7 @@ public class MaterializationTest {
+             "PLAN=EnumerableTableScan(table=[[hr, m0]])"));
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinMaterializationUKFK5() {
+     checkMaterialize(
+         "select \"emps\".\"empid\", \"emps\".\"deptno\" from \"emps\"\n"
+@@ -2423,6 +2429,7 @@ public class MaterializationTest {
+                 + "  EnumerableTableScan(table=[[hr, m0]])"));
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinMaterializationUKFK6() {
+     checkMaterialize(
+         "select \"emps\".\"empid\", \"emps\".\"deptno\" from \"emps\"\n"
+@@ -2465,6 +2472,7 @@ public class MaterializationTest {
+         HR_FKUK_MODEL);
+   }
+ 
++  @Tag("slow")
+   @Test public void testJoinMaterializationUKFK9() {
+     checkMaterialize(
+         "select * from \"emps\"\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+index 34bc74e96..c1212f3f1 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelMetadataTest.java
+@@ -218,8 +218,10 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     RelNode rel = convertSql(sql);
+     final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+     Double result = mq.getPercentageOriginalRows(rel);
+-    assertNotNull(result);
+-    assertEquals(expected, result, epsilon);
++    assertNotNull(result,
++        () -> "getPercentageOriginalRows. sql=" + sql + ", rel=" + RelOptUtil.toString(rel));
++    assertEquals(expected, result, epsilon,
++        () -> "getPercentageOriginalRows. sql=" + sql + ", rel=" + RelOptUtil.toString(rel));
+   }
+ 
+   @Test public void testPercentageOriginalRowsTableOnly() {
+@@ -502,14 +504,14 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     RelNode rel = convertSql(sql);
+     final RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+     final Double result = mq.getRowCount(rel);
+-    assertThat(result, notNullValue());
+-    assertThat(result, is(expected));
++    assertEquals(expected, result,
++        () -> "getRowCount. sql=" + sql + ", rel=" + RelOptUtil.toString(rel));
+     final Double max = mq.getMaxRowCount(rel);
+-    assertThat(max, notNullValue());
+-    assertThat(max, is(expectedMax));
++    assertEquals(expectedMax, max,
++        () -> "getMaxRowCount. sql=" + sql + ", rel=" + RelOptUtil.toString(rel));
+     final Double min = mq.getMinRowCount(rel);
+-    assertThat(max, notNullValue());
+-    assertThat(min, is(expectedMin));
++    assertEquals(expectedMin, min,
++        () -> "getMinRowCount. sql=" + sql + ", rel=" + RelOptUtil.toString(rel));
+   }
+ 
+   private void checkExchangeRowCount(RelNode rel, double expected, double expectedMin,
+@@ -546,10 +548,66 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     checkRowCount(sql, EMP_SIZE * DEPT_SIZE, 0D, Double.POSITIVE_INFINITY);
+   }
+ 
+-  @Test public void testRowCountJoin() {
++  @Test public void rowCountInnerNonUniqueUnique() {
+     final String sql = "select * from emp\n"
+         + "inner join dept on emp.deptno = dept.deptno";
+-    checkRowCount(sql, EMP_SIZE * DEPT_SIZE * DEFAULT_EQUAL_SELECTIVITY,
++    checkRowCount(sql, EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY,
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountLeftNonUniqueUnique() {
++    final String sql = "select * from emp\n"
++        + "left join dept on emp.deptno = dept.deptno";
++    checkRowCount(sql, EMP_SIZE,
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountRightNonUniqueUnique() {
++    final String sql = "select * from emp\n"
++        + "right join dept on emp.deptno = dept.deptno";
++    checkRowCount(sql, Math.max(DEPT_SIZE, EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY),
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountInnerUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "inner join emp on dept.deptno = emp.deptno";
++    checkRowCount(sql, EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY,
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountLeftUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "left join emp on dept.deptno = emp.deptno";
++    checkRowCount(sql, Math.max(DEPT_SIZE, EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY),
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountRightUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "right join emp on dept.deptno = emp.deptno";
++    checkRowCount(sql, EMP_SIZE,
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountInnerNonUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "inner join emp on dept.name = emp.ename";
++    checkRowCount(sql, DEPT_SIZE * EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY,
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountLeftNonUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "left join emp on dept.name = emp.ename";
++    checkRowCount(sql, Math.max(DEPT_SIZE, DEPT_SIZE * EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY),
++        0D, Double.POSITIVE_INFINITY);
++  }
++
++  @Test public void rowCountRightNonUniqueNonUnique() {
++    final String sql = "select * from dept\n"
++        + "right join emp on dept.name = emp.ename";
++    checkRowCount(sql, Math.max(EMP_SIZE, DEPT_SIZE * EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY),
+         0D, Double.POSITIVE_INFINITY);
+   }
+ 
+@@ -557,7 +615,7 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     final String sql = "select * from (select * from emp limit 14) as emp\n"
+         + "inner join (select * from dept limit 4) as dept\n"
+         + "on emp.deptno = dept.deptno";
+-    checkRowCount(sql, EMP_SIZE * DEPT_SIZE * DEFAULT_EQUAL_SELECTIVITY,
++    checkRowCount(sql, EMP_SIZE * DEFAULT_EQUAL_SELECTIVITY,
+         0D, 56D); // 4 * 14
+   }
+ 
+@@ -581,7 +639,7 @@ public class RelMetadataTest extends SqlToRelTestBase {
+     final String sql = "select * from (select * from emp limit 0) as emp\n"
+         + "right join (select * from dept limit 4) as dept\n"
+         + "on emp.deptno = dept.deptno";
+-    checkRowCount(sql, 1D, // 0, rounded up to row count's minimum 1
++    checkRowCount(sql, 4D, // 0, rounded up to row count's minimum 1
+         0D, 4D); // 1 * 4
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/ScannableTableTest.java b/core/src/test/java/org/apache/calcite/test/ScannableTableTest.java
+index 04b4775fc..2739cb9df 100644
+--- a/core/src/test/java/org/apache/calcite/test/ScannableTableTest.java
++++ b/core/src/test/java/org/apache/calcite/test/ScannableTableTest.java
+@@ -268,11 +268,10 @@ public class ScannableTableTest {
+         + "group by \"k\"";
+     final Table table = new BeatlesProjectableFilterableTable(buf, false);
+     final String explain = "PLAN="
+-        + "EnumerableAggregate(group=[{0}], C=[COUNT()])\n"
++        + "EnumerableAggregate(group=[{1}], C=[COUNT()])\n"
+         + "  EnumerableAggregate(group=[{0, 1}])\n"
+         + "    EnumerableInterpreter\n"
+-        + "      BindableTableScan(table=[[s, beatles]], "
+-        + "filters=[[=($2, 1940)]], projects=[[2, 0]])";
++        + "      BindableTableScan(table=[[s, beatles]], filters=[[=($2, 1940)]], projects=[[0, 2]])";
+     CalciteAssert.that()
+         .with(newSchema("s", Pair.of("beatles", table)))
+         .query(sql)
+diff --git a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableCorrelateTest.java b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableCorrelateTest.java
+index baff85e4d..e65accab8 100644
+--- a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableCorrelateTest.java
++++ b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableCorrelateTest.java
+@@ -124,12 +124,12 @@ public class EnumerableCorrelateTest {
+           planner.removeRule(EnumerableRules.ENUMERABLE_JOIN_RULE);
+         })
+         .explainContains(""
+-            + "EnumerableCalc(expr#0..3=[{inputs}], empid=[$t1], name=[$t3])\n"
+-            + "  EnumerableCorrelate(correlation=[$cor4], joinType=[inner], requiredColumns=[{0}])\n"
+-            + "    EnumerableAggregate(group=[{0}])\n"
+-            + "      EnumerableTableScan(table=[[s, depts]])\n"
+-            + "    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[$cor4], expr#6=[$t5.deptno], expr#7=[=($t1, $t6)], expr#8=[100], expr#9=[>($t0, $t8)], expr#10=[AND($t7, $t9)], proj#0..2=[{exprs}], $condition=[$t10])\n"
+-            + "      EnumerableTableScan(table=[[s, emps]])")
++            + "EnumerableCalc(expr#0..2=[{inputs}], empid=[$t0], name=[$t2])\n"
++            + "  EnumerableCorrelate(correlation=[$cor7], joinType=[semi], requiredColumns=[{1}])\n"
++            + "    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[100], expr#6=[>($t0, $t5)], proj#0..2=[{exprs}], $condition=[$t6])\n"
++            + "      EnumerableTableScan(table=[[s, emps]])\n"
++            + "    EnumerableCalc(expr#0..3=[{inputs}], expr#4=[$cor7], expr#5=[$t4.deptno], expr#6=[=($t5, $t0)], proj#0..3=[{exprs}], $condition=[$t6])\n"
++            + "      EnumerableTableScan(table=[[s, depts]])")
+         .returnsUnordered(
+             "empid=110; name=Theodore",
+             "empid=150; name=Sebastian");
+diff --git a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableHashJoinTest.java b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableHashJoinTest.java
+index b19a431b7..b6be6ceaf 100644
+--- a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableHashJoinTest.java
++++ b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableHashJoinTest.java
+@@ -54,14 +54,13 @@ public class EnumerableHashJoinTest {
+         .query(
+             "select e.empid, e.name, d.name as dept from emps e join depts d"
+                 + " on e.deptno=d.deptno and e.empid<150 and e.empid>d.deptno")
+-        .explainContains("EnumerableCalc(expr#0..4=[{inputs}], empid=[$t0], name=[$t2], "
+-            + "dept=[$t4])\n"
+-            + "  EnumerableHashJoin(condition=[AND(=($1, $3), >($0, $3))], joinType=[inner])\n"
+-            + "    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[150], expr#6=[<($t0, $t5)], "
+-            + "proj#0..2=[{exprs}], $condition=[$t6])\n"
+-            + "      EnumerableTableScan(table=[[s, emps]])\n"
++        .explainContains(""
++            + "EnumerableCalc(expr#0..4=[{inputs}], empid=[$t2], name=[$t4], dept=[$t1])\n"
++            + "  EnumerableHashJoin(condition=[AND(=($0, $3), >($2, $0))], joinType=[inner])\n"
+             + "    EnumerableCalc(expr#0..3=[{inputs}], proj#0..1=[{exprs}])\n"
+-            + "      EnumerableTableScan(table=[[s, depts]])\n")
++            + "      EnumerableTableScan(table=[[s, depts]])\n"
++            + "    EnumerableCalc(expr#0..4=[{inputs}], expr#5=[150], expr#6=[<($t0, $t5)], proj#0..2=[{exprs}], $condition=[$t6])\n"
++            + "      EnumerableTableScan(table=[[s, emps]])\n")
+         .returnsUnordered(
+             "empid=100; name=Bill; dept=Sales",
+             "empid=110; name=Theodore; dept=Sales");
+diff --git a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+index cc19942bb..bfafcd6ba 100644
+--- a/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
++++ b/core/src/test/java/org/apache/calcite/tools/PlannerTest.java
+@@ -592,7 +592,7 @@ public class PlannerTest {
+             + "left outer join \"depts\" d "
+             + " on e.\"deptno\" = d.\"deptno\" "
+             + "order by e.\"deptno\" "
+-            + "limit 10");
++            + "limit 2");
+     SqlNode validate = planner.validate(parse);
+     RelNode convert = planner.rel(validate).rel;
+     RelTraitSet traitSet = convert.getTraitSet()
+@@ -600,9 +600,9 @@ public class PlannerTest {
+     RelNode transform = planner.transform(0, traitSet, convert);
+     assertThat(toString(transform),
+         equalTo("EnumerableProject(deptno=[$1])\n"
+-        + "  EnumerableLimit(fetch=[10])\n"
++        + "  EnumerableLimit(fetch=[2])\n"
+         + "    EnumerableHashJoin(condition=[=($1, $5)], joinType=[left])\n"
+-        + "      EnumerableLimit(fetch=[10])\n"
++        + "      EnumerableLimit(fetch=[2])\n"
+         + "        EnumerableSort(sort0=[$1], dir0=[ASC])\n"
+         + "          EnumerableTableScan(table=[[hr, emps]])\n"
+         + "      EnumerableProject(deptno=[$0], name=[$1], employees=[$2], x=[$3.x], y=[$3.y])\n"
+@@ -1003,11 +1003,10 @@ public class PlannerTest {
+         + "EnumerableProject(empid=[$2], deptno=[$3], name=[$4], salary=[$5], commission=[$6], deptno0=[$7], name0=[$8], employees=[$9], location=[ROW($10, $11)], empid0=[$0], name1=[$1])\n"
+         + "  EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])\n"
+         + "    EnumerableTableScan(table=[[hr, dependents]])\n"
+-        + "    EnumerableProject(empid=[$5], deptno=[$6], name=[$7], salary=[$8], commission=[$9], deptno0=[$0], name0=[$1], employees=[$2], x=[$3], y=[$4])\n"
+-        + "      EnumerableHashJoin(condition=[=($0, $6)], joinType=[left])\n"
+-        + "        EnumerableProject(deptno=[$0], name=[$1], employees=[$2], x=[$3.x], y=[$3.y])\n"
+-        + "          EnumerableTableScan(table=[[hr, depts]])\n"
+-        + "        EnumerableTableScan(table=[[hr, emps]])";
++        + "    EnumerableHashJoin(condition=[=($1, $5)], joinType=[right])\n"
++        + "      EnumerableTableScan(table=[[hr, emps]])\n"
++        + "      EnumerableProject(deptno=[$0], name=[$1], employees=[$2], x=[$3.x], y=[$3.y])\n"
++        + "        EnumerableTableScan(table=[[hr, depts]])";
+     checkHeuristic(sql, expected);
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/util/PartiallyOrderedSetTest.java b/core/src/test/java/org/apache/calcite/util/PartiallyOrderedSetTest.java
+index d4f27f588..1ac0a26b6 100644
+--- a/core/src/test/java/org/apache/calcite/util/PartiallyOrderedSetTest.java
++++ b/core/src/test/java/org/apache/calcite/util/PartiallyOrderedSetTest.java
+@@ -39,7 +39,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
+ /**
+  * Unit test for {@link PartiallyOrderedSet}.
+  */
+-@Tag("slow")
+ public class PartiallyOrderedSetTest {
+   private static final boolean DEBUG = false;
+ 
+@@ -209,6 +208,7 @@ public class PartiallyOrderedSetTest {
+     printValidate(poset);
+   }
+ 
++  @Tag("slow")
+   @Test public void testPosetBitsLarge() {
+     // It takes 80 seconds, and the computations are exactly the same every time
+     final PartiallyOrderedSet<Integer> poset =
+@@ -216,6 +216,7 @@ public class PartiallyOrderedSetTest {
+     checkPosetBitsLarge(poset, 30000, 2921, 164782);
+   }
+ 
++  @Tag("slow")
+   @Test public void testPosetBitsLarge2() {
+     final int n = 30000;
+     final PartiallyOrderedSet<Integer> poset =
+diff --git a/core/src/test/resources/sql/agg.iq b/core/src/test/resources/sql/agg.iq
+index ae944ee3c..cd004e0ab 100644
+--- a/core/src/test/resources/sql/agg.iq
++++ b/core/src/test/resources/sql/agg.iq
+@@ -1468,11 +1468,11 @@ from "scott".emp join "scott".dept using (deptno);
+ 
+ !ok
+ EnumerableAggregate(group=[{}], EXPR$0=[COUNT()])
+-  EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum: splits into sum * count
+@@ -1486,12 +1486,12 @@ from "scott".emp join "scott".dept using (deptno);
+ (1 row)
+ 
+ !ok
+-EnumerableAggregate(group=[{}], EXPR$0=[SUM($2)])
+-  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableAggregate(group=[{}], EXPR$0=[SUM($1)])
++  EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum; no aggregate needed after join
+@@ -1509,12 +1509,12 @@ group by emp.deptno, dept.deptno;
+ 
+ !ok
+ EnumerableCalc(expr#0..2=[{inputs}], EXPR$0=[$t2])
+-  EnumerableAggregate(group=[{0, 3}], EXPR$0=[SUM($2)])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{2, 3}], EXPR$0=[SUM($1)])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum; group by only one of the join keys
+@@ -1532,12 +1532,12 @@ group by emp.deptno;
+ 
+ !ok
+ EnumerableCalc(expr#0..1=[{inputs}], EXPR$0=[$t1])
+-  EnumerableAggregate(group=[{3}], EXPR$0=[SUM($2)])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{2}], EXPR$0=[SUM($1)])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push min; Join-Aggregate is optimized to SemiJoin
+@@ -1555,12 +1555,12 @@ group by emp.deptno;
+ 
+ !ok
+ EnumerableCalc(expr#0..1=[{inputs}], EXPR$0=[$t1])
+-  EnumerableAggregate(group=[{3}], EXPR$0=[MIN($2)])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{2}], EXPR$0=[MIN($1)])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum and count
+@@ -1574,12 +1574,12 @@ from "scott".emp join "scott".dept using (deptno);
+ (1 row)
+ 
+ !ok
+-EnumerableAggregate(group=[{}], C=[COUNT()], S=[SUM($2)])
+-  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableAggregate(group=[{}], C=[COUNT()], S=[SUM($1)])
++  EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum and count, group by join key
+@@ -1597,12 +1597,12 @@ from "scott".emp join "scott".dept using (deptno) group by emp.deptno;
+ !ok
+ # No aggregate on top, because output of join is unique
+ EnumerableCalc(expr#0..2=[{inputs}], C=[$t1], S=[$t2])
+-  EnumerableAggregate(group=[{3}], C=[COUNT()], S=[SUM($2)])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{2}], C=[COUNT()], S=[SUM($1)])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum and count, group by join key plus another column
+@@ -1625,12 +1625,12 @@ from "scott".emp join "scott".dept using (deptno) group by emp.job, dept.deptno;
+ 
+ !ok
+ EnumerableCalc(expr#0..3=[{inputs}], C=[$t2], S=[$t3])
+-  EnumerableAggregate(group=[{0, 2}], C=[COUNT()], S=[SUM($3)])
+-    EnumerableHashJoin(condition=[=($0, $4)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{1, 4}], C=[COUNT()], S=[SUM($2)])
++    EnumerableHashJoin(condition=[=($3, $4)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], JOB=[$t2], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum and count, group by non-join column
+@@ -1649,12 +1649,12 @@ from "scott".emp join "scott".dept using (deptno) group by emp.job;
+ 
+ !ok
+ EnumerableCalc(expr#0..2=[{inputs}], C=[$t1], S=[$t2])
+-  EnumerableAggregate(group=[{2}], C=[COUNT()], S=[SUM($3)])
+-    EnumerableHashJoin(condition=[=($0, $4)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{1}], C=[COUNT()], S=[SUM($2)])
++    EnumerableHashJoin(condition=[=($3, $4)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], JOB=[$t2], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push count and sum, group by superset of join key
+@@ -1677,12 +1677,12 @@ from "scott".emp join "scott".dept using (deptno) group by emp.job, dept.deptno;
+ 
+ !ok
+ EnumerableCalc(expr#0..3=[{inputs}], C=[$t2], S=[$t3])
+-  EnumerableAggregate(group=[{0, 2}], C=[COUNT()], S=[SUM($3)])
+-    EnumerableHashJoin(condition=[=($0, $4)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{1, 4}], C=[COUNT()], S=[SUM($2)])
++    EnumerableHashJoin(condition=[=($3, $4)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], JOB=[$t2], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push count and sum, group by a column being aggregated
+@@ -1708,12 +1708,12 @@ from "scott".emp join "scott".dept using (deptno) group by emp.sal;
+ 
+ !ok
+ EnumerableCalc(expr#0..2=[{inputs}], C=[$t1], S=[$t2])
+-  EnumerableAggregate(group=[{2}], C=[COUNT()], S=[SUM($2)])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableAggregate(group=[{1}], C=[COUNT()], S=[SUM($1)])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Push sum, self-join, returning one row with a null value
+@@ -1847,12 +1847,12 @@ using (deptno);
+ (14 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..2=[{inputs}], EMPNO=[$t1], DEPTNO=[$t0])
+-  EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableCalc(expr#0..2=[{inputs}], EMPNO=[$t0], DEPTNO=[$t2])
++  EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # [CALCITE-1016] "GROUP BY constant" on empty relation should return 0 rows
+@@ -2498,12 +2498,12 @@ group by dept.deptno;
+ 
+ !ok
+ EnumerableAggregate(group=[{0}], S=[COLLECT($1) WITHIN GROUP ([1 DESC])], S1=[COLLECT($1) WITHIN GROUP ([2])], S2=[COLLECT($1) WITHIN GROUP ([1]) FILTER $3])
+-  EnumerableCalc(expr#0..3=[{inputs}], expr#4=[1], expr#5=[2000], expr#6=[>($t2, $t5)], expr#7=[IS TRUE($t6)], DEPTNO=[$t0], SAL=[$t2], $f2=[$t4], $f3=[$t7])
+-    EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-        EnumerableTableScan(table=[[scott, DEPT]])
++  EnumerableCalc(expr#0..3=[{inputs}], expr#4=[1], expr#5=[2000], expr#6=[>($t1, $t5)], expr#7=[IS TRUE($t6)], DEPTNO=[$t3], SAL=[$t1], $f2=[$t4], $f3=[$t7])
++    EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+       EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+         EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ select deptno, collect(empno + 1) within group (order by 1) as empnos
+diff --git a/core/src/test/resources/sql/join.iq b/core/src/test/resources/sql/join.iq
+index c9fd61ccb..553643c8c 100644
+--- a/core/src/test/resources/sql/join.iq
++++ b/core/src/test/resources/sql/join.iq
+@@ -120,12 +120,13 @@ from "scott".emp join "scott".dept using (deptno);
+ (3 rows)
+ 
+ !ok
+-EnumerableAggregate(group=[{0, 2}])
+-  EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
+-    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+-      EnumerableTableScan(table=[[scott, EMP]])
++EnumerableCalc(expr#0..1=[{inputs}], DEPTNO0=[$t1], DEPTNO=[$t0])
++  EnumerableAggregate(group=[{1, 2}])
++    EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
++      EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++        EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++        EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ select distinct dept.deptno
+@@ -140,12 +141,12 @@ from "scott".emp join "scott".dept using (deptno);
+ (3 rows)
+ 
+ !ok
+-EnumerableAggregate(group=[{0}])
+-  EnumerableHashJoin(condition=[=($0, $2)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableAggregate(group=[{2}])
++  EnumerableHashJoin(condition=[=($1, $2)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # [CALCITE-676] AssertionError in GROUPING SETS query
+@@ -193,17 +194,16 @@ join "scott".emp emp3 on (emp1.deptno + emp2.deptno = emp3.deptno + 10);
+ 
+ !ok
+ 
+-EnumerableCalc(expr#0..1=[{inputs}], DEPTNO=[$t1], ENAME=[$t0])
+-  EnumerableAggregate(group=[{1, 3}])
+-    EnumerableHashJoin(condition=[=($2, $4)], joinType=[inner])
+-      EnumerableCalc(expr#0..7=[{inputs}], expr#8=[10], expr#9=[+($t7, $t8)], proj#0..1=[{exprs}], $f8=[$t9])
+-        EnumerableTableScan(table=[[scott, EMP]])
+-      EnumerableCalc(expr#0..3=[{inputs}], expr#4=[+($t1, $t3)], expr#5=[CAST($t4):INTEGER], DEPTNO=[$t1], $f16=[$t5])
+-        EnumerableHashJoin(condition=[=($1, $3)], joinType=[inner])
+-          EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+-            EnumerableTableScan(table=[[scott, EMP]])
+-          EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
+-            EnumerableTableScan(table=[[scott, EMP]])
++EnumerableAggregate(group=[{0, 3}])
++  EnumerableHashJoin(condition=[=($1, $4)], joinType=[inner])
++    EnumerableCalc(expr#0..3=[{inputs}], expr#4=[+($t1, $t3)], expr#5=[CAST($t4):INTEGER], DEPTNO=[$t1], $f16=[$t5])
++      EnumerableHashJoin(condition=[=($1, $3)], joinType=[inner])
++        EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++          EnumerableTableScan(table=[[scott, EMP]])
++        EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++          EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[10], expr#9=[+($t7, $t8)], proj#0..1=[{exprs}], $f8=[$t9])
++      EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ 
+@@ -228,11 +228,11 @@ where e.deptno + 10 = d.deptno * 2;
+ (9 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t1], DEPTNO0=[$t2])
+-  EnumerableNestedLoopJoin(condition=[=(+($1, 10), *($2, 2))], joinType=[inner])
+-    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], DEPTNO=[$t7])
++EnumerableCalc(expr#0..4=[{inputs}], DEPTNO=[$t1], DEPTNO0=[$t3])
++  EnumerableHashJoin(condition=[=($2, $4)], joinType=[inner])
++    EnumerableCalc(expr#0..7=[{inputs}], expr#8=[10], expr#9=[+($t7, $t8)], EMPNO=[$t0], DEPTNO=[$t7], $f2=[$t9])
+       EnumerableTableScan(table=[[scott, EMP]])
+-    EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[2], expr#4=[*($t0, $t3)], DEPTNO=[$t0], $f1=[$t4])
+       EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+@@ -257,30 +257,26 @@ using (deptno);
+ !ok
+ 
+ ### [CALCITE-1018] SortJoinTransposeRule not firing due to getMaxRowCount(RelSubset) returning null
++# Note: emp table has 14 rows, so limit 10 might be too small to make "push limit" really cheaper
++# dept table has 4 rows only, so an alternative plan of "hashing dept" turns out to be not that bad.
++# As limit is reduced the "push limit" plan becomes more attractive.
+ select * from (select * from "scott".emp) e left join (
+   select * from "scott".dept d) using (deptno)
+-order by empno limit 10;
+-+--------+-------+--------+-----------+------+------------+---------+---------+------------+----------+
+-| DEPTNO | EMPNO | ENAME  | JOB       | MGR  | HIREDATE   | SAL     | COMM    | DNAME      | LOC      |
+-+--------+-------+--------+-----------+------+------------+---------+---------+------------+----------+
+-|     20 |  7369 | SMITH  | CLERK     | 7902 | 1980-12-17 |  800.00 |         | RESEARCH   | DALLAS   |
+-|     30 |  7499 | ALLEN  | SALESMAN  | 7698 | 1981-02-20 | 1600.00 |  300.00 | SALES      | CHICAGO  |
+-|     30 |  7521 | WARD   | SALESMAN  | 7698 | 1981-02-22 | 1250.00 |  500.00 | SALES      | CHICAGO  |
+-|     20 |  7566 | JONES  | MANAGER   | 7839 | 1981-02-04 | 2975.00 |         | RESEARCH   | DALLAS   |
+-|     30 |  7654 | MARTIN | SALESMAN  | 7698 | 1981-09-28 | 1250.00 | 1400.00 | SALES      | CHICAGO  |
+-|     30 |  7698 | BLAKE  | MANAGER   | 7839 | 1981-01-05 | 2850.00 |         | SALES      | CHICAGO  |
+-|     10 |  7782 | CLARK  | MANAGER   | 7839 | 1981-06-09 | 2450.00 |         | ACCOUNTING | NEW YORK |
+-|     20 |  7788 | SCOTT  | ANALYST   | 7566 | 1987-04-19 | 3000.00 |         | RESEARCH   | DALLAS   |
+-|     10 |  7839 | KING   | PRESIDENT |      | 1981-11-17 | 5000.00 |         | ACCOUNTING | NEW YORK |
+-|     30 |  7844 | TURNER | SALESMAN  | 7698 | 1981-09-08 | 1500.00 |    0.00 | SALES      | CHICAGO  |
+-+--------+-------+--------+-----------+------+------------+---------+---------+------------+----------+
+-(10 rows)
++order by empno limit 3;
+++--------+-------+-------+----------+------+------------+---------+--------+----------+---------+
++| DEPTNO | EMPNO | ENAME | JOB      | MGR  | HIREDATE   | SAL     | COMM   | DNAME    | LOC     |
+++--------+-------+-------+----------+------+------------+---------+--------+----------+---------+
++|     20 |  7369 | SMITH | CLERK    | 7902 | 1980-12-17 |  800.00 |        | RESEARCH | DALLAS  |
++|     30 |  7499 | ALLEN | SALESMAN | 7698 | 1981-02-20 | 1600.00 | 300.00 | SALES    | CHICAGO |
++|     30 |  7521 | WARD  | SALESMAN | 7698 | 1981-02-22 | 1250.00 | 500.00 | SALES    | CHICAGO |
+++--------+-------+-------+----------+------+------------+---------+--------+----------+---------+
++(3 rows)
+ 
+ !ok
+ EnumerableCalc(expr#0..10=[{inputs}], expr#11=[COALESCE($t7, $t8)], DEPTNO=[$t11], EMPNO=[$t0], ENAME=[$t1], JOB=[$t2], MGR=[$t3], HIREDATE=[$t4], SAL=[$t5], COMM=[$t6], DNAME=[$t9], LOC=[$t10])
+-  EnumerableLimit(fetch=[10])
++  EnumerableLimit(fetch=[3])
+     EnumerableHashJoin(condition=[=($7, $8)], joinType=[left])
+-      EnumerableLimit(fetch=[10])
++      EnumerableLimit(fetch=[3])
+         EnumerableTableScan(table=[[scott, EMP]])
+       EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+diff --git a/core/src/test/resources/sql/misc.iq b/core/src/test/resources/sql/misc.iq
+index 4e632837d..634c0b810 100644
+--- a/core/src/test/resources/sql/misc.iq
++++ b/core/src/test/resources/sql/misc.iq
+@@ -335,14 +335,14 @@ where exists (select 1 from "hr"."emps");
+ (3 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..1=[{inputs}], deptno=[$t0])
++EnumerableCalc(expr#0..1=[{inputs}], deptno=[$t1])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-    EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t0])
+-      EnumerableTableScan(table=[[hr, depts]])
+     EnumerableCalc(expr#0=[{inputs}], expr#1=[IS NOT NULL($t0)], $f0=[$t0], $condition=[$t1])
+       EnumerableAggregate(group=[{}], agg#0=[MIN($0)])
+         EnumerableCalc(expr#0..4=[{inputs}], expr#5=[true], $f0=[$t5])
+           EnumerableTableScan(table=[[hr, emps]])
++    EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t0])
++      EnumerableTableScan(table=[[hr, depts]])
+ !plan
+ 
+ # Un-correlated NOT EXISTS
+@@ -374,14 +374,14 @@ where exists (select 1 from "hr"."emps" where "empid" < 0);
+ (0 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..1=[{inputs}], deptno=[$t0])
++EnumerableCalc(expr#0..1=[{inputs}], deptno=[$t1])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-    EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t0])
+-      EnumerableTableScan(table=[[hr, depts]])
+     EnumerableCalc(expr#0=[{inputs}], expr#1=[IS NOT NULL($t0)], $f0=[$t0], $condition=[$t1])
+       EnumerableAggregate(group=[{}], agg#0=[MIN($0)])
+         EnumerableCalc(expr#0..4=[{inputs}], expr#5=[true], expr#6=[0], expr#7=[<($t0, $t6)], $f0=[$t5], $condition=[$t7])
+           EnumerableTableScan(table=[[hr, emps]])
++    EnumerableCalc(expr#0..3=[{inputs}], deptno=[$t0])
++      EnumerableTableScan(table=[[hr, depts]])
+ !plan
+ 
+ # Un-correlated NOT EXISTS (table empty)
+@@ -683,16 +683,15 @@ from "sales_fact_1997" as s
+   join "product_class" as pc on p."product_class_id" = pc."product_class_id"
+ where c."city" = 'San Francisco'
+  and pc."product_department" = 'Snacks';
+-EnumerableCalc(expr#0..56=[{inputs}], product_id0=[$t20], time_id=[$t21], customer_id=[$t22], promotion_id=[$t23], store_id=[$t24], store_sales=[$t25], store_cost=[$t26], unit_sales=[$t27], customer_id0=[$t28], account_num=[$t29], lname=[$t30], fname=[$t31], mi=[$t32], address1=[$t33], address2=[$t34], address3=[$t35], address4=[$t36], city=[$t37], state_province=[$t38], postal_code=[$t39], country=[$t40], customer_region_id=[$t41], phone1=[$t42], phone2=[$t43], birthdate=[$t44], marital_status=[$t45], yearly_income=[$t46], gender=[$t47], total_children=[$t48], num_children_at_home=[$t49], education=[$t50], date_accnt_opened=[$t51], member_card=[$t52], occupation=[$t53], houseowner=[$t54], num_cars_owned=[$t55], fullname=[$t56], product_class_id0=[$t5], product_id=[$t6], brand_name=[$t7], product_name=[$t8], SKU=[$t9], SRP=[$t10], gross_weight=[$t11], net_weight=[$t12], recyclable_package=[$t13], low_fat=[$t14], units_per_case=[$t15], cases_per_pallet=[$t16], shelf_width=[$t17], shelf_height=[$t18], shelf_depth=[$t19], product_class_id=[$t0], product_subcategory=[$t1], product_category=[$t2], product_department=[$t3], product_family=[$t4])
+-  EnumerableHashJoin(condition=[=($6, $20)], joinType=[inner])
+-    EnumerableHashJoin(condition=[=($0, $5)], joinType=[inner])
+-      EnumerableCalc(expr#0..4=[{inputs}], expr#5=['Snacks':VARCHAR(30)], expr#6=[=($t3, $t5)], proj#0..4=[{exprs}], $condition=[$t6])
+-        EnumerableTableScan(table=[[foodmart2, product_class]])
+-      EnumerableTableScan(table=[[foodmart2, product]])
++EnumerableHashJoin(condition=[=($37, $52)], joinType=[inner])
++  EnumerableHashJoin(condition=[=($0, $38)], joinType=[inner])
+     EnumerableHashJoin(condition=[=($2, $8)], joinType=[inner])
+       EnumerableTableScan(table=[[foodmart2, sales_fact_1997]])
+       EnumerableCalc(expr#0..28=[{inputs}], expr#29=['San Francisco':VARCHAR(30)], expr#30=[=($t9, $t29)], proj#0..28=[{exprs}], $condition=[$t30])
+         EnumerableTableScan(table=[[foodmart2, customer]])
++    EnumerableTableScan(table=[[foodmart2, product]])
++  EnumerableCalc(expr#0..4=[{inputs}], expr#5=['Snacks':VARCHAR(30)], expr#6=[=($t3, $t5)], proj#0..4=[{exprs}], $condition=[$t6])
++    EnumerableTableScan(table=[[foodmart2, product_class]])
+ !plan
+ 
+ # Check that when filters are merged, duplicate conditions are eliminated.
+diff --git a/core/src/test/resources/sql/some.iq b/core/src/test/resources/sql/some.iq
+index 8ed4cf327..e7727b9cd 100644
+--- a/core/src/test/resources/sql/some.iq
++++ b/core/src/test/resources/sql/some.iq
+@@ -133,11 +133,11 @@ from "scott".emp;
+ (14 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..10=[{inputs}], expr#11=[0], expr#12=[=($t9, $t11)], expr#13=[>($t9, $t10)], expr#14=[null:BOOLEAN], expr#15=[<>($t9, $t11)], expr#16=[<=($t5, $t8)], expr#17=[IS NOT TRUE($t16)], expr#18=[AND($t13, $t14, $t15, $t17)], expr#19=[>($t5, $t8)], expr#20=[<=($t9, $t10)], expr#21=[AND($t19, $t15, $t17, $t20)], expr#22=[OR($t12, $t18, $t21)], proj#0..7=[{exprs}], X=[$t22])
++EnumerableCalc(expr#0..10=[{inputs}], expr#11=[0], expr#12=[=($t1, $t11)], expr#13=[>($t1, $t2)], expr#14=[null:BOOLEAN], expr#15=[<>($t1, $t11)], expr#16=[<=($t8, $t0)], expr#17=[IS NOT TRUE($t16)], expr#18=[AND($t13, $t14, $t15, $t17)], expr#19=[>($t8, $t0)], expr#20=[<=($t1, $t2)], expr#21=[AND($t19, $t15, $t17, $t20)], expr#22=[OR($t12, $t18, $t21)], EMPNO=[$t3], ENAME=[$t4], JOB=[$t5], MGR=[$t6], HIREDATE=[$t7], SAL=[$t8], COMM=[$t9], DEPTNO=[$t10], X=[$t22])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-    EnumerableTableScan(table=[[scott, EMP]])
+     EnumerableAggregate(group=[{}], m=[MAX($6)], c=[COUNT()], d=[COUNT($6)])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ # NOT SOME; left side NOT NULL, right side nullable; converse of previous query.
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index a7d7c77a1..1489e4895 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -34,18 +34,19 @@ where t1.x not in (select t2.x from t2);
+ !ok
+ EnumerableCalc(expr#0..4=[{inputs}], expr#5=[0], expr#6=[=($t1, $t5)], expr#7=[IS NULL($t4)], expr#8=[>=($t2, $t1)], expr#9=[IS NOT NULL($t0)], expr#10=[AND($t7, $t8, $t9)], expr#11=[OR($t6, $t10)], X=[$t0], $condition=[$t11])
+   EnumerableHashJoin(condition=[=($0, $3)], joinType=[left])
+-    EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-      EnumerableUnion(all=[true])
+-        EnumerableCalc(expr#0=[{inputs}], expr#1=[1], EXPR$0=[$t1])
+-          EnumerableValues(tuples=[[{ 0 }]])
+-        EnumerableCalc(expr#0=[{inputs}], expr#1=[2], EXPR$0=[$t1])
+-          EnumerableValues(tuples=[[{ 0 }]])
+-        EnumerableCalc(expr#0=[{inputs}], expr#1=[null:INTEGER], EXPR$0=[$t1])
+-          EnumerableValues(tuples=[[{ 0 }]])
+-      EnumerableAggregate(group=[{}], c=[COUNT()], ck=[COUNT($0)])
++    EnumerableCalc(expr#0..2=[{inputs}], EXPR$0=[$t2], c=[$t0], ck=[$t1])
++      EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
++        EnumerableAggregate(group=[{}], c=[COUNT()], ck=[COUNT($0)])
++          EnumerableUnion(all=[true])
++            EnumerableCalc(expr#0=[{inputs}], expr#1=[1], EXPR$0=[$t1])
++              EnumerableValues(tuples=[[{ 0 }]])
++            EnumerableCalc(expr#0=[{inputs}], expr#1=[null:INTEGER], EXPR$0=[$t1])
++              EnumerableValues(tuples=[[{ 0 }]])
+         EnumerableUnion(all=[true])
+           EnumerableCalc(expr#0=[{inputs}], expr#1=[1], EXPR$0=[$t1])
+             EnumerableValues(tuples=[[{ 0 }]])
++          EnumerableCalc(expr#0=[{inputs}], expr#1=[2], EXPR$0=[$t1])
++            EnumerableValues(tuples=[[{ 0 }]])
+           EnumerableCalc(expr#0=[{inputs}], expr#1=[null:INTEGER], EXPR$0=[$t1])
+             EnumerableValues(tuples=[[{ 0 }]])
+     EnumerableAggregate(group=[{0, 1}])
+@@ -463,11 +464,11 @@ EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
+ # Uncorrelated
+ with t (a, b) as (select * from (values (60, 'b')))
+ select * from t where a in (select deptno from "scott".dept);
+-EnumerableCalc(expr#0..2=[{inputs}], A=[$t1], B=[$t2])
+-  EnumerableMergeJoin(condition=[=($1, $0)], joinType=[inner])
++EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
++  EnumerableMergeJoin(condition=[=($0, $2)], joinType=[inner])
++    EnumerableValues(tuples=[[{ 60, 'b' }]])
+     EnumerableCalc(expr#0..2=[{inputs}], DEPTNO=[$t0])
+       EnumerableTableScan(table=[[scott, DEPT]])
+-    EnumerableValues(tuples=[[{ 60, 'b' }]])
+ !plan
+ +---+---+
+ | A | B |
+@@ -598,12 +599,12 @@ where empno IN (
+ (0 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..4=[{inputs}], SAL=[$t4])
+-  EnumerableHashJoin(condition=[AND(=($1, $3), =($0, $2))], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[IS NOT NULL($t1)], proj#0..1=[{exprs}], $condition=[$t3])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableCalc(expr#0..4=[{inputs}], SAL=[$t2])
++  EnumerableHashJoin(condition=[AND(=($1, $4), =($0, $3))], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], JOB=[$t2], SAL=[$t5])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[IS NOT NULL($t1)], proj#0..1=[{exprs}], $condition=[$t3])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # As above, but for EXISTS
+@@ -621,11 +622,11 @@ where exists (
+ (1 row)
+ 
+ !ok
+-EnumerableCalc(expr#0..3=[{inputs}], DEPTNO=[$t1], DNAME=[$t2], LOC=[$t3])
+-  EnumerableHashJoin(condition=[=($0, $1)], joinType=[inner])
++EnumerableCalc(expr#0..3=[{inputs}], proj#0..2=[{exprs}])
++  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
++    EnumerableTableScan(table=[[scott, DEPT]])
+     EnumerableCalc(expr#0..7=[{inputs}], expr#8=['SMITH':VARCHAR(10)], expr#9=[=($t1, $t8)], expr#10=[IS NOT NULL($t7)], expr#11=[AND($t9, $t10)], DEPTNO=[$t7], $condition=[$t11])
+       EnumerableTableScan(table=[[scott, EMP]])
+-    EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # [DRILL-5644]
+@@ -1388,13 +1389,13 @@ select sal from "scott".emp
+ (14 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..2=[{inputs}], SAL=[$t1])
++EnumerableCalc(expr#0..2=[{inputs}], SAL=[$t2])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5])
+-      EnumerableTableScan(table=[[scott, EMP]])
+     EnumerableAggregate(group=[{0}])
+       EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[10], expr#5=[=($t4, $t0)], cs=[$t3], $condition=[$t5])
+         EnumerableTableScan(table=[[scott, DEPT]])
++    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5])
++      EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ # Test filter literal IN nullable
+@@ -1421,13 +1422,13 @@ select sal from "scott".emp
+ (14 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..2=[{inputs}], SAL=[$t1])
++EnumerableCalc(expr#0..2=[{inputs}], SAL=[$t2])
+   EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
+-    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5])
+-      EnumerableTableScan(table=[[scott, EMP]])
+     EnumerableAggregate(group=[{0}])
+       EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[10], expr#5=[=($t4, $t0)], cs=[$t3], $condition=[$t5])
+         EnumerableTableScan(table=[[scott, DEPT]])
++    EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5])
++      EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ # Test filter null NOT IN null non-correlated
+@@ -1708,12 +1709,12 @@ select sal from "scott".emp e
+ (3 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..3=[{inputs}], SAL=[$t2])
+-  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[10], expr#4=[=($t3, $t0)], DEPTNO=[$t0], $condition=[$t4])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableCalc(expr#0..3=[{inputs}], SAL=[$t1])
++  EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[10], expr#4=[=($t3, $t0)], DEPTNO=[$t0], $condition=[$t4])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Test filter literal IN nullable correlated
+@@ -1729,12 +1730,12 @@ select sal from "scott".emp e
+ (3 rows)
+ 
+ !ok
+-EnumerableCalc(expr#0..3=[{inputs}], SAL=[$t2])
+-  EnumerableHashJoin(condition=[=($0, $3)], joinType=[inner])
+-    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[10], expr#4=[=($t3, $t0)], DEPTNO=[$t0], $condition=[$t4])
+-      EnumerableTableScan(table=[[scott, DEPT]])
++EnumerableCalc(expr#0..3=[{inputs}], SAL=[$t1])
++  EnumerableHashJoin(condition=[=($2, $3)], joinType=[inner])
+     EnumerableCalc(expr#0..7=[{inputs}], EMPNO=[$t0], SAL=[$t5], DEPTNO=[$t7])
+       EnumerableTableScan(table=[[scott, EMP]])
++    EnumerableCalc(expr#0..2=[{inputs}], expr#3=[10], expr#4=[=($t3, $t0)], DEPTNO=[$t0], $condition=[$t4])
++      EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Test filter null NOT IN null correlated
+@@ -2055,11 +2056,12 @@ EnumerableAggregate(group=[{}], C=[COUNT()])
+           EnumerableTableScan(table=[[scott, EMP]])
+         EnumerableCalc(expr#0..2=[{inputs}], expr#3=[1:BIGINT], expr#4=[IS NOT NULL($t1)], DNAME=[$t1], $f1=[$t3], $f2=[$t3], $condition=[$t4])
+           EnumerableTableScan(table=[[scott, DEPT]])
+-      EnumerableNestedLoopJoin(condition=[=(+($3, 100), $0)], joinType=[inner])
+-        EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[IS NOT NULL($t1)], DEPTNO=[$t0], i=[$t3], DNAME=[$t1], $condition=[$t4])
+-          EnumerableTableScan(table=[[scott, DEPT]])
+-        EnumerableAggregate(group=[{5}])
+-          EnumerableTableScan(table=[[scott, EMP]])
++      EnumerableCalc(expr#0..3=[{inputs}], DEPTNO=[$t1], i=[$t2], DNAME=[$t3], SAL=[$t0])
++        EnumerableNestedLoopJoin(condition=[=(+($0, 100), $1)], joinType=[inner])
++          EnumerableAggregate(group=[{5}])
++            EnumerableTableScan(table=[[scott, EMP]])
++          EnumerableCalc(expr#0..2=[{inputs}], expr#3=[true], expr#4=[IS NOT NULL($t1)], DEPTNO=[$t0], i=[$t3], DNAME=[$t1], $condition=[$t4])
++            EnumerableTableScan(table=[[scott, DEPT]])
+ !plan
+ 
+ # Correlated ANY sub-query
+diff --git a/piglet/src/test/java/org/apache/calcite/test/PigRelOpTest.java b/piglet/src/test/java/org/apache/calcite/test/PigRelOpTest.java
+index 4098989bf..ab5f84429 100644
+--- a/piglet/src/test/java/org/apache/calcite/test/PigRelOpTest.java
++++ b/piglet/src/test/java/org/apache/calcite/test/PigRelOpTest.java
+@@ -799,13 +799,25 @@ public class PigRelOpTest extends PigRelTestBase {
+         + "      WHERE DEPTNO <= 20) AS t1";
+     final String result = ""
+         + "(10,10)\n"
+-        + "(10,20)\n"
+         + "(20,10)\n"
+-        + "(20,20)\n"
+         + "(30,10)\n"
+-        + "(30,20)\n"
+         + "(40,10)\n"
++        + "(10,20)\n"
++        + "(20,20)\n"
++        + "(30,20)\n"
+         + "(40,20)\n";
++    // The expected physical plan is something like below.
++    // Note that is in the left input of NestedLoopJoin, so it produces less
++    // restarts of the other input
++    // EnumerableProject(DEPTNO=[$1], DEPTNO0=[$0])
++    //  EnumerableNestedLoopJoin(condition=[true], joinType=[inner])
++    //    EnumerableProject(DEPTNO=[$0])
++    //      EnumerableFilter(condition=[<=($0, 20)])
++    //        EnumerableInterpreter
++    //          BindableTableScan(table=[[scott, DEPT]])
++    //    EnumerableProject(DEPTNO=[$0])
++    //      EnumerableInterpreter
++    //        BindableTableScan(table=[[scott, DEPT]])
+     pig(script).assertRel(hasTree(plan))
+         .assertSql(is(sql))
+         .assertResult(is(result));
+@@ -833,18 +845,18 @@ public class PigRelOpTest extends PigRelTestBase {
+     final String result2 = ""
+         + "(10,10,30)\n"
+         + "(10,10,40)\n"
+-        + "(10,20,30)\n"
+-        + "(10,20,40)\n"
+         + "(20,10,30)\n"
+         + "(20,10,40)\n"
+-        + "(20,20,30)\n"
+-        + "(20,20,40)\n"
+         + "(30,10,30)\n"
+         + "(30,10,40)\n"
+-        + "(30,20,30)\n"
+-        + "(30,20,40)\n"
+         + "(40,10,30)\n"
+         + "(40,10,40)\n"
++        + "(10,20,30)\n"
++        + "(10,20,40)\n"
++        + "(20,20,30)\n"
++        + "(20,20,40)\n"
++        + "(30,20,30)\n"
++        + "(30,20,40)\n"
+         + "(40,20,30)\n"
+         + "(40,20,40)\n";
+     final String sql2 = ""
+diff --git a/plus/src/test/java/org/apache/calcite/adapter/tpcds/TpcdsTest.java b/plus/src/test/java/org/apache/calcite/adapter/tpcds/TpcdsTest.java
+index 804377cb4..3de25e14a 100644
+--- a/plus/src/test/java/org/apache/calcite/adapter/tpcds/TpcdsTest.java
++++ b/plus/src/test/java/org/apache/calcite/adapter/tpcds/TpcdsTest.java
+@@ -49,7 +49,6 @@ import static org.hamcrest.MatcherAssert.assertThat;
+  *
+  * <p>Only runs as part of slow test suite.</p>
+  */
+-@Tag("slow")
+ public class TpcdsTest {
+   private static Consumer<Holder<Program>> handler(
+       final boolean bushy, final int minJoinCount) {
+@@ -165,6 +164,7 @@ public class TpcdsTest {
+     with().query("select * from tpcds.call_center").returnsUnordered(strings);
+   }
+ 
++  @Tag("slow")
+   @Test public void testTableCount() {
+     final CalciteAssert.AssertThat with = with();
+     foo(with, "CALL_CENTER", 6);
+@@ -219,26 +219,26 @@ public class TpcdsTest {
+         .withHook(Hook.PROGRAM, handler(true, 2))
+         .explainMatches("including all attributes ",
+             CalciteAssert.checkMaskedResultContains(""
+-                + "EnumerableCalc(expr#0..9=[{inputs}], expr#10=[/($t4, $t3)], expr#11=[CAST($t10):INTEGER NOT NULL], expr#12=[*($t4, $t4)], expr#13=[/($t12, $t3)], expr#14=[-($t5, $t13)], expr#15=[1], expr#16=[=($t3, $t15)], expr#17=[null:BIGINT], expr#18=[-($t3, $t15)], expr#19=[CASE($t16, $t17, $t18)], expr#20=[/($t14, $t19)], expr#21=[0.5:DECIMAL(2, 1)], expr#22=[POWER($t20, $t21)], expr#23=[CAST($t22):INTEGER NOT NULL], expr#24=[/($t23, $t11)], expr#25=[/($t6, $t3)], expr#26=[CAST($t25):INTEGER NOT NULL], expr#27=[*($t6, $t6)], expr#28=[/($t27, $t3)], expr#29=[-($t7, $t28)], expr#30=[/($t29, $t19)], expr#31=[POWER($t30, $t21)], expr#32=[CAST($t31):INTEGER NOT NULL], expr#33=[/($t32, $t26)], expr#34=[/($t8, $t3)], expr#35=[CAST($t34):INTEGER NOT NULL], expr#36=[*($t8, $t8)], expr#37=[/($t36, $t3)], expr#38=[-($t9, $t37)], expr#39=[/($t38, $t19)], expr#40=[POWER($t39, $t21)], expr#41=[CAST($t40):INTEGER NOT NULL], expr#42=[/($t41, $t35)], proj#0..3=[{exprs}], STORE_SALES_QUANTITYAVE=[$t11], STORE_SALES_QUANTITYSTDEV=[$t23], STORE_SALES_QUANTITYCOV=[$t24], AS_STORE_RETURNS_QUANTITYCOUNT=[$t3], AS_STORE_RETURNS_QUANTITYAVE=[$t26], AS_STORE_RETURNS_QUANTITYSTDEV=[$t32], STORE_RETURNS_QUANTITYCOV=[$t33], CATALOG_SALES_QUANTITYCOUNT=[$t3], CATALOG_SALES_QUANTITYAVE=[$t35], CATALOG_SALES_QUANTITYSTDEV=[$t42], CATALOG_SALES_QUANTITYCOV=[$t42]): rowcount = 100.0, cumulative cost = {1.2435775409784036E28 rows, 2.555295485909236E30 cpu, 0.0 io}\n"
+-                + "  EnumerableLimit(fetch=[100]): rowcount = 100.0, cumulative cost = {1.2435775409784036E28 rows, 2.555295485909236E30 cpu, 0.0 io}\n"
+-                + "    EnumerableSort(sort0=[$0], sort1=[$1], sort2=[$2], dir0=[ASC], dir1=[ASC], dir2=[ASC]): rowcount = 5.434029018852197E26, cumulative cost = {1.2435775409784036E28 rows, 2.555295485909236E30 cpu, 0.0 io}\n"
+-                + "      EnumerableAggregate(group=[{0, 1, 2}], STORE_SALES_QUANTITYCOUNT=[COUNT()], agg#1=[$SUM0($3)], agg#2=[$SUM0($6)], agg#3=[$SUM0($4)], agg#4=[$SUM0($7)], agg#5=[$SUM0($5)], agg#6=[$SUM0($8)]): rowcount = 5.434029018852197E26, cumulative cost = {1.1892372507898816E28 rows, 1.2172225002228922E30 cpu, 0.0 io}\n"
+-                + "        EnumerableCalc(expr#0..211=[{inputs}], expr#212=[*($t89, $t89)], expr#213=[*($t140, $t140)], expr#214=[*($t196, $t196)], I_ITEM_ID=[$t58], I_ITEM_DESC=[$t61], S_STATE=[$t24], SS_QUANTITY=[$t89], SR_RETURN_QUANTITY=[$t140], CS_QUANTITY=[$t196], $f6=[$t212], $f7=[$t213], $f8=[$t214]): rowcount = 5.434029018852197E27, cumulative cost = {1.0873492066864028E28 rows, 1.2172225002228922E30 cpu, 0.0 io}\n"
+-                + "          EnumerableHashJoin(condition=[AND(=($82, $133), =($81, $132), =($88, $139))], joinType=[inner]): rowcount = 5.434029018852197E27, cumulative cost = {5.439463048011832E27 rows, 1.8506796E7 cpu, 0.0 io}\n"
+-                + "            EnumerableHashJoin(condition=[=($0, $86)], joinType=[inner]): rowcount = 2.3008402586892598E13, cumulative cost = {4.8588854672854766E13 rows, 7281360.0 cpu, 0.0 io}\n"
++                + "EnumerableCalc(expr#0..9=[{inputs}], expr#10=[/($t4, $t3)], expr#11=[CAST($t10):INTEGER NOT NULL], expr#12=[*($t4, $t4)], expr#13=[/($t12, $t3)], expr#14=[-($t5, $t13)], expr#15=[1], expr#16=[=($t3, $t15)], expr#17=[null:BIGINT], expr#18=[-($t3, $t15)], expr#19=[CASE($t16, $t17, $t18)], expr#20=[/($t14, $t19)], expr#21=[0.5:DECIMAL(2, 1)], expr#22=[POWER($t20, $t21)], expr#23=[CAST($t22):INTEGER NOT NULL], expr#24=[/($t23, $t11)], expr#25=[/($t6, $t3)], expr#26=[CAST($t25):INTEGER NOT NULL], expr#27=[*($t6, $t6)], expr#28=[/($t27, $t3)], expr#29=[-($t7, $t28)], expr#30=[/($t29, $t19)], expr#31=[POWER($t30, $t21)], expr#32=[CAST($t31):INTEGER NOT NULL], expr#33=[/($t32, $t26)], expr#34=[/($t8, $t3)], expr#35=[CAST($t34):INTEGER NOT NULL], expr#36=[*($t8, $t8)], expr#37=[/($t36, $t3)], expr#38=[-($t9, $t37)], expr#39=[/($t38, $t19)], expr#40=[POWER($t39, $t21)], expr#41=[CAST($t40):INTEGER NOT NULL], expr#42=[/($t41, $t35)], proj#0..3=[{exprs}], STORE_SALES_QUANTITYAVE=[$t11], STORE_SALES_QUANTITYSTDEV=[$t23], STORE_SALES_QUANTITYCOV=[$t24], AS_STORE_RETURNS_QUANTITYCOUNT=[$t3], AS_STORE_RETURNS_QUANTITYAVE=[$t26], AS_STORE_RETURNS_QUANTITYSTDEV=[$t32], STORE_RETURNS_QUANTITYCOV=[$t33], CATALOG_SALES_QUANTITYCOUNT=[$t3], CATALOG_SALES_QUANTITYAVE=[$t35], CATALOG_SALES_QUANTITYSTDEV=[$t42], CATALOG_SALES_QUANTITYCOV=[$t42]): rowcount = 100.0, cumulative cost = {4.868394558567365E28 rows, 1.2177659031247774E30 cpu, 0.0 io}\n"
++                + "  EnumerableLimit(fetch=[100]): rowcount = 100.0, cumulative cost = {4.868394558567365E28 rows, 1.2177659031247774E30 cpu, 0.0 io}\n"
++                + "    EnumerableSort(sort0=[$0], sort1=[$1], sort2=[$2], dir0=[ASC], dir1=[ASC], dir2=[ASC]): rowcount = 5.434029018852197E26, cumulative cost = {4.868394558567365E28 rows, 1.2177659031247774E30 cpu, 0.0 io}\n"
++                + "      EnumerableAggregate(group=[{0, 1, 2}], STORE_SALES_QUANTITYCOUNT=[COUNT()], agg#1=[$SUM0($3)], agg#2=[$SUM0($6)], agg#3=[$SUM0($4)], agg#4=[$SUM0($7)], agg#5=[$SUM0($5)], agg#6=[$SUM0($8)]): rowcount = 5.434029018852197E26, cumulative cost = {1.1886938479299177E28 rows, 1.2172225002228922E30 cpu, 0.0 io}\n"
++                + "        EnumerableCalc(expr#0..211=[{inputs}], expr#212=[*($t89, $t89)], expr#213=[*($t140, $t140)], expr#214=[*($t196, $t196)], I_ITEM_ID=[$t58], I_ITEM_DESC=[$t61], S_STATE=[$t24], SS_QUANTITY=[$t89], SR_RETURN_QUANTITY=[$t140], CS_QUANTITY=[$t196], $f6=[$t212], $f7=[$t213], $f8=[$t214]): rowcount = 5.434029018852197E27, cumulative cost = {1.086805803826439E28 rows, 1.2172225002228922E30 cpu, 0.0 io}\n"
++                + "          EnumerableHashJoin(condition=[AND(=($82, $133), =($81, $132), =($88, $139))], joinType=[inner]): rowcount = 5.434029018852197E27, cumulative cost = {5.434029019412192E27 rows, 1.8506796E7 cpu, 0.0 io}\n"
++                + "            EnumerableHashJoin(condition=[=($0, $86)], joinType=[inner]): rowcount = 2.3008402586892598E13, cumulative cost = {9.97497578347463E13 rows, 7281360.0 cpu, 0.0 io}\n"
+                 + "              EnumerableTableScan(table=[[TPCDS, STORE]]): rowcount = 12.0, cumulative cost = {12.0 rows, 13.0 cpu, 0.0 io}\n"
+-                + "              EnumerableHashJoin(condition=[=($0, $50)], joinType=[inner]): rowcount = 1.2782445881607E13, cumulative cost = {1.279800620431234E13 rows, 7281347.0 cpu, 0.0 io}\n"
++                + "              EnumerableHashJoin(condition=[=($0, $50)], joinType=[inner]): rowcount = 1.2782445881607E13, cumulative cost = {1.28291258397947E13 rows, 7281347.0 cpu, 0.0 io}\n"
+                 + "                EnumerableCalc(expr#0..27=[{inputs}], expr#28=['1998Q1'], expr#29=[=($t15, $t28)], proj#0..27=[{exprs}], $condition=[$t29]): rowcount = 10957.35, cumulative cost = {84006.35 rows, 4382941.0 cpu, 0.0 io}\n"
+                 + "                  EnumerableTableScan(table=[[TPCDS, DATE_DIM]]): rowcount = 73049.0, cumulative cost = {73049.0 rows, 73050.0 cpu, 0.0 io}\n"
+-                + "                EnumerableHashJoin(condition=[=($0, $24)], joinType=[inner]): rowcount = 7.7770908E9, cumulative cost = {7.783045975286664E9 rows, 2898406.0 cpu, 0.0 io}\n"
++                + "                EnumerableHashJoin(condition=[=($0, $24)], joinType=[inner]): rowcount = 7.7770908E9, cumulative cost = {7.794409224E9 rows, 2898406.0 cpu, 0.0 io}\n"
+                 + "                  EnumerableTableScan(table=[[TPCDS, ITEM]]): rowcount = 18000.0, cumulative cost = {18000.0 rows, 18001.0 cpu, 0.0 io}\n"
+                 + "                  EnumerableTableScan(table=[[TPCDS, STORE_SALES]]): rowcount = 2880404.0, cumulative cost = {2880404.0 rows, 2880405.0 cpu, 0.0 io}\n"
+-                + "            EnumerableHashJoin(condition=[AND(=($31, $79), =($30, $91))], joinType=[inner]): rowcount = 6.9978029381741304E16, cumulative cost = {7.0048032234040472E16 rows, 1.1225436E7 cpu, 0.0 io}\n"
+-                + "              EnumerableHashJoin(condition=[=($0, $28)], joinType=[inner]): rowcount = 7.87597881975E8, cumulative cost = {7.884434212216867E8 rows, 5035701.0 cpu, 0.0 io}\n"
++                + "            EnumerableHashJoin(condition=[AND(=($31, $79), =($30, $91))], joinType=[inner]): rowcount = 6.9978029381741304E16, cumulative cost = {6.997805939733392E16 rows, 1.1225436E7 cpu, 0.0 io}\n"
++                + "              EnumerableHashJoin(condition=[=($0, $28)], joinType=[inner]): rowcount = 7.87597881975E8, cumulative cost = {7.89432539475E8 rows, 5035701.0 cpu, 0.0 io}\n"
+                 + "                EnumerableCalc(expr#0..27=[{inputs}], expr#28=['1998Q1'], expr#29=[=($t15, $t28)], expr#30=['1998Q2'], expr#31=[=($t15, $t30)], expr#32=['1998Q3'], expr#33=[=($t15, $t32)], expr#34=[OR($t29, $t31, $t33)], proj#0..27=[{exprs}], $condition=[$t34]): rowcount = 18262.25, cumulative cost = {91311.25 rows, 4748186.0 cpu, 0.0 io}\n"
+                 + "                  EnumerableTableScan(table=[[TPCDS, DATE_DIM]]): rowcount = 73049.0, cumulative cost = {73049.0 rows, 73050.0 cpu, 0.0 io}\n"
+                 + "                EnumerableTableScan(table=[[TPCDS, STORE_RETURNS]]): rowcount = 287514.0, cumulative cost = {287514.0 rows, 287515.0 cpu, 0.0 io}\n"
+-                + "              EnumerableHashJoin(condition=[=($0, $28)], joinType=[inner]): rowcount = 3.94888649445E9, cumulative cost = {3.9520401026966867E9 rows, 6189735.0 cpu, 0.0 io}\n"
++                + "              EnumerableHashJoin(condition=[=($0, $28)], joinType=[inner]): rowcount = 3.94888649445E9, cumulative cost = {3.95764535595E9 rows, 6189735.0 cpu, 0.0 io}\n"
+                 + "                EnumerableCalc(expr#0..27=[{inputs}], expr#28=['1998Q1'], expr#29=[=($t15, $t28)], expr#30=['1998Q2'], expr#31=[=($t15, $t30)], expr#32=['1998Q3'], expr#33=[=($t15, $t32)], expr#34=[OR($t29, $t31, $t33)], proj#0..27=[{exprs}], $condition=[$t34]): rowcount = 18262.25, cumulative cost = {91311.25 rows, 4748186.0 cpu, 0.0 io}\n"
+                 + "                  EnumerableTableScan(table=[[TPCDS, DATE_DIM]]): rowcount = 73049.0, cumulative cost = {73049.0 rows, 73050.0 cpu, 0.0 io}\n"
+                 + "                EnumerableTableScan(table=[[TPCDS, CATALOG_SALES]]): rowcount = 1441548.0, cumulative cost = {1441548.0 rows, 1441549.0 cpu, 0.0 io}\n"));

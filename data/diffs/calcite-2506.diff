@@ -1,0 +1,164 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+index c6adeb6b7..5757a2947 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcRules.java
+@@ -722,10 +722,6 @@ public class JdbcRules {
+           throw new InvalidRelException("cannot implement aggregate function "
+               + aggCall);
+         }
+-        if (aggCall.hasFilter() && !dialect.supportsAggregateFunctionFilter()) {
+-          throw new InvalidRelException("dialect does not support aggregate "
+-              + "functions FILTER clauses");
+-        }
+       }
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index be8ac7cda..7f398824a 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -1139,7 +1139,7 @@ public abstract class SqlImplementor {
+         // COUNT(*) FILTER(WHERE b)  ==>  COUNT(CASE WHEN b THEN 1 END)
+         // COUNT(x) FILTER(WHERE b)  ==>  COUNT(CASE WHEN b THEN x END)
+         // COUNT(x, y) FILTER(WHERE b)  ==>  COUNT(CASE WHEN b THEN x END, y)
+-        final SqlNodeList whenList = SqlNodeList.of(field(filterArg));
++        final SqlNodeList whenList = getWhenList(filterArg);
+         final SqlNodeList thenList =
+             SqlNodeList.of(operandList.isEmpty()
+                 ? SqlLiteral.createExactNumeric("1", POS)
+@@ -1178,6 +1178,17 @@ public abstract class SqlImplementor {
+       return withOrder(call2, collation);
+     }
+ 
++    /** Removes IS TRUE from inside a CASE WHEN clause if the dialect
++     *  does not support it. */
++    private SqlNodeList  getWhenList(int filterArg) {
++      SqlNode node = field(filterArg);
++      if (SqlKind.IS_TRUE == node.getKind() && !dialect.supportsIsTrueInsideCaseWhen()) {
++        node = ((SqlCall) node).operand(0);
++      }
++      return SqlNodeList.of(node);
++
++    }
++
+     /** Wraps a call in a {@link SqlKind#WITHIN_GROUP} call, if
+      * {@code collation} is non-empty. */
+     private SqlCall withOrder(SqlCall call, RelCollation collation) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index 06d5de95f..b80384203 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -1083,6 +1083,13 @@ public class SqlDialect {
+     return SqlTypeUtil.isCharacter(operand0.getType());
+   }
+ 
++  /**
++   * Returns whether the dialect supports having IS TRUE operations inside the CASE WHEN operators.
++   */
++  public boolean supportsIsTrueInsideCaseWhen() {
++    return true;
++  }
++
+   /** Returns the name of the system table that has precisely one row.
+    * If there is no such table, returns null, and we will generate SELECT with
+    * no FROM clause.
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java
+index b7d025ad2..cef08689e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialectFactoryImpl.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.sql;
+ 
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.config.NullCollation;
++import org.apache.calcite.sql.SqlDialect.DatabaseProduct;
+ import org.apache.calcite.sql.dialect.AccessSqlDialect;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+ import org.apache.calcite.sql.dialect.BigQuerySqlDialect;
+@@ -130,7 +131,8 @@ public class SqlDialectFactoryImpl implements SqlDialectFactory {
+           c.withDataTypeSystem(MysqlSqlDialect.MYSQL_TYPE_SYSTEM));
+     case "REDSHIFT":
+       return new RedshiftSqlDialect(
+-          c.withDataTypeSystem(RedshiftSqlDialect.TYPE_SYSTEM));
++          c.withDataTypeSystem(RedshiftSqlDialect.TYPE_SYSTEM)
++              .withDatabaseProduct(DatabaseProduct.REDSHIFT));
+     case "SNOWFLAKE":
+       return new SnowflakeSqlDialect(c);
+     case "SPARK":
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java
+index 0d498de0d..323003ab2 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/RedshiftSqlDialect.java
+@@ -106,4 +106,12 @@ public class RedshiftSqlDialect extends SqlDialect {
+         new SqlUserDefinedTypeNameSpec(castSpec, SqlParserPos.ZERO),
+         SqlParserPos.ZERO);
+   }
++
++  @Override public boolean supportsAggregateFunctionFilter() {
++    return false;
++  }
++
++  @Override public boolean supportsIsTrueInsideCaseWhen() {
++    return false;
++  }
+ }
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 3539c315a..3403a2b91 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -252,6 +252,22 @@ class RelToSqlConverterTest {
+     sql(query).withBigQuery().ok(expected);
+   }
+ 
++  @Test void testAggregateFilterWhereToRedshiftSqlFromProductTable() {
++    String query = "select\n"
++        + "  sum(\"shelf_width\") filter (where \"net_weight\" > 0),\n"
++        + "  sum(\"shelf_width\")\n"
++        + "from \"foodmart\".\"product\"\n"
++        + "where \"product_id\" > 0\n"
++        + "group by \"product_id\"";
++    final String expected = "SELECT SUM(CASE WHEN \"net_weight\" > 0"
++        + " THEN \"shelf_width\" ELSE NULL END), "
++        + "SUM(\"shelf_width\")\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "WHERE \"product_id\" > 0\n"
++        + "GROUP BY \"product_id\"";
++    sql(query).withRedshift().ok(expected);
++  }
++
+   @Test void testPivotToSqlFromProductTable() {
+     String query = "select * from (\n"
+         + "  select \"shelf_width\", \"net_weight\", \"product_id\"\n"
+@@ -280,6 +296,33 @@ class RelToSqlConverterTest {
+         .withBigQuery().ok(expectedBigQuery);
+   }
+ 
++  @Test void testPivotToSqlFromProductTableRedshift() {
++    String query = "select * from (\n"
++        + "  select \"shelf_width\", \"net_weight\", \"product_id\"\n"
++        + "  from \"foodmart\".\"product\")\n"
++        + "  pivot (sum(\"shelf_width\") as w, count(*) as c\n"
++        + "    for (\"product_id\") in (10, 20))";
++    final String expected = "SELECT \"net_weight\","
++        + " SUM(\"shelf_width\") FILTER (WHERE \"product_id\" = 10) AS \"10_W\","
++        + " COUNT(*) FILTER (WHERE \"product_id\" = 10) AS \"10_C\","
++        + " SUM(\"shelf_width\") FILTER (WHERE \"product_id\" = 20) AS \"20_W\","
++        + " COUNT(*) FILTER (WHERE \"product_id\" = 20) AS \"20_C\"\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "GROUP BY \"net_weight\"";
++    final String expectedRedshiftSql = "SELECT \"net_weight\","
++        + " SUM(CASE WHEN \"product_id\" = 10 "
++        + "THEN \"shelf_width\" ELSE NULL END) AS \"10_W\","
++        + " COUNT(CASE WHEN \"product_id\" = 10 THEN 1 ELSE NULL END) AS \"10_C\","
++        + " SUM(CASE WHEN \"product_id\" = 20 "
++        + "THEN \"shelf_width\" ELSE NULL END) AS \"20_W\","
++        + " COUNT(CASE WHEN \"product_id\" = 20 THEN 1 ELSE NULL END) AS \"20_C\"\n"
++        + "FROM \"foodmart\".\"product\"\n"
++        + "GROUP BY \"net_weight\"";
++    sql(query).ok(expected)
++        .withRedshift().ok(expectedRedshiftSql);
++  }
++
++
+   @Test void testSimpleSelectQueryFromProductTable() {
+     String query = "select \"product_id\", \"product_class_id\" from \"product\"";
+     final String expected = "SELECT \"product_id\", \"product_class_id\"\n"

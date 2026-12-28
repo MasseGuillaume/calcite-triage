@@ -1,0 +1,410 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java b/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
+index 7763478a9..86b63f51d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SelectScope.java
+@@ -17,6 +17,8 @@
+ package org.apache.calcite.sql.validate;
+ 
+ import org.apache.calcite.annotations.MonotonicNonNull;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.runtime.PairList;
+ import org.apache.calcite.sql.SqlCall;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlNode;
+@@ -97,6 +99,9 @@ public class SelectScope extends ListScope {
+ 
+   private @Nullable List<SqlNode> expandedSelectList = null;
+ 
++  /** Casts to apply to the sorted rows, see {@link #getOutputCasts}. */
++  private final PairList<Integer, RelDataType> outputCasts = PairList.of();
++
+   /**
+    * List of column names which sort this scope. Empty if this scope is not
+    * sorted. Null if has not been computed yet.
+@@ -223,6 +228,37 @@ public class SelectScope extends ListScope {
+     expandedSelectList = selectList;
+   }
+ 
++  /** Returns the casts that implicit type coercion adds to the columns of a
++   * SELECT that has an ORDER BY. Each pair is the ordinal of a column and the
++   * type to cast it to. If a column occurs several times, its casts apply in
++   * the order of the list.
++   *
++   * <p>These casts are not in the select list, because ORDER BY can refer to
++   * the select items. They apply to the rows that the ORDER BY, OFFSET and
++   * FETCH return. For example, if {@code x} is an INTEGER,
++   *
++   * <blockquote><pre>{@code
++   * (SELECT x FROM t ORDER BY x LIMIT 1) UNION ALL SELECT 'a' FROM s
++   * }</pre></blockquote>
++   *
++   * <p>means
++   *
++   * <blockquote><pre>{@code
++   * SELECT CAST(x AS VARCHAR) FROM (SELECT x FROM t ORDER BY x LIMIT 1)
++   * UNION ALL SELECT 'a' FROM s
++   * }</pre></blockquote>
++   *
++   * <p>and not {@code SELECT CAST(x AS VARCHAR) AS x FROM t ORDER BY x LIMIT 1},
++   * which sorts '10' before '9'. */
++  public PairList<Integer, RelDataType> getOutputCasts() {
++    return outputCasts.immutable();
++  }
++
++  /** Adds a cast of an output column, see {@link #getOutputCasts}. */
++  public void addOutputCast(int ordinal, RelDataType type) {
++    outputCasts.add(ordinal, type);
++  }
++
+   @Override public boolean isWithin(SqlValidatorScope scope2) {
+     if (this == scope2) {
+       return true;
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
+index e957ffed8..a25d3cc17 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/AbstractTypeCoercion.java
+@@ -146,6 +146,15 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
+     return coerced;
+   }
+ 
++  /** Returns whether implicit type coercion supports a select item. It does not
++   * support a dynamic parameter or the star column of a dynamic table. */
++  static boolean isCoercible(SqlNode selectItem) {
++    return !(selectItem instanceof SqlDynamicParam)
++        && !(selectItem instanceof SqlIdentifier
++            && DynamicRecordType.isDynamicStarColName(
++                Util.last(((SqlIdentifier) selectItem).names)));
++  }
++
+   /**
+    * Cast column at index {@code index} to target type.
+    *
+@@ -179,19 +188,12 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
+     }
+ 
+     final SqlNode node = nodeList.get(index);
+-    if (node instanceof SqlDynamicParam) {
+-      // Do not support implicit type coercion for dynamic param.
++    if (!isCoercible(node)) {
+       return false;
+     }
+-    if (node instanceof SqlIdentifier) {
+-      // Do not expand a star/dynamic table col.
+-      SqlIdentifier node1 = (SqlIdentifier) node;
+-      if (node1.isStar()) {
+-        return true;
+-      } else if (DynamicRecordType.isDynamicStarColName(Util.last(node1.names))) {
+-        // Should support implicit cast for dynamic table.
+-        return false;
+-      }
++    if (node instanceof SqlIdentifier && ((SqlIdentifier) node).isStar()) {
++      // Do not expand a star.
++      return true;
+     }
+ 
+     requireNonNull(scope, "scope is needed for needToCast(scope, operand, targetType)");
+@@ -271,7 +273,13 @@ public abstract class AbstractTypeCoercion implements TypeCoercion {
+     if (fromType == null) {
+       return false;
+     }
++    return needToCast(fromType, toType, mappingRule);
++  }
+ 
++  /** Returns whether a value of one type should be cast to another type,
++   * using a type mapping rule to determine casting validity. */
++  protected boolean needToCast(RelDataType fromType, RelDataType toType,
++      SqlTypeMappingRule mappingRule) {
+     // This prevents that we cast a JavaType to normal RelDataType.
+     if (fromType instanceof RelDataTypeFactoryImpl.JavaType
+         && toType.getSqlTypeName() == fromType.getSqlTypeName()) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+index 1a3f5a422..da92c2e96 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+@@ -16,8 +16,10 @@
+  */
+ package org.apache.calcite.sql.validate.implicit;
+ 
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rel.type.RelDataTypeFactoryImpl;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.SqlCall;
+@@ -41,6 +43,7 @@ import org.apache.calcite.sql.type.SqlTypeFamily;
+ import org.apache.calcite.sql.type.SqlTypeMappingRule;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.validate.PipeNamespace;
++import org.apache.calcite.sql.validate.SelectScope;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ import org.apache.calcite.util.Util;
+@@ -74,6 +77,35 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+     super(typeFactory, validator);
+   }
+ 
++  /** Casts a column of a SELECT that has an ORDER BY. The cast applies to the
++   * sorted rows, see {@link SelectScope#getOutputCasts}. */
++  private boolean coerceSortedColumn(SqlSelect select, int columnIndex,
++      RelDataType targetType) {
++    final SelectScope scope =
++        requireNonNull(validator.getRawSelectScope(select), "scope");
++    final SqlNode selectItem =
++        requireNonNull(scope.getExpandedSelectList(), "expandedSelectList")
++            .get(columnIndex);
++    if (!isCoercible(selectItem)) {
++      return false;
++    }
++    if (RelDataTypeFactoryImpl.isJavaType(targetType)) {
++      targetType = ((JavaTypeFactory) factory).toSql(targetType);
++    }
++    // The type of the column, not of the select item: they are different if
++    // this column was cast before.
++    final RelDataType columnType =
++        validator.deriveType(scope, select).getFieldList().get(columnIndex)
++            .getType();
++    if (!needToCast(columnType, targetType, validator.getTypeMappingRule())) {
++      return false;
++    }
++    final RelDataType castType = syncAttributes(columnType, targetType);
++    scope.addOutputCast(columnIndex, castType);
++    updateInferredColumnType(scope, select, columnIndex, castType);
++    return true;
++  }
++
+   /**
+    * Widen a SqlNode's field type to common type,
+    * mainly used for set operations like UNION, INTERSECT and EXCEPT.
+@@ -105,6 +137,9 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+     switch (kind) {
+     case SELECT:
+       SqlSelect selectNode = (SqlSelect) query;
++      if (selectNode.hasOrderBy()) {
++        return coerceSortedColumn(selectNode, columnIndex, targetType);
++      }
+       SqlValidatorScope scope1 = validator.getSelectScope(selectNode);
+       if (!coerceColumnType(scope1, getSelectList(selectNode), columnIndex, targetType)) {
+         return false;
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 32fe1a813..26c28e227 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -903,6 +903,27 @@ public class SqlToRelConverter {
+     } else {
+       bb.setRoot(bb.root(), true);
+     }
++
++    convertOutputCasts(bb, select);
++  }
++
++  /** Applies the casts of {@link SelectScope#getOutputCasts} above the Sort. */
++  private void convertOutputCasts(Blackboard bb, SqlSelect select) {
++    final PairList<Integer, RelDataType> outputCasts =
++        requireNonNull(validator().getRawSelectScope(select), "selectScope")
++            .getOutputCasts();
++    if (outputCasts.isEmpty()) {
++      return;
++    }
++    relBuilder.push(bb.root());
++    final List<RexNode> exprs = new ArrayList<>(relBuilder.fields());
++    outputCasts.forEach((ordinal, type) ->
++        exprs.set(ordinal,
++            rexBuilder.makeCast(type, exprs.get(ordinal), true, false)));
++    bb.setRoot(
++        relBuilder.projectNamed(exprs, bb.root().getRowType().getFieldNames(), true)
++            .build(),
++        true);
+   }
+ 
+   /**
+diff --git a/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java b/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
+index 2aba21cf7..2120eeba9 100644
+--- a/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
+@@ -268,4 +268,25 @@ class TypeCoercionConverterTest extends SqlToRelTestBase {
+         + "CAST('AVeryLongLongStringValue' AS VARCHAR(64))";
+     sql(sql).ok();
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8062">[CALCITE-8062]
++   * Implicit type coercion of a set operation changes the ORDER BY of its
++   * branches</a>.
++   *
++   * <p>The cast to DECIMAL is above the Sort. */
++  @Test void testSetOperationSortedBranch() {
++    final String sql = "(select t1_int from t1 order by t1_int / 20, t1_int limit 3)\n"
++        + "union all select t2_decimal from t2";
++    sql(sql).ok();
++  }
++
++  /** As {@link #testSetOperationSortedBranch()}, but for the source of an INSERT.
++   * The first column is sorted as a SMALLINT and inserted as a VARCHAR. */
++  @Test void testInsertSortedQuerySourceCoercion() {
++    final String sql = "insert into t1 select t2_smallint, t2_int, t2_bigint, t2_real,\n"
++        + "t2_double, t2_decimal, t2_int, t2_date, t2_timestamp, t2_varchar20, t2_int from t2\n"
++        + "order by t2_smallint, t2_boolean limit 3";
++    sql(sql).ok();
++  }
+ }
+diff --git a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+index 15512cb61..d4db22ec1 100644
+--- a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+@@ -142,6 +142,22 @@ t2_double, t2_decimal, t2_int, t2_date, t2_timestamp, t2_varchar20, t2_int from
+ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[false])
+   LogicalProject(t1_varchar20=[CAST($1):VARCHAR(20) NOT NULL], t1_smallint=[$2], t1_int=[$3], t1_bigint=[$4], t1_real=[$5], t1_double=[$6], t1_decimal=[CAST($2):DECIMAL(19, 0) NOT NULL], t1_timestamp=[CAST($8):TIMESTAMP(0) NOT NULL], t1_date=[CAST($7):DATE NOT NULL], t1_binary=[CAST($0):BINARY(1) NOT NULL], t1_boolean=[<>($2, 0)])
+     LogicalTableScan(table=[[CATALOG, SALES, T2]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testInsertSortedQuerySourceCoercion">
++    <Resource name="sql">
++      <![CDATA[insert into t1 select t2_smallint, t2_int, t2_bigint, t2_real,
++t2_double, t2_decimal, t2_int, t2_date, t2_timestamp, t2_varchar20, t2_int from t2
++order by t2_smallint, t2_boolean limit 3]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[false])
++  LogicalProject(t1_varchar20=[CAST($0):VARCHAR(20) NOT NULL], t1_smallint=[$1], t1_int=[$2], t1_bigint=[$3], t1_real=[$4], t1_double=[$5], t1_decimal=[CAST($6):DECIMAL(19, 0) NOT NULL], t1_timestamp=[CAST($7):TIMESTAMP(0) NOT NULL], t1_date=[CAST($8):DATE NOT NULL], t1_binary=[CAST($9):BINARY(1) NOT NULL], t1_boolean=[<>($10, 0)])
++    LogicalSort(sort0=[$0], sort1=[$11], dir0=[ASC], dir1=[ASC], fetch=[3])
++      LogicalProject(T2_SMALLINT=[$1], T2_INT=[$2], T2_BIGINT=[$3], T2_REAL=[$4], T2_DOUBLE=[$5], T2_DECIMAL=[$6], T2_INT0=[$2], T2_DATE=[$8], T2_TIMESTAMP=[$7], T2_VARCHAR20=[$0], T2_INT1=[$2], t2_boolean=[$10])
++        LogicalTableScan(table=[[CATALOG, SALES, T2]])
+ ]]>
+     </Resource>
+   </TestCase>
+@@ -287,6 +303,23 @@ LogicalUnion(all=[false])
+       LogicalTableScan(table=[[CATALOG, SALES, T1]])
+   LogicalProject(T2_VARCHAR20=[$0], T2_DECIMAL=[$6], T2_SMALLINT=[CAST($1):REAL NOT NULL], T2_DOUBLE=[$5])
+     LogicalTableScan(table=[[CATALOG, SALES, T2]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testSetOperationSortedBranch">
++    <Resource name="sql">
++      <![CDATA[(select t1_int from t1 order by t1_int / 20, t1_int limit 3)
++union all select t2_decimal from t2]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalUnion(all=[true])
++  LogicalProject(T1_INT=[CAST($0):DECIMAL(19, 0) NOT NULL])
++    LogicalSort(sort0=[$1], sort1=[$0], dir0=[ASC], dir1=[ASC], fetch=[3])
++      LogicalProject(T1_INT=[$2], EXPR$1=[/($2, 20)])
++        LogicalTableScan(table=[[CATALOG, SALES, T1]])
++  LogicalProject(T2_DECIMAL=[$6])
++    LogicalTableScan(table=[[CATALOG, SALES, T2]])
+ ]]>
+     </Resource>
+   </TestCase>
+diff --git a/core/src/test/resources/sql/set-op.iq b/core/src/test/resources/sql/set-op.iq
+index 47bd82aef..30b0b8919 100644
+--- a/core/src/test/resources/sql/set-op.iq
++++ b/core/src/test/resources/sql/set-op.iq
+@@ -343,4 +343,104 @@ SELECT deptno FROM emp e1 WHERE EXISTS (
+ 
+ !ok
+ 
++# [CALCITE-8062] Implicit type coercion of a set operation changes the ORDER BY
++# of its branches
++!use post
++
++# DEPTNO is INTEGER in the ORDER BY, and DECIMAL in the result of the UNION.
++# Result validated with PostgreSQL
++(select deptno from emp order by deptno / 20 * 1000 - deptno limit 3)
++union all
++select cast(deptno as decimal) from emp where deptno = 60;
+++--------+
++| DEPTNO |
+++--------+
++|     10 |
++|     10 |
++|     30 |
++|     60 |
+++--------+
++(4 rows)
++
++!ok
++
++# X is INTEGER in each ORDER BY (9 is before 10), and VARCHAR in the result.
++# Result validated with DuckDB
++with t(x) as (values (9), (10), (100))
++(select 'ordinal' as k, x from t order by 2 limit 1)
++union all
++(select 'alias', x as y from t order by y limit 1)
++union all
++(select 'column', x from t order by t.x limit 1)
++union all
++(select distinct 'distinct', x from t order by x limit 1)
++union all
++(select 'aggregate', sum(x) as s from t group by x order by s limit 1)
++union all
++(select 'offset', x from t order by x offset 2 rows)
++union all
++select 'varchar', 'a' from t where x = 9;
+++-----------+-----+
++| K         | X   |
+++-----------+-----+
++| aggregate | 9   |
++| alias     | 9   |
++| column    | 9   |
++| distinct  | 9   |
++| offset    | 100 |
++| ordinal   | 9   |
++| varchar   | a   |
+++-----------+-----+
++(7 rows)
++
++!ok
++
++# Several sort keys; one is not in the SELECT list.
++# Result validated with DuckDB
++(select x, y from (values (9, 1, 2), (10, 2, 2), (10, 3, 1), (cast(null as integer), 4, 1)) as t(x, y, z)
++ order by x desc nulls last, z limit 1)
++union all
++select 'a', 'b' from (values (1)) as u(y);
+++----+---+
++| X  | Y |
+++----+---+
++| 10 | 3 |
++| a  | b |
+++----+---+
++(2 rows)
++
++!ok
++
++# X is cast to DOUBLE by the inner UNION, and then to VARCHAR by the outer UNION.
++# Result validated with Spark
++((select x from (values (9), (10), (100)) as t(x) order by x limit 1)
++ union all
++ select cast(1.5 as double) from (values (1)) as u(y))
++union all
++select 'a' from (values (1)) as u(y);
+++-----+
++| X   |
+++-----+
++| 1.5 |
++| 9.0 |
++| a   |
+++-----+
++(3 rows)
++
++!ok
++
++# The same for the sub-query of an IN whose left operand is DECIMAL.
++# Result validated with PostgreSQL
++select * from (values (9.0), (10.0)) as v(c)
++where c in (
++  select x from (values (9), (10), (100)) as t(x) order by x / 20 * 1000 - x limit 1);
+++------+
++| C    |
+++------+
++| 10.0 |
+++------+
++(1 row)
++
++!ok
++
+ # End set-op.iq

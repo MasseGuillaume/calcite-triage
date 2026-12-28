@@ -1,0 +1,181 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+index 6882dd59e..56ff798db 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+@@ -973,18 +973,7 @@ public abstract class SqlUtil {
+   public static SqlNode getSelectListItem(SqlNode query, int i) {
+     switch (query.getKind()) {
+     case SELECT:
+-      SqlSelect select = (SqlSelect) query;
+-      SqlNode from = select.getFrom();
+-      if (from != null) {
+-        from = stripAs(from);
+-        if (from.getKind() == SqlKind.VALUES) {
+-          // They wrote "VALUES (x, y)", but the validator has
+-          // converted this into "SELECT * FROM VALUES (x, y)".
+-          return getSelectListItem(from, i);
+-        }
+-      }
+-
+-      final SqlNodeList fields = select.getSelectList();
++      final SqlNodeList fields = ((SqlSelect) query).getSelectList();
+       // Range check the index to avoid index out of range.  This
+       // could be expanded to actually check to see if the select
+       // list is a "*"
+@@ -1007,6 +996,9 @@ public abstract class SqlUtil {
+       final List<SqlNode> operandList = ((SqlBasicCall) query).getOperandList();
+       return getSelectListItem(operandList.get(0), i);
+ 
++    case WITH:
++      return getSelectListItem(((SqlWith) query).body, i);
++
+     case FROM_QUERY:
+     case PIPE_CALL:
+       // A query in pipe syntax has no select list to point into.
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 22b5ed6d3..6a7eb540a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -2108,7 +2108,9 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+         }
+       }
+       final SqlNodeList selectList = new SqlNodeList(SqlParserPos.ZERO);
+-      selectList.add(SqlIdentifier.star(SqlParserPos.ZERO));
++      // The "*" stands for the columns of orderBy.query, so it takes its position;
++      // the validator reports errors in these columns there
++      selectList.add(SqlIdentifier.star(orderBy.query.getParserPosition()));
+       final SqlNodeList orderList;
+       SqlSelect innerSelect = getInnerSelect(node);
+       if (innerSelect != null && isAggregate(innerSelect)) {
+@@ -2138,7 +2140,8 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       // (TABLE t) is equivalent to (SELECT * FROM t)
+       SqlCall call = (SqlCall) node;
+       final SqlNodeList selectList = new SqlNodeList(SqlParserPos.ZERO);
+-      selectList.add(SqlIdentifier.star(SqlParserPos.ZERO));
++      // As for ORDER_BY, the "*" takes the position of the table
++      selectList.add(SqlIdentifier.star(call.operand(0).getParserPosition()));
+       return new SqlSelect(SqlParserPos.ZERO, null, selectList, call.operand(0),
+           null, null, null, null, null, null, null, null, null);
+     }
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 365756499..b95d6b065 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -6631,7 +6631,7 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql("values (1, 2, 3), (3, 4, 5), (6, 7, 8) union\n"
+         + "select deptno, ^name^, deptno from dept").ok();
+ 
+-    sql("select 1 from (values (^'x'^)) union\n"
++    sql("select ^1^ from (values ('x')) union\n"
+         + "select 'a' from (values ('y'))")
+         .withTypeCoercion(false)
+         .fails("Type mismatch in column 1 of UNION");
+@@ -6639,7 +6639,7 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql("select 1 from (values ('x')) union\n"
+         + "select 'a' from (values ('y'))").ok();
+ 
+-    sql("select 1 from (values (^'x'^)) union\n"
++    sql("select ^1^ from (values ('x')) union\n"
+         + "(values ('a'))")
+         .withTypeCoercion(false)
+         .fails("Type mismatch in column 1 of UNION");
+@@ -6656,6 +6656,73 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         + "select deptno, name, deptno from dept").ok();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8097">[CALCITE-8097]
++   * Validator throws if the left operand of UNION, INTERSECT or EXCEPT is a
++   * WITH query</a>. */
++  @Test void testSetOpTypeMismatchWithCte() {
++    final String cte = "with w as (select name, deptno from dept)\n";
++    for (String op : new String[] {"UNION", "INTERSECT", "EXCEPT"}) {
++      final String right = " " + op + " select 'a', true";
++      final String error = "Type mismatch in column 2 of " + op;
++      sql("(" + cte + "select name, ^deptno^ from w)" + right).fails(error);
++      sql("(" + cte + "select ^*^ from w)" + right).fails(error);
++      sql("(" + cte + "values ('b', ^1^))" + right).fails(error);
++      sql("(" + cte + "select name, ^deptno^ from w union select 'b', 1)" + right)
++          .fails(error);
++      // The WITH query is the left operand of a nested set operation
++      sql("((" + cte + "select name, ^deptno^ from w) union select 'b', 1)" + right)
++          .fails(error);
++      // The body of the WITH query is a WITH query
++      sql("(" + cte + "(with v as (select * from w) select name, ^deptno^ from v))" + right)
++          .fails(error);
++      sql("(" + cte + "select name, deptno from w) " + op + " select 'a', 1").ok();
++    }
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8097">[CALCITE-8097]
++   * Validator throws if the left operand of UNION, INTERSECT or EXCEPT is a
++   * WITH query</a>. The SELECT list and the VALUES row have different columns. */
++  @Test void testUnionTypeMismatchWithSelectFromValues() {
++    sql("select x, x, ^x^ from (values (1)) as t(x) union select 1, 2, true")
++        .fails("Type mismatch in column 3 of UNION");
++    sql("select y, ^x^ from (values (1, 'a')) as t(x, y) union select 'b', true")
++        .fails("Type mismatch in column 2 of UNION");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8097">[CALCITE-8097]
++   * Validator throws if the left operand of UNION, INTERSECT or EXCEPT is a
++   * WITH query</a>. The validator converts "query ORDER BY" to
++   * "SELECT * FROM query ORDER BY"; the error position is that of "query". */
++  @Test void testUnionTypeMismatchWithOrderBy() {
++    // Left operand generated by the validator:
++    // SELECT * FROM (VALUES ROW(1, 2)) ORDER BY 1
++    sql("(^values (1, 2)^ order by 1) union select 1, true")
++        .fails("Type mismatch in column 2 of UNION");
++    // SELECT * FROM (SELECT deptno FROM dept UNION SELECT 1) ORDER BY 1
++    sql("(^select deptno from dept union select 1^ order by 1) union select true")
++        .fails("Type mismatch in column 1 of UNION");
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8097">[CALCITE-8097]
++   * Validator throws if the left operand of UNION, INTERSECT or EXCEPT is a
++   * WITH query</a>. The validator converts "TABLE t" to "SELECT * FROM t"; the
++   * error position is that of "t". */
++  @Test void testUnionTypeMismatchWithExplicitTable() {
++    final String error = "Type mismatch in column 1 of UNION";
++    // Left operand generated by the validator: SELECT * FROM dept
++    sql("(table ^dept^) union select true, 'a'").fails(error);
++    sql("(table ^sales.dept^) union select true, 'a'").fails(error);
++    // SELECT * FROM dept ORDER BY 1
++    sql("(table ^dept^ order by 1) union select true, 'a'").fails(error);
++    sql("(with w as (select deptno from dept) table ^w^) union select true")
++        .fails(error);
++    sql("(table dept) union select 1, 'a'").ok();
++  }
++
+   @Test void testUnionNullableTypeDerivation() {
+     sql("SELECT CAST(NULL AS DATE) UNION ALL SELECT TIMESTAMP '2025-07-04 10:00:00'")
+         .columnType("TIMESTAMP(0)");
+diff --git a/core/src/test/resources/sql/set-op.iq b/core/src/test/resources/sql/set-op.iq
+index 47bd82aef..fd50c0dcb 100644
+--- a/core/src/test/resources/sql/set-op.iq
++++ b/core/src/test/resources/sql/set-op.iq
+@@ -343,4 +343,21 @@ SELECT deptno FROM emp e1 WHERE EXISTS (
+ 
+ !ok
+ 
++# [CALCITE-8097] Validator throws if the left operand of UNION, INTERSECT or EXCEPT is a WITH query
++(with w as (select deptno from dept) select deptno from w)
++union
++select true;
++Type mismatch in column 1 of UNION
++!error
++
++(with w as (select dname, deptno from dept) select dname, deptno from w)
++intersect
++select 'a', true;
++Type mismatch in column 2 of INTERSECT
++!error
++
++select x, x, x from (values (1)) as t(x) union select 1, 2, true;
++Type mismatch in column 3 of UNION
++!error
++
+ # End set-op.iq

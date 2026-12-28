@@ -1,0 +1,190 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index f462d5258..02f0d5c53 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -72,6 +72,7 @@ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.rex.RexVisitorImpl;
++import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlExplainFormat;
+ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlFunction;
+@@ -80,6 +81,7 @@ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.fun.SqlCountAggFunction;
+ import org.apache.calcite.sql.fun.SqlSingleValueAggFunction;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.validate.SqlUserDefinedAggFunction;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ import org.apache.calcite.util.Holder;
+@@ -510,6 +512,13 @@ public class RelDecorrelator implements ReflectiveVisitor {
+ 
+     // Aggregate itself should not reference corVars.
+     assert !cm.mapRefRelToCorRef.containsKey(rel);
++    if (rel.getGroupCount() == 0) {
++      for (AggregateCall call : rel.getAggCallList()) {
++        if (aggFunctionNotFitToDecorrelate(call.getAggregation())) {
++          return null;
++        }
++      }
++    }
+ 
+     final RelNode oldInput = rel.getInput();
+     final Frame frame = getInvoke(oldInput, isCorVarDefined, rel);
+@@ -691,6 +700,17 @@ public class RelDecorrelator implements ReflectiveVisitor {
+     return register(rel, newRel, outputMap, corDefOutputs);
+   }
+ 
++  /**
++   * Some aggregate functions may not fit to be decorrelated,
++   * See <a href="https://issues.apache.org/jira/browse/CALCITE-3495">[CALCITE-3495]
++   *  RelDecorrelator generate plan with different semantics when handle Aggregate</a>.
++   */
++  private boolean aggFunctionNotFitToDecorrelate(SqlAggFunction aggFunction) {
++    assert aggFunction != null;
++    return aggFunction == SqlStdOperatorTable.COUNT
++        || aggFunction instanceof SqlUserDefinedAggFunction;
++  }
++
+   /**
+    * Shift the mapping to fixed offset from the {@code startIndex}.
+    *
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 93e28931b..7fe03ad3a 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -5660,6 +5660,22 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  @Test public void testDecorrelateIn() throws Exception {
++    final String sql = "select deptno from (select deptno, empno from emp) p\n"
++        + "where empno in\n"
++        + "(select n from (select deptno, count(*) n from dept\n"
++        + " where p.deptno = dept.deptno group by deptno) t)";
++    checkSubQuery(sql).withLateDecorrelation(true).check();
++  }
++
++  @Test public void testDecorrelateIn2() throws Exception {
++    final String sql = "select deptno from (select deptno, empno from emp) p\n"
++        + "where empno in\n"
++        + "(select count(*) from dept\n"
++        + " where p.deptno = dept.deptno)";
++    checkSubQuery(sql).withLateDecorrelation(true).check();
++  }
++
+   /** An EXISTS filter that can be converted into true/false. */
+   @Test void testExpandFilterExists() {
+     final String sql = "select empno\n"
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index a99fa4652..29e45447f 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -3139,6 +3139,106 @@ LogicalProject(EMPNO=[$0])
+           LogicalProject(DEPTNO=[$7], i=[true])
+             LogicalFilter(condition=[<($0, 20)])
+               LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testDecorrelateIn">
++    <Resource name="sql">
++      <![CDATA[select deptno from (select deptno, empno from emp) p
++where empno in
++(select n from (select deptno, count(*) n from dept
++where p.deptno = dept.deptno group by deptno) t)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalFilter(condition=[IN($1, {
++LogicalProject(N=[$1])
++  LogicalAggregate(group=[{0}], N=[COUNT()])
++    LogicalProject(DEPTNO=[$0])
++      LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++})], variablesSet=[[$cor0]])
++    LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planMid">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalProject(DEPTNO=[$0], EMPNO=[$1])
++    LogicalFilter(condition=[=($1, $2)])
++      LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++        LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalAggregate(group=[{0}])
++          LogicalProject(N=[$1])
++            LogicalAggregate(group=[{0}], N=[COUNT()])
++              LogicalProject(DEPTNO=[$0])
++                LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++                  LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalJoin(condition=[AND(=($0, $3), =($1, $2))], joinType=[inner])
++    LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++    LogicalAggregate(group=[{0, 1}])
++      LogicalProject(N=[$2], DEPTNO1=[$1])
++        LogicalAggregate(group=[{0, 1}], N=[COUNT()])
++          LogicalProject(DEPTNO=[$0], DEPTNO1=[$0])
++            LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testDecorrelateIn2">
++    <Resource name="sql">
++      <![CDATA[select deptno from (select deptno, empno from emp) p
++where empno in
++(select count(*) from dept
++where p.deptno = dept.deptno)]]>
++    </Resource>
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalFilter(condition=[IN($1, {
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++  LogicalProject($f0=[0])
++    LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++})], variablesSet=[[$cor0]])
++    LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++    <Resource name="planMid">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalProject(DEPTNO=[$0], EMPNO=[$1])
++    LogicalFilter(condition=[=($1, $2)])
++      LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++        LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++          LogicalProject($f0=[0])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0])
++  LogicalProject(DEPTNO=[$0], EMPNO=[$1])
++    LogicalFilter(condition=[=($1, $2)])
++      LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++        LogicalProject(DEPTNO=[$7], EMPNO=[$0])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++          LogicalProject($f0=[0])
++            LogicalFilter(condition=[=($cor0.DEPTNO, $0)])
++              LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+ ]]>
+     </Resource>
+   </TestCase>

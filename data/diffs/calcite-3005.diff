@@ -1,0 +1,121 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index b74923c68..2c5ac32a1 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -5391,6 +5391,24 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+ 
+       // 2. check if types at i:th position in each row are compatible
+       for (int col = 0; col < columnCount; col++) {
++        if (targetRowType.isStruct() && config.typeCoercionEnabled()) {
++          // If target row type is known, try to implicit cast each value
++          // to target row type.
++          RelDataType targetType = targetRowType.getFieldList().get(col).getType();
++          for (SqlNode operand : operands) {
++            RelDataType sourceType = deriveType(scope, ((SqlCall) operand).operand(col));
++            if (SqlTypeUtil.equalSansNullability(typeFactory, sourceType, targetType)) {
++              continue;
++            }
++            if (!SqlTypeUtil.canCastFrom(targetType, sourceType, true)) {
++              throw newValidationError(node,
++                  RESOURCE.incompatibleValueType(
++                      SqlStdOperatorTable.VALUES.getName()));
++            }
++            typeCoercion.rowTypeCoercion(scope, operand, col, targetType);
++          }
++        }
++
+         final int c = col;
+         final RelDataType type =
+             typeFactory.leastRestrictive(
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+index 7b0bcc616..1b3734b5a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/implicit/TypeCoercionImpl.java
+@@ -115,6 +115,8 @@ public class TypeCoercionImpl extends AbstractTypeCoercion {
+             requireNonNull(scope, "scope"), query, columnIndex, targetType);
+       }
+       return coerceValues;
++    case ROW:
++      return coerceOperandType(scope, (SqlCall) query, columnIndex, targetType);
+     case WITH:
+       SqlNode body = ((SqlWith) query).body;
+       return rowTypeCoercion(validator.getOverScope(query), body, columnIndex, targetType);
+diff --git a/core/src/test/java/org/apache/calcite/test/TCatalogReader.java b/core/src/test/java/org/apache/calcite/test/TCatalogReader.java
+index afd195211..294e1f677 100644
+--- a/core/src/test/java/org/apache/calcite/test/TCatalogReader.java
++++ b/core/src/test/java/org/apache/calcite/test/TCatalogReader.java
+@@ -72,6 +72,15 @@ public class TCatalogReader extends MockCatalogReader {
+     t2.addColumn("t2_binary", f.binaryType);
+     t2.addColumn("t2_boolean", f.booleanType);
+     registerTable(t2);
++
++    final MockTable t3 =
++        MockTable.create(this, tSchema, "T3", false, 7.0, null);
++    t3.addColumn("t3_int", f.intType, true);
++    t3.addColumn("t3_varchar20",
++        typeFactory.createTypeWithNullability(f.varchar20Type, true));
++    t3.addColumn("t3_date",
++        typeFactory.createTypeWithNullability(f.dateType, true));
++    registerTable(t3);
+     return this;
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java b/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
+index a0c33cde2..0c1a15f96 100644
+--- a/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TypeCoercionConverterTest.java
+@@ -173,6 +173,20 @@ class TypeCoercionConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  @Test void testInsertValuesWithConvertibleTypes() {
++    final String sql = "insert into t3 (t3_int, t3_varchar20, t3_date) values "
++        + "('10', 50, DATE '2001-01-01'), "
++        + "('20', null, '2002-01-01'), "
++        + "(30, 'test', null), "
++        + "(40, DATE '2003-01-01', TIMESTAMP '2004-01-01 01:01:01')";
++    sql(sql).ok();
++  }
++
++  @Test void testInsertValuesCannotCoerceTypes() {
++    final String sql = "insert into t3 (t3_int) values (10), (DATE '2001-01-01')";
++    sql(sql).throws_("Values passed to VALUES operator must have compatible types");
++  }
++
+   @Test void testUpdateQuerySourceCoercion() {
+     final String sql = "update t1 set t1_varchar20=123, "
+         + "t1_date=TIMESTAMP '2020-01-03 10:14:34', t1_int=12.3";
+diff --git a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+index f381bbb05..151a34f4e 100644
+--- a/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/TypeCoercionConverterTest.xml
+@@ -136,6 +136,11 @@ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[
+ ]]>
+     </Resource>
+   </TestCase>
++  <TestCase name="testInsertValuesCannotCoerceTypes">
++    <Resource name="sql">
++      <![CDATA[insert into t3 (t3_int) values (10), (DATE '2001-01-01')]]>
++    </Resource>
++  </TestCase>
+   <TestCase name="testInsertValuesQuerySourceCoercion">
+     <Resource name="sql">
+       <![CDATA[insert into t1 values ('a', 1, 1.0, 0, 0, 0, 0, TIMESTAMP '2021-11-28 00:00:00', date '2021-11-28', x'0A', false), ('b', 2,  2, 0, 0, 0, 0, TIMESTAMP '2021-11-28 00:00:00', date '2021-11-28', x'0A', false), ('c', CAST(3 AS SMALLINT),  3.0, 0, 0, 0, 0, TIMESTAMP '2021-11-28 00:00:00', date '2021-11-28', x'0A', false), ('d', 4, 4.0, 0, 0, 0, 0, TIMESTAMP '2021-11-28 00:00:00', date '2021-11-28', x'0A', false), ('e', 5, 5.0, 0, 0, 0, 0, TIMESTAMP '2021-11-28 00:00:00', date '2021-11-28', x'0A', false)]]>
+@@ -144,6 +149,17 @@ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[
+       <![CDATA[
+ LogicalTableModify(table=[[CATALOG, SALES, T1]], operation=[INSERT], flattened=[false])
+   LogicalValues(tuples=[[{ 'a', 1, 1, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'b', 2, 2, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'c', 3, 3, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'd', 4, 4, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }, { 'e', 5, 5, 0, 0, 0, 0, 2021-11-28 00:00:00, 2021-11-28, X'0a', false }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testInsertValuesWithConvertibleTypes">
++    <Resource name="sql">
++      <![CDATA[insert into t3 (t3_int, t3_varchar20, t3_date) values ('10', 50, DATE '2001-01-01'), ('20', null, '2002-01-01'), (30, 'test', null), (40, DATE '2003-01-01', TIMESTAMP '2004-01-01 01:01:01')]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalTableModify(table=[[CATALOG, SALES, T3]], operation=[INSERT], flattened=[false])
++  LogicalValues(tuples=[[{ 10, '50', 2001-01-01 }, { 20, null, 2002-01-01 }, { 30, 'test', null }, { 40, '2003-01-01', 2004-01-01 }]])
+ ]]>
+     </Resource>
+   </TestCase>

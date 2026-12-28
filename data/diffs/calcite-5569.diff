@@ -1,0 +1,527 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index cc51ed99a..9d6e58792 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -983,12 +983,14 @@ public class RexImpTable implements RexImplementorTable {
+       define(TIMESTAMP_ADD,
+           new TimestampAddImplementor(
+               BuiltInMethod.CUSTOM_TIMESTAMP_ADD.method,
+-              BuiltInMethod.CUSTOM_DATE_ADD.method));
++              BuiltInMethod.CUSTOM_DATE_ADD.method,
++              BuiltInMethod.CUSTOM_TIME_ADD.method));
+       defineEquiv(DATEADD, TIMESTAMP_ADD);
+       define(TIMESTAMP_DIFF,
+           new TimestampDiffImplementor(
+               BuiltInMethod.CUSTOM_TIMESTAMP_DIFF.method,
+-              BuiltInMethod.CUSTOM_DATE_DIFF.method));
++              BuiltInMethod.CUSTOM_DATE_DIFF.method,
++              BuiltInMethod.CUSTOM_TIME_DIFF.method));
+ 
+       // TIMESTAMP_TRUNC and TIME_TRUNC methods are syntactic sugar for standard
+       // datetime FLOOR.
+@@ -3236,12 +3238,14 @@ public class RexImpTable implements RexImplementorTable {
+       extends AbstractRexCallImplementor {
+     final Method customTimestampMethod;
+     final Method customDateMethod;
++    final Method customTimeMethod;
+ 
+     TimestampAddImplementor(Method customTimestampMethod,
+-        Method customDateMethod) {
++        Method customDateMethod, Method customTimeMethod) {
+       super("timestampAdd", NullPolicy.STRICT, false);
+       this.customTimestampMethod = customTimestampMethod;
+       this.customDateMethod = customDateMethod;
++      this.customTimeMethod = customTimeMethod;
+     }
+ 
+     @Override Expression implementSafe(final RexToLixTranslator translator,
+@@ -3255,6 +3259,9 @@ public class RexImpTable implements RexImplementorTable {
+       case TIMESTAMP:
+         return Expressions.call(customTimestampMethod, translator.getRoot(),
+             operand0, operand1, operand2);
++      case TIME:
++        return Expressions.call(customTimeMethod, translator.getRoot(),
++            operand0, operand1, operand2);
+       default:
+         return Expressions.call(customDateMethod, translator.getRoot(),
+             operand0, operand1, operand2);
+@@ -3267,12 +3274,14 @@ public class RexImpTable implements RexImplementorTable {
+       extends AbstractRexCallImplementor {
+     final Method customTimestampMethod;
+     final Method customDateMethod;
++    final Method customTimeMethod;
+ 
+     TimestampDiffImplementor(Method customTimestampMethod,
+-        Method customDateMethod) {
++        Method customDateMethod, Method customTimeMethod) {
+       super("timestampDiff", NullPolicy.STRICT, false);
+       this.customTimestampMethod = customTimestampMethod;
+       this.customDateMethod = customDateMethod;
++      this.customTimeMethod = customTimeMethod;
+     }
+ 
+     @Override Expression implementSafe(final RexToLixTranslator translator,
+@@ -3282,6 +3291,11 @@ public class RexImpTable implements RexImplementorTable {
+     }
+ 
+     private Method getMethod(RexCall call) {
++      if (call.operands.get(1).getType().getSqlTypeName() == SqlTypeName.TIME
++          && call.operands.get(2).getType().getSqlTypeName()
++              == SqlTypeName.TIME) {
++        return customTimeMethod;
++      }
+       switch (call.operands.get(1).getType().getSqlTypeName()) {
+       case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+       case TIMESTAMP_TZ:
+diff --git a/core/src/main/java/org/apache/calcite/rel/type/TimeFrameSet.java b/core/src/main/java/org/apache/calcite/rel/type/TimeFrameSet.java
+index d940f8ef9..91454073d 100644
+--- a/core/src/main/java/org/apache/calcite/rel/type/TimeFrameSet.java
++++ b/core/src/main/java/org/apache/calcite/rel/type/TimeFrameSet.java
+@@ -287,6 +287,58 @@ public class TimeFrameSet {
+     return timestamp;
+   }
+ 
++  /** Computes "TIMESTAMPADD(frame, interval, time)", where {@code time} is
++   * the number of milliseconds since midnight. Fixed-duration frames wrap
++   * around midnight; calendar frames preserve the time. */
++  public int addTime(int time, int interval, TimeFrame frame) {
++    final BigFraction perMilli = frame.per(get(TimeUnit.MILLISECOND));
++    if (perMilli != null && perMilli.getNumerator().signum() > 0) {
++      final BigInteger millis =
++          BigInteger.valueOf(interval)
++              .multiply(perMilli.getDenominator())
++              .divide(perMilli.getNumerator());
++      return BigInteger.valueOf(time)
++          .add(millis)
++          .mod(BigInteger.valueOf(MILLIS_PER_DAY))
++          .intValueExact();
++    }
++    if (isCalendarTimeFrame(frame)) {
++      return time;
++    }
++    throw new IllegalArgumentException(
++        "Unsupported TIME arithmetic frame: " + frame.name());
++  }
++
++  /** Computes "TIMESTAMPDIFF(frame, time, time2)", where {@code time} and
++   * {@code time2} are numbers of milliseconds since midnight. Calendar
++   * differences are zero; fixed-duration differences truncate toward
++   * zero. */
++  public long diffTime(int time, int time2, TimeFrame frame) {
++    final BigFraction perMilli = frame.per(get(TimeUnit.MILLISECOND));
++    if (perMilli != null && perMilli.getNumerator().signum() > 0) {
++      return BigInteger.valueOf((long) time2 - time)
++          .multiply(perMilli.getNumerator())
++          .divide(perMilli.getDenominator())
++          .longValueExact();
++    }
++    if (isCalendarTimeFrame(frame)) {
++      return 0L;
++    }
++    throw new IllegalArgumentException(
++        "Unsupported TIME arithmetic frame: " + frame.name());
++  }
++
++  private boolean isCalendarTimeFrame(TimeFrame frame) {
++    final BigFraction perMonth = frame.per(get(TimeUnit.MONTH));
++    if (perMonth != null
++        && perMonth.getNumerator().equals(BigInteger.ONE)) {
++      return true;
++    }
++    final BigFraction perIsoYear = frame.per(get(TimeUnit.ISOYEAR));
++    return perIsoYear != null
++        && perIsoYear.getNumerator().equals(BigInteger.ONE);
++  }
++
+   /** Builds a collection of time frames. */
+   public interface Builder {
+     /** Creates a {@code TimeFrameSet}. */
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 8fcdade82..4ed832340 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -7044,6 +7044,30 @@ public class SqlFunctions {
+     return timeFrameSet.ceilTimestamp(timestamp, timeFrame);
+   }
+ 
++  /** SQL {@code TIMESTAMPADD} function applied to a {@code TIME} value.
++   *
++   * <p>Custom time frames are created and accessed as described in
++   * {@link #customDateAdd}. */
++  public static int customTimeAdd(DataContext root,
++      String timeFrameName, int interval, int time) {
++    final TimeFrameSet timeFrameSet =
++        requireNonNull(DataContext.Variable.TIME_FRAME_SET.get(root));
++    final TimeFrame timeFrame = timeFrameSet.get(timeFrameName);
++    return timeFrameSet.addTime(time, interval, timeFrame);
++  }
++
++  /** SQL {@code TIMESTAMPDIFF} function applied to {@code TIME} values.
++   *
++   * <p>Custom time frames are created and accessed as described in
++   * {@link #customDateAdd}. */
++  public static long customTimeDiff(DataContext root,
++      String timeFrameName, int time, int time2) {
++    final TimeFrameSet timeFrameSet =
++        requireNonNull(DataContext.Variable.TIME_FRAME_SET.get(root));
++    final TimeFrame timeFrame = timeFrameSet.get(timeFrameName);
++    return timeFrameSet.diffTime(time, time2, timeFrame);
++  }
++
+   /** SQL {@code TRANSLATE(string, search_chars, replacement_chars)}
+    * function. */
+   public static String translate3(String s, String search, String replacement) {
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+index 0d75ac825..4dd9bc303 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java
+@@ -2592,6 +2592,22 @@ public class StandardConvertletTable extends ReflectiveConvertletTable {
+       final TimeUnit unit = first(timeFrame.unit(), TimeUnit.EPOCH);
+       UnaryOperator<RexNode> truncateFn = UnaryOperator.identity();
+ 
++      final boolean custom =
++          unit == TimeUnit.EPOCH && qualifier.timeFrameName != null;
++      final boolean dateUnit =
++          new SqlIntervalQualifier(unit, null, pos).isDate();
++      if (op1.getType().getSqlTypeName() == SqlTypeName.TIME
++          && op2.getType().getSqlTypeName() == SqlTypeName.TIME
++          && (custom || dateUnit)) {
++        // Compute TIME arithmetic directly, without calendar truncation.
++        final RexLiteral timeFrameName =
++            rexBuilder.makeLiteral(timeFrame.name());
++        return rexBuilder.makeCall(pos,
++            cx.getValidator().getValidatedNodeType(call),
++            SqlStdOperatorTable.TIMESTAMP_DIFF,
++            ImmutableList.of(timeFrameName, op1, op2));
++      }
++
+       if (unit == TimeUnit.EPOCH && qualifier.timeFrameName != null) {
+         // Custom time frames have a different path. They are kept as names, and
+         // then handled by Java functions.
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 9d2cc1f14..7c3e1f2d5 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -847,6 +847,10 @@ public enum BuiltInMethod {
+       DataContext.class, String.class, long.class),
+   CUSTOM_TIMESTAMP_CEIL(SqlFunctions.class, "customTimestampCeil",
+       DataContext.class, String.class, long.class),
++  CUSTOM_TIME_ADD(SqlFunctions.class, "customTimeAdd",
++      DataContext.class, String.class, int.class, int.class),
++  CUSTOM_TIME_DIFF(SqlFunctions.class, "customTimeDiff",
++      DataContext.class, String.class, int.class, int.class),
+   TIMESTAMP_TO_DATE(SqlFunctions.class, "timestampToDate", long.class),
+   LAST_DAY(DateTimeUtils.class, "lastDay", int.class),
+   DAYNAME_WITH_TIMESTAMP(SqlFunctions.class,
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 9879bdb1b..fb80b844c 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -1806,6 +1806,35 @@ public class JdbcTest {
+         .returns("C=2011-09-01 00:00:00\n");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7951">[CALCITE-7951]
++   * TIMESTAMPADD and TIMESTAMPDIFF accept a time frame larger than DAY for
++   * a TIME operand and return wrong results</a>. */
++  @Test void testTimestampAddDiffTime() {
++    // Existing testTimestampAdd cases preserve TIME for calendar additions
++    // and wrap fixed-duration additions at midnight. Calendar differences
++    // between unequal TIME values are zero; SQL Server DATEDIFF documents
++    // the corresponding result for time-only operands and non-time
++    // dateparts:
++    // https://learn.microsoft.com/en-us/sql/t-sql/functions/datediff-transact-sql
++    // Fixed-duration TIME differences truncate toward zero.
++    CalciteAssert.that()
++        .query("select timestampadd(month, 1, time '10:20:30') as c0,\n"
++            + " timestampadd(isoweek, 1, time '10:20:30') as c1,\n"
++            + " timestampadd(day, 1, time '10:20:30') as c2,\n"
++            + " timestampadd(hour, 2, time '23:20:30') as c3,\n"
++            + " timestampadd(minute, -30, time '10:20:30') as c4,\n"
++            + " timestampdiff(month, time '10:20:30', time '11:20:30') as c5,\n"
++            + " timestampdiff(isoweek, time '10:20:30', time '11:20:30')"
++            + " as c6,\n"
++            + " timestampdiff(day, time '11:20:30', time '10:20:30') as c7,\n"
++            + " timestampdiff(hour, time '10:20:30', time '11:50:30') as c8,\n"
++            + " timestampdiff(minute, time '10:20:30', time '11:50:30') as c9,\n"
++            + " timestampdiff(hour, time '11:50:30', time '10:20:30') as c10")
++        .returns("C0=10:20:30; C1=10:20:30; C2=10:20:30; C3=01:20:30; "
++            + "C4=09:50:30; C5=0; C6=0; C7=0; C8=1; C9=90; C10=-1\n");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-3435">[CALCITE-3435]
+    * Enable decimal modulus operation to allow numeric with non-zero scale</a>. */
+diff --git a/core/src/test/java/org/apache/calcite/test/TimeFrameTest.java b/core/src/test/java/org/apache/calcite/test/TimeFrameTest.java
+index b7b51fdef..b5b3bfcf3 100644
+--- a/core/src/test/java/org/apache/calcite/test/TimeFrameTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TimeFrameTest.java
+@@ -54,6 +54,7 @@ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.CoreMatchers.notNullValue;
+ import static org.hamcrest.CoreMatchers.nullValue;
+ import static org.hamcrest.MatcherAssert.assertThat;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.fail;
+ 
+ import static java.util.Objects.requireNonNull;
+@@ -251,6 +252,141 @@ public class TimeFrameTest {
+         0, is("1971-12-19 00:00:00"));
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7951">[CALCITE-7951]
++   * TIMESTAMPADD and TIMESTAMPDIFF accept a time frame larger than DAY for
++   * a TIME operand and return wrong results</a>. */
++  @Test void testAddTime() {
++    // An independent Python program checked the expected values for these
++    // test inputs using arithmetic in milliseconds since midnight,
++    // reducing modulo 86_400_000 after truncating the added duration toward zero.
++    // +/-36 hours shifts the clock by 12 hours (37_230_000 -> 80_430_000);
++    // 72, 0 and +/-48 hours leave it unchanged. +/-15 minutes adds/subtracts
++    // 900_000 ms, giving 38_130_000/36_330_000; across midnight,
++    // 85_830_000 + 900_000 wraps to 330_000, and subtraction reverses this.
++    // +/-2 * 1.5 ms gives +/-3 ms; +/-1 * 1.5 ms truncates to +/-1 ms.
++    // +/-1000 microseconds equals +/-1 ms. For the overflow cases,
++    // MAX_VALUE is odd and MIN_VALUE is even, so their multiples of 36 hours
++    // reduce to 12 and 0 hours respectively, without overflowing intermediates.
++    // MONTH and MONTH4 change only the date, preserving the clock time;
++    // see the TIME cases in SqlOperatorTest.testTimestampAdd.
++    // ORPHAN has no conversion to a duration or calendar unit.
++    final TimeFrameSet timeFrameSet = timeFrameSet();
++    final int time = 37_230_000; // 10:20:30
++    assertThat(timeFrameSet.addTime(time, 1, timeFrameSet.get("HOUR36")),
++        is(80_430_000)); // 22:20:30
++    assertThat(timeFrameSet.addTime(time, -1, timeFrameSet.get("HOUR36")),
++        is(80_430_000));
++    assertThat(timeFrameSet.addTime(time, 2, timeFrameSet.get("HOUR36")),
++        is(time));
++    assertThat(timeFrameSet.addTime(time, 0, timeFrameSet.get("HOUR36")),
++        is(time));
++    assertThat(timeFrameSet.addTime(time, 1, timeFrameSet.get("HOUR48")),
++        is(time));
++    assertThat(timeFrameSet.addTime(time, -1, timeFrameSet.get("HOUR48")),
++        is(time));
++    assertThat(timeFrameSet.addTime(time, 1, timeFrameSet.get("MINUTE15")),
++        is(38_130_000)); // 10:35:30
++    assertThat(timeFrameSet.addTime(time, -1, timeFrameSet.get("MINUTE15")),
++        is(36_330_000)); // 10:05:30
++    assertThat(
++        timeFrameSet.addTime(85_830_000, 1,
++        timeFrameSet.get("MINUTE15")), is(330_000)); // 00:05:30
++    assertThat(
++        timeFrameSet.addTime(330_000, -1,
++        timeFrameSet.get("MINUTE15")), is(85_830_000)); // 23:50:30
++    assertThat(timeFrameSet.addTime(time, 1, timeFrameSet.get(MONTH)),
++        is(time));
++    assertThat(timeFrameSet.addTime(time, -1, timeFrameSet.get("MONTH4")),
++        is(time));
++    assertThat(
++        timeFrameSet.addTime(time, 2,
++        timeFrameSet.get("MILLISECOND1_5")), is(time + 3));
++    assertThat(
++        timeFrameSet.addTime(time, -2,
++        timeFrameSet.get("MILLISECOND1_5")), is(time - 3));
++    assertThat(
++        timeFrameSet.addTime(time, 1,
++        timeFrameSet.get("MILLISECOND1_5")), is(time + 1));
++    assertThat(
++        timeFrameSet.addTime(time, -1,
++        timeFrameSet.get("MILLISECOND1_5")), is(time - 1));
++    assertThat(
++        timeFrameSet.addTime(time, 1000,
++        timeFrameSet.get(MICROSECOND)), is(time + 1));
++    assertThat(
++        timeFrameSet.addTime(time, -1000,
++        timeFrameSet.get(MICROSECOND)), is(time - 1));
++    assertThat(
++        timeFrameSet.addTime(time, Integer.MAX_VALUE,
++        timeFrameSet.get("HOUR36")), is(80_430_000));
++    assertThat(
++        timeFrameSet.addTime(time, Integer.MIN_VALUE,
++        timeFrameSet.get("HOUR36")), is(time));
++    assertThrows(IllegalArgumentException.class,
++        () -> timeFrameSet.addTime(time, 1, timeFrameSet.get("ORPHAN")));
++  }
++
++  @Test void testDiffTime() {
++    // An independent Python program checked the expected differences for
++    // these test inputs by dividing (time2 - time) by the
++    // frame duration and truncating toward zero, without wrapping midnight:
++    // +/-90 minutes / 60 gives +/-1; +/-100 minutes / 15 gives +/-6;
++    // (1_000 - 86_399_000) / 3_600_000 gives -23; +/-3 ms / 1.5 gives +/-2.
++    // +/-1 hour contains no whole DAY, WEEK, ISOWEEK or HOUR36; equal times
++    // also give zero. MONTH and MONTH4 give zero because TIME has no date
++    // component (see the TIME cases in SqlOperatorTest.testTimestampDiff).
++    // ORPHAN has no conversion to a duration or calendar unit.
++    final TimeFrameSet timeFrameSet = timeFrameSet();
++    final int time = 37_230_000; // 10:20:30
++    final int time2 = 40_830_000; // 11:20:30
++    for (String frame : new String[] {"MONTH", "MONTH4", "DAY", "WEEK",
++        "ISOWEEK", "HOUR36"}) {
++      assertThat(timeFrameSet.diffTime(time, time2, timeFrameSet.get(frame)),
++          is(0L));
++      assertThat(timeFrameSet.diffTime(time2, time, timeFrameSet.get(frame)),
++          is(0L));
++      assertThat(timeFrameSet.diffTime(time, time, timeFrameSet.get(frame)),
++          is(0L));
++    }
++    assertThat(
++        timeFrameSet.diffTime(time, 42_630_000,
++        timeFrameSet.get(HOUR)), is(1L));
++    assertThat(
++        timeFrameSet.diffTime(42_630_000, time,
++        timeFrameSet.get(HOUR)), is(-1L));
++    assertThat(
++        timeFrameSet.diffTime(time, 43_230_000,
++        timeFrameSet.get("MINUTE15")), is(6L));
++    assertThat(
++        timeFrameSet.diffTime(43_230_000, time,
++        timeFrameSet.get("MINUTE15")), is(-6L));
++    assertThat(
++        timeFrameSet.diffTime(86_399_000, 1_000,
++        timeFrameSet.get(HOUR)), is(-23L));
++    assertThat(
++        timeFrameSet.diffTime(time, time + 3,
++        timeFrameSet.get("MILLISECOND1_5")), is(2L));
++    assertThat(
++        timeFrameSet.diffTime(time + 3, time,
++        timeFrameSet.get("MILLISECOND1_5")), is(-2L));
++    assertThrows(IllegalArgumentException.class,
++        () -> timeFrameSet.diffTime(time, time2, timeFrameSet.get("ORPHAN")));
++  }
++
++  private static TimeFrameSet timeFrameSet() {
++    final TimeFrameSet.Builder b = TimeFrameSet.builder();
++    b.addAll(TimeFrames.CORE);
++    b.addMultiple("MINUTE15", 15, "MINUTE");
++    b.addMultiple("HOUR36", 36, "HOUR");
++    b.addMultiple("HOUR48", 48, "HOUR");
++    b.addMultiple("MONTH4", 4, "MONTH");
++    b.addMultiple("MILLISECOND3", 3, "MILLISECOND");
++    b.addDivision("MILLISECOND1_5", 2, "MILLISECOND3");
++    b.addCore("ORPHAN");
++    return b.build();
++  }
++
+   @Test void testCanRollUp() {
+     final Fixture f = new Fixture();
+ 
+diff --git a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+index 61cbdf70f..a7f51594d 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
++++ b/testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java
+@@ -14666,6 +14666,10 @@ public class SqlOperatorTest {
+                         .addAll(frameSet)
+                         .addDivision("minute15", 4, "HOUR")
+                         .addMultiple("month4", 4, "MONTH")
++                        .addMultiple("hour36", 36, "HOUR")
++                        .addMultiple("hour48", 48, "HOUR")
++                        .addMultiple("millisecond3", 3, "MILLISECOND")
++                        .addDivision("millisecond1_5", 2, "millisecond3")
+                         .build();
+                   }
+                 }));
+@@ -14726,6 +14730,66 @@ public class SqlOperatorTest {
+         .checkScalar("timestamp_diff(timestamp '2008-12-25 15:30:00', "
+                 + "timestamp '2008-12-25 16:30:00', \"minute15\")",
+             "-4", "INTEGER NOT NULL");
++
++    // Custom time frames with TIME operands.
++    f.checkScalar("timestampadd(\"hour36\", 1, time '10:20:30')",
++        "22:20:30", "TIME(0) NOT NULL");
++    f.checkScalar("timestampadd(\"hour36\", -1, time '10:20:30')",
++        "22:20:30", "TIME(0) NOT NULL");
++    f.checkScalar("timestampadd(\"hour36\", 2, time '10:20:30')",
++        "10:20:30", "TIME(0) NOT NULL");
++    f.checkScalar("timestampadd(\"hour48\", 1, time '10:20:30')",
++        "10:20:30", "TIME(0) NOT NULL");
++    f.checkScalar("timestampadd(\"minute15\", 1, time '23:50:30')",
++        "00:05:30", "TIME(0) NOT NULL");
++    f.checkScalar("timestampadd(\"month4\", 1, time '10:20:30')",
++        "10:20:30", "TIME(0) NOT NULL");
++    f.checkScalar(
++        "timestampadd(\"millisecond1_5\", 2, time '10:20:30.000')",
++        "10:20:30.003", "TIME(3) NOT NULL");
++    f.checkScalar(
++        "timestampadd(\"millisecond1_5\", -2, time '10:20:30.000')",
++        "10:20:29.997", "TIME(3) NOT NULL");
++    f.checkNull("timestampadd(\"hour36\", 1, cast(null as time))");
++    f.checkNull("timestampadd(\"hour36\", cast(null as integer), "
++        + "time '10:20:30')");
++    f.checkScalar("timestampdiff(\"minute15\", time '10:20:30', "
++            + "time '12:00:30')",
++        "6", "INTEGER NOT NULL");
++    f.checkScalar("timestampdiff(\"minute15\", time '12:00:30', "
++            + "time '10:20:30')",
++        "-6", "INTEGER NOT NULL");
++    f.checkScalar("timestampdiff(\"month4\", time '10:20:30', "
++            + "time '11:20:30')",
++        "0", "INTEGER NOT NULL");
++    f.checkScalar("timestampdiff(\"hour36\", time '10:20:30', "
++            + "time '11:20:30')",
++        "0", "INTEGER NOT NULL");
++    f.checkNull("timestampdiff(\"minute15\", cast(null as time), "
++        + "time '10:20:30')");
++    f.checkNull("timestampdiff(\"minute15\", time '10:20:30', "
++        + "cast(null as time))");
++    f.withLibrary(SqlLibrary.BIG_QUERY)
++        .setFor(SqlLibraryOperators.TIME_DIFF)
++        .checkScalar("time_diff(time '10:20:30', time '12:00:30', "
++                + "\"minute15\")",
++            "-6", "INTEGER NOT NULL");
++    f.withLibrary(SqlLibrary.BIG_QUERY)
++        .setFor(SqlLibraryOperators.TIME_DIFF)
++        .checkScalar("time_diff(time '12:00:30', time '10:20:30', "
++                + "\"minute15\")",
++            "6", "INTEGER NOT NULL");
++    f.withLibrary(SqlLibrary.BIG_QUERY)
++        .setFor(SqlLibraryOperators.TIME_DIFF)
++        .checkScalar("time_diff(time '10:20:30', time '11:20:30', isoweek)",
++            "0", "INTEGER NOT NULL");
++    f.withLibrary(SqlLibrary.BIG_QUERY)
++        .setFor(SqlLibraryOperators.TIME_DIFF)
++        .checkScalar("time_diff(time '11:20:30', time '10:20:30', isoweek)",
++            "0", "INTEGER NOT NULL");
++    f.withLibrary(SqlLibrary.BIG_QUERY)
++        .setFor(SqlLibraryOperators.TIME_DIFF)
++        .checkNull("time_diff(cast(null as time), time '10:20:30', isoweek)");
+   }
+ 
+   /** Test case for
+@@ -15345,6 +15409,35 @@ public class SqlOperatorTest {
+         f.checkScalar("timestampdiff(" + s + ", "
+                 + "time '12:42:25', time '12:42:25')",
+             "0", "INTEGER NOT NULL"));
++    DAY_VARIANTS.forEach(s ->
++        f.checkScalar("timestampdiff(" + s + ", "
++                + "time '10:20:30', time '11:20:30')",
++            "0", "INTEGER NOT NULL"));
++    WEEK_VARIANTS.forEach(s ->
++        f.checkScalar("timestampdiff(" + s + ", "
++                + "time '11:20:30', time '10:20:30')",
++            "0", "INTEGER NOT NULL"));
++    MONTH_VARIANTS.forEach(s ->
++        f.checkScalar("timestampdiff(" + s + ", "
++                + "time '10:20:30', time '11:20:30')",
++            "0", "INTEGER NOT NULL"));
++    QUARTER_VARIANTS.forEach(s ->
++        f.checkScalar("timestampdiff(" + s + ", "
++                + "time '11:20:30', time '10:20:30')",
++            "0", "INTEGER NOT NULL"));
++    YEAR_VARIANTS.forEach(s ->
++        f.checkScalar("timestampdiff(" + s + ", "
++                + "time '10:20:30', time '11:20:30')",
++            "0", "INTEGER NOT NULL"));
++    f.checkScalar("timestampdiff(millisecond, time '10:20:30', "
++            + "time '10:20:31')",
++        "1000", "INTEGER NOT NULL");
++    f.checkScalar("timestampdiff(microsecond, time '10:20:30', "
++            + "time '10:20:31')",
++        "1000000", "INTEGER NOT NULL");
++    f.checkScalar("timestampdiff(nanosecond, time '10:20:30', "
++            + "time '10:20:31')",
++        "1000000000", "BIGINT NOT NULL");
+     // 2 test cases for [CALCITE-7146] TIMESTAMPDIFF accepts arguments with mismatched types
+     MONTH_VARIANTS.forEach(s ->
+         f.checkScalar("timestampdiff(" + s + ", "

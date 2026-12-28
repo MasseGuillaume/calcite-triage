@@ -1,0 +1,1176 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 157e10df7..1d2f8fb15 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.adapter.enumerable;
+ 
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.avatica.util.DateTimeUtils;
+ import org.apache.calcite.avatica.util.TimeUnit;
+ import org.apache.calcite.avatica.util.TimeUnitRange;
+@@ -794,7 +795,8 @@ public class RexImpTable {
+ 
+   public static final RexImpTable INSTANCE = new RexImpTable();
+ 
+-  public CallImplementor get(final SqlOperator operator) {
++  public CallImplementor get(final SqlOperator operator,
++      List<RelDataType> argTypes, JavaTypeFactory typeFactory) {
+     if (operator instanceof SqlUserDefinedFunction) {
+       org.apache.calcite.schema.Function udf =
+           ((SqlUserDefinedFunction) operator).getFunction();
+@@ -802,7 +804,7 @@ public class RexImpTable {
+         throw new IllegalStateException("User defined function " + operator
+             + " must implement ImplementableFunction");
+       }
+-      return ((ImplementableFunction) udf).getImplementor();
++      return ((ImplementableFunction) udf).getImplementor(argTypes, typeFactory);
+     }
+     return map.get(operator);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+index 1a63068e9..8a4d1ec4a 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexToLixTranslator.java
+@@ -66,6 +66,7 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.stream.Collectors;
+ 
+ import static org.apache.calcite.sql.fun.OracleSqlOperatorTable.TRANSLATE3;
+ import static org.apache.calcite.sql.fun.SqlStdOperatorTable.CHARACTER_LENGTH;
+@@ -713,8 +714,12 @@ public class RexToLixTranslator {
+   /** Translates a call to an operator or function. */
+   private Expression translateCall(RexCall call, RexImpTable.NullAs nullAs) {
+     final SqlOperator operator = call.getOperator();
++    List<RelDataType> argTypes
++        = call.getOperands().stream()
++        .map(RexNode::getType)
++        .collect(Collectors.toList());
+     CallImplementor implementor =
+-        RexImpTable.INSTANCE.get(operator);
++        RexImpTable.INSTANCE.get(operator, argTypes, typeFactory);
+     if (implementor == null) {
+       throw new RuntimeException("cannot translate call " + call);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/model/ModelHandler.java b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+index afd11f46e..b0d23c763 100644
+--- a/core/src/main/java/org/apache/calcite/model/ModelHandler.java
++++ b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+@@ -32,14 +32,18 @@ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.TableFactory;
+ import org.apache.calcite.schema.TableFunction;
+ import org.apache.calcite.schema.TableMacro;
++import org.apache.calcite.schema.UDFDescription;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+ import org.apache.calcite.schema.impl.AggregateFunctionImpl;
++import org.apache.calcite.schema.impl.JavaScalarFunction;
++import org.apache.calcite.schema.impl.JavaTableFunction;
+ import org.apache.calcite.schema.impl.MaterializedViewTable;
+ import org.apache.calcite.schema.impl.ScalarFunctionImpl;
+ import org.apache.calcite.schema.impl.TableFunctionImpl;
+ import org.apache.calcite.schema.impl.TableMacroImpl;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.sql.SqlDialectFactory;
++import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+@@ -130,6 +134,25 @@ public class ModelHandler {
+       throw new RuntimeException("UDF class '"
+           + className + "' not found");
+     }
++    UDFDescription udfDescription = clazz.getAnnotation(UDFDescription.class);
++    if (udfDescription != null) {
++      if (udfDescription.name() != null) {
++        functionName = udfDescription.name();
++      }
++      SqlFunctionCategory category = udfDescription.category();
++      if (category == SqlFunctionCategory.USER_DEFINED_FUNCTION) {
++        JavaScalarFunction scalarFunction = new JavaScalarFunction(clazz);
++        schema.add(functionName, scalarFunction);
++        return;
++      } else if (category == SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION) {
++        JavaTableFunction tableFunction = new JavaTableFunction(clazz);
++        schema.add(functionName, tableFunction);
++        return;
++      } else {
++        throw new UnsupportedOperationException("UnSupport " + category
++            + " in " + UDFDescription.class.getName());
++      }
++    }
+     final TableFunction tableFunction =
+         TableFunctionImpl.create(clazz, Util.first(methodName, "eval"));
+     if (tableFunction != null) {
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+index d2dcf5bc8..072d27afc 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteCatalogReader.java
+@@ -34,6 +34,8 @@ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.TableFunction;
+ import org.apache.calcite.schema.TableMacro;
+ import org.apache.calcite.schema.Wrapper;
++import org.apache.calcite.schema.impl.JavaScalarFunction;
++import org.apache.calcite.schema.impl.JavaTableFunction;
+ import org.apache.calcite.schema.impl.ScalarFunctionImpl;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlIdentifier;
+@@ -309,6 +311,16 @@ public class CalciteCatalogReader implements Prepare.CatalogReader {
+    * constructor. */
+   private static SqlOperator toOp(RelDataTypeFactory typeFactory,
+       SqlIdentifier name, final Function function) {
++    // this is a JavaScalarFunction, create a SqlUserDefinedFunction for it.
++    if (function instanceof JavaScalarFunction) {
++      return new SqlUserDefinedFunction(name,
++          (JavaScalarFunction) function);
++      // this is JavaTableFunction, create a SqlUserDefinedTableFunction for it.
++    } else if (function instanceof JavaTableFunction) {
++      return new SqlUserDefinedTableFunction(name,
++          (JavaTableFunction) function);
++    }
++    // for other user-defined function
+     List<RelDataType> argTypes = new ArrayList<>();
+     List<SqlTypeFamily> typeFamilies = new ArrayList<>();
+     for (FunctionParameter o : function.getParameters()) {
+diff --git a/core/src/main/java/org/apache/calcite/schema/ImplementableFunction.java b/core/src/main/java/org/apache/calcite/schema/ImplementableFunction.java
+index e138c3efc..d6b0392dc 100644
+--- a/core/src/main/java/org/apache/calcite/schema/ImplementableFunction.java
++++ b/core/src/main/java/org/apache/calcite/schema/ImplementableFunction.java
+@@ -17,6 +17,10 @@
+ package org.apache.calcite.schema;
+ 
+ import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.rel.type.RelDataType;
++
++import java.util.List;
+ 
+ /**
+  * Function that can be translated to java code.
+@@ -29,7 +33,7 @@ public interface ImplementableFunction extends Function {
+    * Returns implementor that translates the function to linq4j expression.
+    * @return implementor that translates the function to linq4j expression.
+    */
+-  CallImplementor getImplementor();
++  CallImplementor getImplementor(List<RelDataType> argTypes, JavaTypeFactory typeFactory);
+ }
+ 
+ // End ImplementableFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/TableFunction.java b/core/src/main/java/org/apache/calcite/schema/TableFunction.java
+index e5402bb8f..6a82f1191 100644
+--- a/core/src/main/java/org/apache/calcite/schema/TableFunction.java
++++ b/core/src/main/java/org/apache/calcite/schema/TableFunction.java
+@@ -40,7 +40,7 @@ public interface TableFunction extends Function {
+    * @return row type of the table
+    */
+   RelDataType getRowType(RelDataTypeFactory typeFactory,
+-      List<Object> arguments);
++      List<RelDataType> argTypes, List<Object> arguments);
+ 
+   /**
+    * Returns the row type of the table yielded by this function when
+diff --git a/core/src/main/java/org/apache/calcite/schema/UDFDescription.java b/core/src/main/java/org/apache/calcite/schema/UDFDescription.java
+new file mode 100644
+index 000000000..dda9ae80d
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/schema/UDFDescription.java
+@@ -0,0 +1,37 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.schema;
++
++import org.apache.calcite.sql.SqlFunctionCategory;
++
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++
++/**
++ * description for udf class
++ */
++@Retention(RetentionPolicy.RUNTIME)
++@Target({ElementType.TYPE})
++public @interface UDFDescription {
++    String name();
++    SqlFunctionCategory category()
++        default SqlFunctionCategory.USER_DEFINED_FUNCTION;
++}
++
++// End UDFDescription.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/JavaScalarFunction.java b/core/src/main/java/org/apache/calcite/schema/impl/JavaScalarFunction.java
+new file mode 100644
+index 000000000..1908dcaf6
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/schema/impl/JavaScalarFunction.java
+@@ -0,0 +1,60 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.schema.impl;
++
++import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.schema.Function;
++import org.apache.calcite.schema.FunctionParameter;
++import org.apache.calcite.schema.ImplementableFunction;
++import org.apache.calcite.sql.SqlUtil;
++
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * A JavaScalarFunction is a {@link org.apache.calcite.schema.ScalarFunction} that
++ * represent all the overload "eval" methods in a java function class.
++ */
++public class JavaScalarFunction implements ImplementableFunction, Function {
++  /** the function class **/
++  private Class<?> functionClass;
++
++  public JavaScalarFunction(Class<?> functionClass) {
++    this.functionClass = functionClass;
++  }
++
++  public List<FunctionParameter> getParameters() {
++    return new ArrayList<>();
++  }
++
++  public CallImplementor getImplementor(List<RelDataType> argTypes,
++      JavaTypeFactory typeFactory) {
++    Method method = SqlUtil.findBestMatchMethod(functionClass,
++        "eval", argTypes, typeFactory);
++    assert method != null;
++    return ScalarFunctionImpl.createImplementor(method);
++  }
++
++  public Class<?> getFunctionClass() {
++    return functionClass;
++  }
++}
++
++// End JavaScalarFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/JavaTableFunction.java b/core/src/main/java/org/apache/calcite/schema/impl/JavaTableFunction.java
+new file mode 100644
+index 000000000..57c2e7f09
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/schema/impl/JavaTableFunction.java
+@@ -0,0 +1,84 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.schema.impl;
++
++import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.schema.FunctionParameter;
++import org.apache.calcite.schema.ImplementableFunction;
++import org.apache.calcite.schema.Table;
++import org.apache.calcite.schema.TableFunction;
++import org.apache.calcite.sql.SqlUtil;
++
++import java.lang.reflect.Method;
++import java.lang.reflect.Type;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * A JavaTableFunction is a {@link TableFunction} that represent all the overload "eval" methods
++ * in a java function class.
++ */
++public class JavaTableFunction implements TableFunction, ImplementableFunction {
++  /** the function class **/
++  private Class<?> functionClass;
++
++  public JavaTableFunction(Class<?> functionClass) {
++    this.functionClass = functionClass;
++  }
++
++  public List<FunctionParameter> getParameters() {
++    return new ArrayList<>();
++  }
++
++  public RelDataType getRowType(RelDataTypeFactory typeFactory,
++      List<RelDataType> argTypes, List<Object> arguments) {
++    JavaTypeFactory javaTypeFactory = (JavaTypeFactory) typeFactory;
++    Method method = SqlUtil.findBestMatchMethod(functionClass, "eval",
++            argTypes, javaTypeFactory);
++    assert method != null;
++    Class<? extends Table> tableClass
++         = (Class<? extends Table>) method.getReturnType();
++    try {
++      Table table = tableClass.newInstance();
++      return table.getRowType(typeFactory);
++    } catch (InstantiationException | IllegalAccessException e) {
++      throw new RuntimeException("Fail to create instance for " + tableClass
++              + ": must have a default public constructor.");
++    }
++  }
++
++  public Type getElementType(List<Object> arguments) {
++    return Object[].class;
++  }
++
++  public CallImplementor getImplementor(List<RelDataType> argTypes,
++      JavaTypeFactory typeFactory) {
++    Method method = SqlUtil.findBestMatchMethod(functionClass, "eval",
++          argTypes, typeFactory);
++    assert method != null;
++    return TableFunctionImpl.createImplementor(method);
++  }
++
++  public Class<?> getFunctionClass() {
++    return functionClass;
++  }
++}
++
++// End JavaTableFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ScalarFunctionImpl.java b/core/src/main/java/org/apache/calcite/schema/impl/ScalarFunctionImpl.java
+index 2429e0c8a..660810dbb 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ScalarFunctionImpl.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ScalarFunctionImpl.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.adapter.enumerable.CallImplementor;
+ import org.apache.calcite.adapter.enumerable.NullPolicy;
+ import org.apache.calcite.adapter.enumerable.ReflectiveCallNotNullImplementor;
+ import org.apache.calcite.adapter.enumerable.RexImpTable;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.function.SemiStrict;
+ import org.apache.calcite.linq4j.function.Strict;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -32,6 +33,7 @@ import com.google.common.collect.ImmutableMultimap;
+ 
+ import java.lang.reflect.Method;
+ import java.lang.reflect.Modifier;
++import java.util.List;
+ 
+ import static org.apache.calcite.util.Static.RESOURCE;
+ 
+@@ -110,11 +112,11 @@ public class ScalarFunctionImpl extends ReflectiveFunctionBase
+     return typeFactory.createJavaType(method.getReturnType());
+   }
+ 
+-  public CallImplementor getImplementor() {
++  public CallImplementor getImplementor(List<RelDataType> argTypes, JavaTypeFactory typeFactory) {
+     return implementor;
+   }
+ 
+-  private static CallImplementor createImplementor(final Method method) {
++  public static CallImplementor createImplementor(final Method method) {
+     final NullPolicy nullPolicy = getNullPolicy(method);
+     return RexImpTable.createImplementor(
+         new ReflectiveCallNotNullImplementor(method), nullPolicy, false);
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/TableFunctionImpl.java b/core/src/main/java/org/apache/calcite/schema/impl/TableFunctionImpl.java
+index 7ee55ab82..d23c5e896 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/TableFunctionImpl.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/TableFunctionImpl.java
+@@ -22,6 +22,7 @@ import org.apache.calcite.adapter.enumerable.NullPolicy;
+ import org.apache.calcite.adapter.enumerable.ReflectiveCallNotNullImplementor;
+ import org.apache.calcite.adapter.enumerable.RexImpTable;
+ import org.apache.calcite.adapter.enumerable.RexToLixTranslator;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -93,7 +94,7 @@ public class TableFunctionImpl extends ReflectiveFunctionBase implements
+   }
+ 
+   public RelDataType getRowType(RelDataTypeFactory typeFactory,
+-      List<Object> arguments) {
++      List<RelDataType> argTypes, List<Object> arguments) {
+     return apply(arguments).getRowType(typeFactory);
+   }
+ 
+@@ -109,11 +110,11 @@ public class TableFunctionImpl extends ReflectiveFunctionBase implements
+         + table.getClass());
+   }
+ 
+-  public CallImplementor getImplementor() {
++  public CallImplementor getImplementor(List<RelDataType> argTypes, JavaTypeFactory typeFactory) {
+     return implementor;
+   }
+ 
+-  private static CallImplementor createImplementor(final Method method) {
++  public static CallImplementor createImplementor(final Method method) {
+     return RexImpTable.createImplementor(
+         new ReflectiveCallNotNullImplementor(method) {
+           public Expression implement(RexToLixTranslator translator,
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlFunction.java b/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
+index 266a37c48..df064d999 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlFunction.java
+@@ -16,8 +16,10 @@
+  */
+ package org.apache.calcite.sql;
+ 
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.function.Functions;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.type.SqlOperandCountRanges;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.type.SqlOperandTypeInference;
+ import org.apache.calcite.sql.type.SqlReturnTypeInference;
+@@ -25,8 +27,13 @@ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorScope;
+ import org.apache.calcite.util.Util;
+ 
++import org.apache.commons.lang3.StringUtils;
++
+ import com.google.common.collect.ImmutableList;
+ 
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.List;
+ import java.util.Objects;
+ import javax.annotation.Nonnull;
+@@ -296,6 +303,116 @@ public class SqlFunction extends SqlOperator {
+     }
+     return false;
+   }
++
++  /**
++   * Return a {@link SqlReturnTypeInference} to infer return type
++   * from all the overload methods in function class according to the argument types.
++   * @param functionClass Function Class
++   */
++  public static  SqlReturnTypeInference getReturnTypeInferenceForClass(Class<?> functionClass) {
++    return opBinding -> {
++      JavaTypeFactory typeFactory =
++          (JavaTypeFactory) opBinding.getTypeFactory();
++      Method method = SqlUtil.findBestMatchMethod(functionClass,
++          "eval", opBinding.collectOperandTypes(), typeFactory);
++      if (method == null) {
++        throw ((SqlCallBinding) opBinding).newValidationSignatureError();
++      }
++      return typeFactory.createType(method.getReturnType());
++    };
++  }
++
++  /**
++   * Return a {@link SqlOperandTypeInference} to infer operand types
++   * from all the overload methods in function class according to the argument types.
++   * @param functionClass Function Class
++   */
++  public static  SqlOperandTypeInference getOperandTypeInferenceForClass(Class<?> functionClass) {
++    return (callBinding, returnType, operandTypes) -> {
++      JavaTypeFactory typeFactory =
++          (JavaTypeFactory) callBinding.getTypeFactory();
++      Method method = SqlUtil.findBestMatchMethod(functionClass,
++          "eval", callBinding.collectOperandTypes(), typeFactory);
++      if (method == null) {
++        throw callBinding.newValidationSignatureError();
++      }
++      Class<?>[] paramJavaTypes = method.getParameterTypes();
++      for (int i = 0; i < operandTypes.length; i++) {
++        operandTypes[i] = typeFactory.createType(paramJavaTypes[i]);
++      }
++    };
++  }
++
++  /**
++   * Return a {@link SqlOperandTypeChecker} to check operand types
++   * from all the overload methods in function class according to the argument types.
++   * @param functionClass Function Class
++   */
++  public static SqlOperandTypeChecker getOperandTypeCheckerForClass(Class<?> functionClass) {
++    final List<Class[]> typesList = getAllEvalParamTypes(functionClass);
++
++    return new SqlOperandTypeChecker() {
++
++      public boolean checkOperandTypes(SqlCallBinding callBinding, boolean throwOnFailure) {
++        JavaTypeFactory typeFactory =
++            (JavaTypeFactory) callBinding.getTypeFactory();
++        Method method = SqlUtil.findBestMatchMethod(functionClass,
++            "eval", callBinding.collectOperandTypes(), typeFactory);
++        if (method == null && throwOnFailure) { // no matched method found
++          throw callBinding.newValidationSignatureError();
++        }
++        return true;
++      }
++
++      @Override public SqlOperandCountRange getOperandCountRange() {
++        int min = 255;
++        int max = -1;
++        for (Class[] ts : typesList) {
++          int paramLength = ts.length;
++          max = Math.max(paramLength, max);
++          min = Math.min(paramLength, min);
++        }
++        return SqlOperandCountRanges.between(min, max);
++      }
++
++      @Override public String getAllowedSignatures(SqlOperator op, String opName) {
++        List<String> allowedSignList = new ArrayList<>();
++        for (Class[] ts : typesList) {
++          StringBuilder builder = new StringBuilder();
++          builder.append(opName).append("(");
++          for (int i = 0; i < ts.length; i++) {
++            if (i > 0) {
++              builder.append(",");
++            }
++            builder.append(ts[i].getSimpleName());
++          }
++          builder.append(")");
++          allowedSignList.add(builder.toString());
++        }
++        Collections.sort(allowedSignList);
++        return StringUtils.join(allowedSignList, " ");
++      }
++
++      @Override public Consistency getConsistency() {
++        return Consistency.NONE;
++      }
++
++      @Override public boolean isOptional(int i) {
++        return false;
++      }
++    };
++  }
++
++  private static List<Class[]> getAllEvalParamTypes(Class<?> functionClass) {
++    Method[] methods = functionClass.getMethods();
++    List<Class[]> types = new ArrayList<>();
++    for (Method method : methods) {
++      if ("eval".equals(method.getName())) {
++        types.add(method.getParameterTypes());
++      }
++    }
++    return types;
++  }
+ }
+ 
+ // End SqlFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+index 9314d3572..ee11c1214 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUtil.java
+@@ -16,7 +16,9 @@
+  */
+ package org.apache.calcite.sql;
+ 
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.avatica.util.ByteString;
++import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
+ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.linq4j.function.Functions;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -45,6 +47,7 @@ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Iterators;
+ import com.google.common.collect.Lists;
+ 
++import java.lang.reflect.Method;
+ import java.nio.charset.Charset;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.charset.UnsupportedCharsetException;
+@@ -1014,6 +1017,78 @@ public abstract class SqlUtil {
+       return check(type);
+     }
+   }
++
++  /**
++   * Find the best matched method in the functionClass
++   * @param functionClass Function Class
++   * @param name          Method Name
++   * @param argTypes      The  argument types
++   * @param typeFactory   Java TypeFactory
++   * @return null if the argTypes is not match with the methods in functionClass
++   */
++  public static Method findBestMatchMethod(Class<?> functionClass, String name,
++       List<RelDataType> argTypes, JavaTypeFactory typeFactory) {
++    Method[] methods = functionClass.getMethods();
++    List<Method> matchMethods = new ArrayList<>();
++    // find the methods that can match the name and argTypes
++    for (Method method : methods) {
++      if (!method.getName().equals(name)) {
++        continue;
++      }
++      List<RelDataType> paramTypes = new ArrayList<>();
++      for (Class<?> paramClass : method.getParameterTypes()) {
++        paramTypes.add(JavaTypeFactoryImpl.toSql
++            (typeFactory, typeFactory
++                .createType(paramClass)));
++      }
++      // check the operand count
++      if (paramTypes.size() != argTypes.size()) {
++        continue;
++      }
++      int i;
++      for (i = 0; i < argTypes.size(); i++) {
++        if (!SqlTypeUtil.canCastFrom(paramTypes.get(i),
++            argTypes.get(i), false)) {
++          break;
++        }
++      }
++      if (i != argTypes.size()) { // not all arg type can cast to param type
++        continue;
++      }
++      matchMethods.add(method);
++    }
++    // find the best match method
++    for (int i = 0; i < argTypes.size(); i++) {
++      RelDataType argType = argTypes.get(i);
++      RelDataTypePrecedenceList precedenceList = argType.getPrecedenceList();
++
++      RelDataType bestMatchType = null;
++      for (Method method : matchMethods) {
++        RelDataType paramType =
++            typeFactory.createType(method.getParameterTypes()[i]);
++        if (bestMatchType == null
++            || precedenceList.compareTypePrecedence(bestMatchType,
++            paramType) < 0) {
++          bestMatchType = paramType;
++        }
++      }
++      if (bestMatchType != null) {
++        final int index = i;
++        final RelDataType bestType = bestMatchType;
++        matchMethods = matchMethods.stream().filter(method -> {
++          RelDataType paramType =
++              typeFactory.createType(method.getParameterTypes()[index]);
++          return precedenceList.compareTypePrecedence(paramType, bestType) >= 0;
++        }).collect(Collectors.toList());
++      }
++    }
++    // no match found for the argTypes
++    if (matchMethods.size() == 0) {
++      return null;
++    }
++    assert matchMethods.size() == 1;
++    return matchMethods.get(0);
++  }
+ }
+ 
+ // End SqlUtil.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction.java
+index 155228d86..b0a274c83 100644
+--- a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.DataContext;
+ import org.apache.calcite.adapter.enumerable.CallImplementor;
+ import org.apache.calcite.adapter.enumerable.NullPolicy;
+ import org.apache.calcite.adapter.enumerable.RexImpTable;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.Enumerable;
+ import org.apache.calcite.linq4j.Linq4j;
+ import org.apache.calcite.linq4j.tree.Expression;
+@@ -71,12 +72,13 @@ public class SqlAdvisorGetHintsFunction
+           .add(int.class, "pos")
+           .build();
+ 
+-  public CallImplementor getImplementor() {
++  public CallImplementor getImplementor(List<RelDataType> argTypes,
++      JavaTypeFactory typeFactory) {
+     return IMPLEMENTOR;
+   }
+ 
+   public RelDataType getRowType(RelDataTypeFactory typeFactory,
+-      List<Object> arguments) {
++      List<RelDataType> argTypes, List<Object> arguments) {
+     return typeFactory.createJavaType(SqlAdvisorHint.class);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java
+index acc20599a..978d4be7e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java
++++ b/core/src/main/java/org/apache/calcite/sql/advise/SqlAdvisorGetHintsFunction2.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.DataContext;
+ import org.apache.calcite.adapter.enumerable.CallImplementor;
+ import org.apache.calcite.adapter.enumerable.NullPolicy;
+ import org.apache.calcite.adapter.enumerable.RexImpTable;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.Enumerable;
+ import org.apache.calcite.linq4j.Linq4j;
+ import org.apache.calcite.linq4j.tree.Expression;
+@@ -73,12 +74,12 @@ public class SqlAdvisorGetHintsFunction2
+           .add(int.class, "pos")
+           .build();
+ 
+-  public CallImplementor getImplementor() {
++  public CallImplementor getImplementor(List<RelDataType> argTypes, JavaTypeFactory typeFactory) {
+     return IMPLEMENTOR;
+   }
+ 
+   public RelDataType getRowType(RelDataTypeFactory typeFactory,
+-      List<Object> arguments) {
++      List<RelDataType> argTypes, List<Object> arguments) {
+     return typeFactory.createJavaType(SqlAdvisorHint2.class);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/ProcedureNamespace.java b/core/src/main/java/org/apache/calcite/sql/validate/ProcedureNamespace.java
+index 1b226a77a..fc8a78a77 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/ProcedureNamespace.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/ProcedureNamespace.java
+@@ -59,7 +59,8 @@ public class ProcedureNamespace extends AbstractNamespace {
+           : "User-defined table function should have CURSOR type, not " + type;
+       final SqlUserDefinedTableFunction udf =
+           (SqlUserDefinedTableFunction) operator;
+-      return udf.getRowType(validator.typeFactory, callBinding.operands());
++      return udf.getRowType(validator.typeFactory,
++          callBinding.collectOperandTypes(), callBinding.operands());
+     } else if (operator instanceof SqlUserDefinedTableMacro) {
+       assert type.getSqlTypeName() == SqlTypeName.CURSOR
+           : "User-defined table macro should have CURSOR type, not " + type;
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
+index 0c2c79624..d6472697a 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedFunction.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.sql.validate;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.schema.Function;
+ import org.apache.calcite.schema.FunctionParameter;
++import org.apache.calcite.schema.impl.JavaScalarFunction;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlIdentifier;
+@@ -66,6 +67,21 @@ public class SqlUserDefinedFunction extends SqlFunction {
+     this.function = function;
+   }
+ 
++  /**
++   * Constructor used to define a scalar function that contains
++   * all the overload "eval" methods in a function class.
++   * @param opName   Function name
++   * @param function JavaScalarFunction
++   */
++  public SqlUserDefinedFunction(SqlIdentifier opName,
++       JavaScalarFunction function) {
++    this(opName,
++        getReturnTypeInferenceForClass(function.getFunctionClass()),
++        getOperandTypeInferenceForClass(function.getFunctionClass()),
++        getOperandTypeCheckerForClass(function.getFunctionClass()),
++        null, function);
++  }
++
+   /**
+    * Returns function that implements given operator call.
+    * @return function that implements given operator call
+@@ -78,6 +94,7 @@ public class SqlUserDefinedFunction extends SqlFunction {
+     return Lists.transform(function.getParameters(),
+         FunctionParameter::getName);
+   }
++
+ }
+ 
+ // End SqlUserDefinedFunction.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
+index d7e22f203..019720f97 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlUserDefinedTableFunction.java
+@@ -19,9 +19,11 @@ package org.apache.calcite.sql.validate;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.schema.TableFunction;
++import org.apache.calcite.schema.impl.JavaTableFunction;
+ import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.type.ReturnTypes;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+ import org.apache.calcite.sql.type.SqlOperandTypeInference;
+ import org.apache.calcite.sql.type.SqlReturnTypeInference;
+@@ -46,6 +48,20 @@ public class SqlUserDefinedTableFunction extends SqlUserDefinedFunction {
+         paramTypes, function, SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION);
+   }
+ 
++  /**
++   * Constructor used to define a table function that contains
++   * all the overload "eval" methods in a function class.
++   * @param opName   Function name
++   * @param function JavaTableFunction
++   */
++  public SqlUserDefinedTableFunction(SqlIdentifier opName, JavaTableFunction function) {
++    this(opName,
++        ReturnTypes.CURSOR,
++        getOperandTypeInferenceForClass(function.getFunctionClass()),
++        getOperandTypeCheckerForClass(function.getFunctionClass()),
++        null, function);
++  }
++
+   /**
+    * Returns function that implements given operator call.
+    * @return function that implements given operator call
+@@ -60,16 +76,17 @@ public class SqlUserDefinedTableFunction extends SqlUserDefinedFunction {
+    * non-literal are replaced with default values (null, 0, false, etc).
+    *
+    * @param typeFactory Type factory
++   * @param argTypes    type of arguments
+    * @param operandList arguments of a function call (only literal arguments
+    *                    are passed, nulls for non-literal ones)
+    * @return row type of the table
+    */
+   public RelDataType getRowType(RelDataTypeFactory typeFactory,
+-      List<SqlNode> operandList) {
++      List<RelDataType> argTypes, List<SqlNode> operandList) {
+     List<Object> arguments =
+         SqlUserDefinedTableMacro.convertArguments(typeFactory, operandList,
+           function, getNameAsId(), false);
+-    return getFunction().getRowType(typeFactory, arguments);
++    return getFunction().getRowType(typeFactory, argTypes, arguments);
+   }
+ 
+   /**
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index b12bbca98..49a063cf4 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -23,29 +23,37 @@ import org.apache.calcite.config.Lex;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.runtime.CalciteContextException;
++import org.apache.calcite.schema.impl.JavaScalarFunction;
++import org.apache.calcite.schema.impl.JavaTableFunction;
+ import org.apache.calcite.sql.SqlCollation;
++import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperator;
+ import org.apache.calcite.sql.SqlSpecialOperator;
+ import org.apache.calcite.sql.fun.OracleSqlOperatorTable;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParser;
++import org.apache.calcite.sql.parser.SqlParserPos;
+ import org.apache.calcite.sql.test.SqlTester;
+ import org.apache.calcite.sql.type.ArraySqlType;
+ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.sql.util.ChainedSqlOperatorTable;
++import org.apache.calcite.sql.util.ListSqlOperatorTable;
+ import org.apache.calcite.sql.validate.SqlAbstractConformance;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.sql.validate.SqlDelegatingConformance;
+ import org.apache.calcite.sql.validate.SqlMonotonicity;
++import org.apache.calcite.sql.validate.SqlUserDefinedFunction;
++import org.apache.calcite.sql.validate.SqlUserDefinedTableFunction;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.test.catalog.CountingFactory;
+ import org.apache.calcite.util.Bug;
+ import org.apache.calcite.util.ImmutableBitSet;
++import org.apache.calcite.util.Smalls;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Ordering;
+@@ -11026,6 +11034,44 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     }
+   }
+ 
++  @Test public void testOverloadUdf() throws Exception {
++    JavaScalarFunction udfFunction =
++        new JavaScalarFunction(Smalls.MyUdfFunction.class);
++    SqlUserDefinedFunction udf =
++        new SqlUserDefinedFunction(
++            new SqlIdentifier("MY_UDF", SqlParserPos.ZERO), udfFunction);
++    JavaTableFunction tableFunction =
++        new JavaTableFunction(Smalls.MyUdtfFunction.class);
++    SqlUserDefinedTableFunction  udtf =
++        new SqlUserDefinedTableFunction(
++            new SqlIdentifier("MY_UDTF", SqlParserPos.ZERO), tableFunction);
++
++    ListSqlOperatorTable listOp = new ListSqlOperatorTable();
++    listOp.add(udf);
++    listOp.add(udtf);
++    tester = tester.withOperatorTable(ChainedSqlOperatorTable.of
++        (listOp,
++            SqlStdOperatorTable.instance()));
++
++    sql("select my_udf('a') from emp").ok();
++    sql("select my_udf(1,2) from emp").ok();
++    sql("select ^my_udf(1,2,3)^")
++        .fails("Cannot apply 'MY_UDF' to arguments of type"
++           + " 'MY_UDF\\(<INTEGER>, <INTEGER>, <INTEGER>\\)'\\."
++           + " Supported form\\(s\\): MY_UDF\\(Long,int\\) MY_UDF\\(String\\)"
++           + " MY_UDF\\(String,String\\) MY_UDF\\(String,int\\) MY_UDF\\(int,int\\).*");
++
++    sql("select * from (select 1 as f0) s,"
++        + " lateral table(my_udtf('a')) as t(n)").ok();
++    sql("select * from (select 1 as f0) s,"
++        + " lateral table(my_udtf(1)) as t(n)").ok();
++    sql("select * from (select 1 as f0) s,"
++        + " lateral table(^my_udtf(1, 2, 3)^) as t(n)")
++        .fails("Cannot apply 'MY_UDTF' to arguments of type "
++          +  "'MY_UDTF\\(<INTEGER>, <INTEGER>, <INTEGER>\\)'\\. "
++          +  "Supported form\\(s\\): MY_UDTF\\(String\\) "
++          +  "MY_UDTF\\(int\\) MY_UDTF\\(long\\).*");
++  }
+ }
+ 
+ // End SqlValidatorTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+index 98cc725ed..9532a1ec3 100644
+--- a/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
++++ b/core/src/test/java/org/apache/calcite/test/TableFunctionTest.java
+@@ -76,7 +76,10 @@ public class TableFunctionTest {
+         + "           name: 'fibonacci2',\n"
+         + "           className: '" + c + "',\n"
+         + "           methodName: '" + m3 + "'\n"
+-        + "         }\n"
++        + "         }, {\n"
++        + "            className: '"
++        + Smalls.MyUdtfFunction.class.getName()
++        + "'}\n"
+         + "       ]\n"
+         + "     }\n"
+         + "   ]\n"
+@@ -472,6 +475,23 @@ public class TableFunctionTest {
+       assertThat(CalciteAssert.toString(resultSet), equalTo(expected));
+     }
+   }
++
++  @Test public void testOverloadTableFunction() throws SQLException {
++    final String sql1 = "select * from (select 1 as f0),"
++        + " lateral table(\"s\".my_udtf('a')) as t(n)";
++    with().query(sql1)
++        .returnsUnordered("F0=1; N=eval(String: a)");
++
++    final String sql2 = "select * from (select 1 as f0),"
++        + " lateral table(\"s\".my_udtf(cast(1 as bigint))) as t(n)";
++    with().query(sql2)
++        .returnsUnordered("F0=1; N=eval(long:1)");
++
++    final String sql3 = "select * from (select 1 as f0),"
++        + " lateral table(\"s\".my_udtf(cast(1 as int))) as t(n)";
++    with().query(sql3)
++        .returnsUnordered("F0=1; N=eval(int:1)");
++  }
+ }
+ 
+ // End TableFunctionTest.java
+diff --git a/core/src/test/java/org/apache/calcite/test/UdfTest.java b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+index 4eac690c6..4525dc940 100644
+--- a/core/src/test/java/org/apache/calcite/test/UdfTest.java
++++ b/core/src/test/java/org/apache/calcite/test/UdfTest.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.test;
+ 
+ import org.apache.calcite.adapter.enumerable.CallImplementor;
++import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.adapter.java.ReflectiveSchema;
+ import org.apache.calcite.jdbc.CalciteConnection;
+ import org.apache.calcite.linq4j.Ord;
+@@ -168,7 +169,11 @@ public class UdfTest {
+         + Smalls.AllTypesFunction.class.getName()
+         + "',\n"
+         + "           methodName: '*'\n"
+-        + "         }\n"
++        + "         },\n"
++        + "         {\n"
++        + "           className: '"
++        + Smalls.MyUdfFunction.class.getName()
++        + "'}\n"
+         + "       ]\n"
+         + "     }\n"
+         + "   ]\n"
+@@ -219,6 +224,21 @@ public class UdfTest {
+     withUdf().query(sql).returns(expected);
+   }
+ 
++  @Test public void testOverloadFunction() throws Exception {
++    final String sql = "select "
++        + "\"adhoc\".my_udf('a'),"
++        + "\"adhoc\".my_udf('a', 'b'),"
++        + "\"adhoc\".my_udf('a', cast('1' as integer)),"
++        + " \"adhoc\".my_udf(cast('1' as bigint), cast('2' as integer)),"
++        + "\"adhoc\".my_udf(cast('1' as integer), cast('2' as integer))";
++    withUdf().query(sql).returns(""
++        + "EXPR$0=eval(String:a); "
++        + "EXPR$1=eval(String:a, String:b); "
++        + "EXPR$2=eval(String:a, int:1); "
++        + "EXPR$3=eval(Long:1, int:2); "
++        + "EXPR$4=eval(int:1,int:2)\n");
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-937">[CALCITE-937]
+    * User-defined function within view</a>. */
+@@ -995,7 +1015,8 @@ public class UdfTest {
+ 
+     protected abstract List<RelProtoDataType> getParams();
+ 
+-    @Override public CallImplementor getImplementor() {
++    @Override public CallImplementor getImplementor(List<RelDataType> argTypes,
++                  JavaTypeFactory typeFactory) {
+       return (translator, call, nullAs) -> {
+         Method lookupMethod =
+             Types.lookupMethod(Smalls.AllTypesFunction.class,
+diff --git a/core/src/test/java/org/apache/calcite/util/Smalls.java b/core/src/test/java/org/apache/calcite/util/Smalls.java
+index 4825f7591..f6f1ada55 100644
+--- a/core/src/test/java/org/apache/calcite/util/Smalls.java
++++ b/core/src/test/java/org/apache/calcite/util/Smalls.java
+@@ -41,9 +41,11 @@ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.Statistic;
+ import org.apache.calcite.schema.Statistics;
+ import org.apache.calcite.schema.TranslatableTable;
++import org.apache.calcite.schema.UDFDescription;
+ import org.apache.calcite.schema.impl.AbstractTable;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlFunctionCategory;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.dialect.CalciteSqlDialect;
+ import org.apache.calcite.sql.type.SqlTypeName;
+@@ -889,6 +891,119 @@ public class Smalls {
+     };
+   }
+ 
++  /**
++   * Udf function with overload methods
++   */
++  @UDFDescription(name = "MY_UDF", category = SqlFunctionCategory.USER_DEFINED_FUNCTION)
++  public static class MyUdfFunction {
++    public static String eval(String a) {
++      return "eval(String:" + a + ")";
++    }
++
++    public static String eval(String a, String b) {
++      return "eval(String:" + a + ", String:" + b + ")";
++    }
++
++    public static String eval(String a, int c) {
++      return "eval(String:" + a + ", int:" + c + ")";
++    }
++
++    public static String eval(Long a, int b) {
++      return "eval(Long:" + a + ", int:" + b + ")";
++    }
++
++    public static String eval(int a, int b) {
++      return "eval(int:" + a + ",int:" + b + ")";
++    }
++  }
++
++  /**
++   * User-defined table function with overload methods
++   */
++  @UDFDescription(name = "MY_UDTF", category = SqlFunctionCategory.USER_DEFINED_TABLE_FUNCTION)
++  public static class MyUdtfFunction {
++
++    public static MyScannableTable eval(String a) {
++      return new MyScannableTable("eval(String: " + a + ")");
++    }
++
++    public static MyScannableTable eval(long a) {
++      return new MyScannableTable("eval(long:" + a + ")");
++    }
++
++    public static MyScannableTable eval(int a) {
++      return new MyScannableTable("eval(int:" + a + ")");
++    }
++  }
++
++  /**
++   * ScannableTable for {@link MyUdtfFunction}
++   */
++  public static class MyScannableTable implements ScannableTable {
++
++    private String msg;
++
++    public MyScannableTable(String msg) {
++      this.msg = msg;
++    }
++
++    public MyScannableTable() {
++      this("default");
++    }
++
++    public Enumerable<Object[]> scan(DataContext root) {
++      return new AbstractEnumerable<Object[]>() {
++        private long pos = 1;
++        public Enumerator<Object[]> enumerator() {
++
++          return new Enumerator<Object[]>() {
++            public Object[] current() {
++              return new Object[] {msg};
++            }
++
++            public boolean moveNext() {
++              if (pos > 0) {
++                pos--;
++                return true;
++              }
++              return false;
++            }
++
++            public void reset() {
++              pos = 1;
++            }
++
++            public void close() {
++
++            }
++          };
++        }
++      };
++    }
++
++    public RelDataType getRowType(RelDataTypeFactory typeFactory) {
++      return typeFactory.builder()
++          .add("N", SqlTypeName.VARCHAR).build();
++    }
++
++    public Statistic getStatistic() {
++      return Statistics.UNKNOWN;
++    }
++
++    public Schema.TableType getJdbcTableType() {
++      return Schema.TableType.TABLE;
++    }
++
++    public boolean isRolledUp(String column) {
++      return false;
++    }
++
++    public boolean rolledUpColumnValidInsideAgg(String column, SqlCall call,
++        SqlNode parent, CalciteConnectionConfig config) {
++      return false;
++    }
++  }
++
+   /** Table with a lot of columns. */
+   @SuppressWarnings("unused")
+   public static class WideProductSale {

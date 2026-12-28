@@ -1,0 +1,3118 @@
+diff --git a/core/src/main/codegen/default_config.fmpp b/core/src/main/codegen/default_config.fmpp
+index dd902ddf0..5bec3a598 100644
+--- a/core/src/main/codegen/default_config.fmpp
++++ b/core/src/main/codegen/default_config.fmpp
+@@ -66,6 +66,7 @@ parser: {
+     "COLLATION_CATALOG"
+     "COLLATION_NAME"
+     "COLLATION_SCHEMA"
++    "COLUMNS"
+     "COLUMN_NAME"
+     "COMMAND_FUNCTION"
+     "COMMAND_FUNCTION_CODE"
+@@ -184,6 +185,7 @@ parser: {
+     "NAME"
+     "NAMES"
+     "NANOSECOND"
++    "NESTED"
+     "NESTING"
+     "NORMALIZED"
+     "NULLABLE"
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index b2466095c..cd1d4758e 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -72,6 +72,8 @@ import org.apache.calcite.sql.SqlJsonExistsErrorBehavior;
+ import org.apache.calcite.sql.SqlJsonEmptyOrError;
+ import org.apache.calcite.sql.SqlJsonQueryEmptyOrErrorBehavior;
+ import org.apache.calcite.sql.SqlJsonQueryWrapperBehavior;
++import org.apache.calcite.sql.SqlJsonTable;
++import org.apache.calcite.sql.SqlJsonTableColumn;
+ import org.apache.calcite.sql.SqlJsonValueEmptyOrErrorBehavior;
+ import org.apache.calcite.sql.SqlJsonValueReturning;
+ import org.apache.calcite.sql.SqlKind;
+@@ -2685,6 +2687,9 @@ SqlNode TableRef3(ExprContext exprContext, boolean lateral) :
+         {
+             tableRef = unnestOp.createCall(s.end(this), (List<SqlNode>) args);
+         }
++    |
++        LOOKAHEAD(2)
++        tableRef = JsonTable()
+     |
+         [ <LATERAL> { lateral = true; } ]
+         tableRef = TableFunctionCall()
+@@ -2886,6 +2891,137 @@ SqlNode ImplicitTableFunctionCallArgs(SqlIdentifier name) :
+     }
+ }
+ 
++/**
++ * Parses a JSON_TABLE table reference:
++ *
++ * <blockquote><pre>
++ * JSON_TABLE(jsonValue, 'rowPath' COLUMNS (column, ...))
++ * </pre></blockquote>
++ *
++ * <p>The alias is not parsed here; as for any other table reference, it is
++ * parsed by the caller.
++ *
++ * <p>Differences from the common syntax of JSON_VALUE, JSON_QUERY and
++ * JSON_EXISTS (see {@link #JsonApiCommonSyntax()}): the path must be a
++ * string literal, and the PASSING clause is rejected rather than being
++ * parsed and ignored, because ignoring it would change the meaning of a
++ * query that is converted back to SQL.
++ *
++ * <p>The PLAN clause (features T824 and T838 of the SQL standard) and the
++ * table-level ON ERROR clause are not supported.
++ */
++SqlNode JsonTable() :
++{
++    final Span s;
++    final SqlNode jsonValue;
++    final SqlNode rowPath;
++    final SqlNodeList columns;
++}
++{
++    <JSON_TABLE> { s = span(); } <LPAREN>
++    jsonValue = Expression(ExprContext.ACCEPT_NON_QUERY)
++    <COMMA>
++    rowPath = JsonPathSpec()
++    columns = JsonTableColumns()
++    [
++        <PLAN> {
++            throw SqlUtil.newContextException(getPos(),
++                RESOURCE.jsonTablePlanNotSupported());
++        }
++    ]
++    <RPAREN> {
++        return new SqlJsonTable(s.end(this), jsonValue, rowPath, columns);
++    }
++}
++
++/** Parses the COLUMNS clause of a JSON_TABLE or a NESTED PATH:
++ * {@code COLUMNS (column, ...)}. */
++SqlNodeList JsonTableColumns() :
++{
++    final Span s;
++    final List<SqlNode> columns = new ArrayList<SqlNode>();
++    SqlNode column;
++}
++{
++    <COLUMNS> { s = span(); } <LPAREN>
++    column = JsonTableColumn() { columns.add(column); }
++    (
++        <COMMA> column = JsonTableColumn() { columns.add(column); }
++    )*
++    <RPAREN> {
++        return new SqlNodeList(columns, s.end(this));
++    }
++}
++
++/** Parses a column definition of a JSON_TABLE:
++ *
++ * <blockquote><pre>
++ * name FOR ORDINALITY
++ * name type [ PATH 'path' ] [ behavior ON EMPTY ] [ behavior ON ERROR ]
++ * name type EXISTS [ PATH 'path' ] [ existsBehavior ON ERROR ]
++ * NESTED [ PATH ] 'path' COLUMNS (column, ...)
++ * </pre></blockquote>
++ *
++ * <p>NESTED is a non-reserved keyword, so a column may be called "nested";
++ * the lookahead distinguishes "NESTED PATH 'p' ..." and "NESTED 'p' ..."
++ * from "nested INTEGER ...".
++ */
++SqlNode JsonTableColumn() :
++{
++    Span s;
++    final SqlIdentifier name;
++    final SqlDataTypeSpec dataType;
++    SqlNode path = null;
++    final List<SqlNode> behaviors = new ArrayList<SqlNode>();
++    List<SqlNode> behavior;
++    SqlJsonExistsErrorBehavior existsBehavior;
++    final SqlNodeList nestedColumns;
++}
++{
++    (
++        LOOKAHEAD(<NESTED> ( <PATH> | JsonPathSpec() ))
++        <NESTED> { s = span(); }
++        [ <PATH> ]
++        path = JsonPathSpec()
++        nestedColumns = JsonTableColumns() {
++            return SqlJsonTableColumn.nested(s.end(this), path, nestedColumns);
++        }
++    |
++        name = SimpleIdentifier() { s = span(); }
++        (
++            <FOR> <ORDINALITY> {
++                return SqlJsonTableColumn.ordinality(s.end(this), name);
++            }
++        |
++            dataType = DataType()
++            (
++                <EXISTS>
++                [ <PATH> path = JsonPathSpec() ]
++                [
++                    existsBehavior = JsonExistsErrorBehavior()
++                    <ON> <ERROR> {
++                        behaviors.add(existsBehavior.symbol(getPos()));
++                        behaviors.add(SqlJsonEmptyOrError.ERROR.symbol(getPos()));
++                    }
++                ] {
++                    return SqlJsonTableColumn.exists(s.end(this), name, dataType,
++                        path, new SqlNodeList(behaviors, s.end(this)));
++                }
++            |
++                [ <PATH> path = JsonPathSpec() ]
++                (
++                    behavior = JsonValueEmptyOrErrorBehavior() {
++                        behaviors.addAll(behavior);
++                    }
++                )* {
++                    return SqlJsonTableColumn.regular(s.end(this), name, dataType,
++                        path, new SqlNodeList(behaviors, s.end(this)));
++                }
++            )
++        )
++    )
++}
++
+ SqlNode TableFunctionCall() :
+ {
+     final Span s;
+@@ -9060,6 +9196,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < COLLATION_SCHEMA: "COLLATION_SCHEMA" >
+ |   < COLLECT: "COLLECT" >
+ |   < COLUMN: "COLUMN" >
++|   < COLUMNS: "COLUMNS" >
+ |   < COLUMN_NAME: "COLUMN_NAME" >
+ |   < COMMAND_FUNCTION: "COMMAND_FUNCTION" >
+ |   < COMMAND_FUNCTION_CODE: "COMMAND_FUNCTION_CODE" >
+@@ -9268,6 +9405,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < JSON_QUERY: "JSON_QUERY" >
+ |   < JSON_SCOPE: "JSON_SCOPE" >
+ |   < JSON_VALUE: "JSON_VALUE" >
++|   < JSON_TABLE: "JSON_TABLE" >
+ |   < K: "K" >
+ |   < KEY: "KEY" >
+ |   < KEY_MEMBER: "KEY_MEMBER" >
+@@ -9335,6 +9473,7 @@ SqlPostfixOperator PostfixRowOperator() :
+ |   < NATURAL: "NATURAL" >
+ |   < NCHAR: "NCHAR" >
+ |   < NCLOB: "NCLOB" >
++|   < NESTED: "NESTED" >
+ |   < NESTING: "NESTING" >
+ |   < NEW: "NEW" >
+ |   < NEXT: "NEXT" >
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index cc51ed99a..d8b0717eb 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -131,6 +131,7 @@ import static org.apache.calcite.linq4j.tree.ExpressionType.Subtract;
+ import static org.apache.calcite.linq4j.tree.ExpressionType.SubtractChecked;
+ import static org.apache.calcite.linq4j.tree.ExpressionType.UnaryPlus;
+ import static org.apache.calcite.sql.fun.SqlInternalOperators.CYCLE_PATH_CONTAINS;
++import static org.apache.calcite.sql.fun.SqlInternalOperators.JSON_TABLE_ROWS;
+ import static org.apache.calcite.sql.fun.SqlInternalOperators.LITERAL_AGG;
+ import static org.apache.calcite.sql.fun.SqlInternalOperators.RECURSIVE_PATH_APPEND;
+ import static org.apache.calcite.sql.fun.SqlInternalOperators.THROW_UNLESS;
+@@ -1224,6 +1225,7 @@ public class RexImpTable implements RexImplementorTable {
+           BuiltInMethod.JSON_VALUE_EXPRESSION.method, NullPolicy.STRICT);
+       defineReflective(JSON_EXISTS, BuiltInMethod.JSON_EXISTS2.method,
+           BuiltInMethod.JSON_EXISTS3.method);
++      defineReflective(JSON_TABLE_ROWS, BuiltInMethod.JSON_TABLE_ROWS.method);
+       define(JSON_VALUE,
+           new JsonValueImplementor(BuiltInMethod.JSON_VALUE.method));
+       define(JSON_QUERY, new JsonQueryImplementor(BuiltInMethod.JSON_QUERY.method));
+diff --git a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+index 70c4273b6..2152ee9f6 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
++++ b/core/src/main/java/org/apache/calcite/runtime/CalciteResource.java
+@@ -45,6 +45,9 @@ public interface CalciteResource {
+   @BaseMessage("''OFFSET start LIMIT count'' is not allowed under the current SQL conformance level")
+   ExInst<CalciteException> offsetLimitNotAllowed();
+ 
++  @BaseMessage("The PLAN clause of JSON_TABLE is not supported")
++  ExInst<CalciteException> jsonTablePlanNotSupported();
++
+   @BaseMessage("APPLY operator is not allowed under the current SQL conformance level")
+   ExInst<CalciteException> applyNotAllowed();
+ 
+@@ -390,6 +393,21 @@ public interface CalciteResource {
+   @BaseMessage("UNNEST is only supported with INNER, LEFT, CROSS, or COMMA join, not ''{0}''")
+   ExInst<SqlValidatorException> unnestInvalidJoinType(String a0);
+ 
++  @BaseMessage("JSON_TABLE is only supported with INNER, LEFT, CROSS, or COMMA join, not ''{0}''")
++  ExInst<SqlValidatorException> jsonTableInvalidJoinType(String a0);
++
++  @BaseMessage("The first argument of JSON_TABLE must be a character string, not ''{0}''")
++  ExInst<SqlValidatorException> jsonTableInvalidJsonValueType(String a0);
++
++  @BaseMessage("JSON_TABLE column ''{0}'' has more than one {1} clause")
++  ExInst<SqlValidatorException> jsonTableDuplicateBehavior(String a0, String a1);
++
++  @BaseMessage("JSON_TABLE with more than one NESTED PATH clause at the same level is not supported")
++  ExInst<SqlValidatorException> jsonTableSiblingNestedNotSupported();
++
++  @BaseMessage("JSON_TABLE does not support an EXISTS column ''{0}'' of type ''{1}''")
++  ExInst<SqlValidatorException> jsonTableExistsTypeNotSupported(String a0, String a1);
++
+   @BaseMessage("Cannot specify NATURAL keyword with ON or USING clause")
+   ExInst<SqlValidatorException> naturalDisallowsOnOrUsing();
+ 
+diff --git a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+index 5393ff7b2..e1d383d5b 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/JsonFunctions.java
+@@ -193,6 +193,60 @@ public class JsonFunctions {
+       return jsonApiCommonSyntax(cache.getUnchecked(input), pathSpec);
+     }
+ 
++    /** Implements the row pattern of {@code JSON_TABLE}: returns the items
++     * that a path matches in a JSON document, each as a string that contains
++     * JSON, so that the columns of the {@code JSON_TABLE} can be evaluated
++     * against each.
++     *
++     * <p>If the path is definite, such as {@code $.a.b}, it matches at most
++     * one item, which is the value it identifies (and if that value is an
++     * array, the array is one item). If the path is not definite, such as
++     * {@code $.a[*]}, there is an item for each match.
++     *
++     * <p>The result is empty if the document is not valid JSON, if the path
++     * does not match, or if evaluating the path fails. */
++    public List<String> jsonTableRows(String input, String pathSpec) {
++      final JsonValueContext document = cache.getUnchecked(input);
++      if (document.hasException()) {
++        return Collections.emptyList();
++      }
++      final Matcher matcher = JSON_PATH_BASE.matcher(pathSpec);
++      final boolean lax;
++      final String pathStr;
++      if (matcher.matches()) {
++        lax = "lax".equalsIgnoreCase(matcher.group(1));
++        pathStr = castNonNull(matcher.group(2));
++      } else {
++        lax = false;
++        pathStr = pathSpec;
++      }
++      try {
++        final JsonPath path = JsonPath.compile(pathStr);
++        final Configuration.ConfigurationBuilder config =
++            Configuration.builder()
++                .jsonProvider(JSON_PATH_JSON_PROVIDER)
++                .mappingProvider(JSON_PATH_MAPPING_PROVIDER);
++        if (lax) {
++          config.options(Option.SUPPRESS_EXCEPTIONS);
++        }
++        final Object result =
++            JsonPath.parse(document.obj(), config.build()).read(path);
++        if (result == null) {
++          return Collections.emptyList();
++        }
++        if (!path.isDefinite() && result instanceof List) {
++          final List<String> rows = new ArrayList<>();
++          for (Object item : (List<?>) result) {
++            rows.add(jsonize(item));
++          }
++          return Collections.unmodifiableList(rows);
++        }
++        return Collections.singletonList(jsonize(result));
++      } catch (Exception e) {
++        return Collections.emptyList();
++      }
++    }
++
+     public @Nullable Boolean jsonExists(String input, String pathSpec) {
+       return jsonExists(jsonApiCommonSyntaxWithCache(input, pathSpec));
+     }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlJsonTable.java b/core/src/main/java/org/apache/calcite/sql/SqlJsonTable.java
+new file mode 100644
+index 000000000..2e3e51a93
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlJsonTable.java
+@@ -0,0 +1,116 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.util.ImmutableNullableList;
++
++import org.jspecify.annotations.Nullable;
++
++import java.util.List;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Parse tree node that represents a {@code JSON_TABLE} table reference.
++ *
++ * <p>Syntax:
++ * <blockquote><pre>{@code
++ * JSON_TABLE(jsonValue, rowPath
++ *   COLUMNS (column [, column]...))
++ * }</pre></blockquote>
++ *
++ * <p>where each {@code column} is a {@link SqlJsonTableColumn}.
++ *
++ * <p>The alias, as in {@code FROM bookclub, JSON_TABLE(...) AS jt}, is not part
++ * of this node; like any other table reference, it is added by wrapping the
++ * node in an {@code AS} call.
++ *
++ * <p>The unparse logic is in the operator rather than in this class, so that
++ * a {@link org.apache.calcite.sql.SqlDialect} can override it by implementing
++ * {@link org.apache.calcite.sql.SqlDialect#unparseCall}.
++ */
++public class SqlJsonTable extends SqlCall {
++
++  public SqlNode jsonValue;
++  public final SqlNode rowPath;
++  public final SqlNodeList columns;
++
++  static final Operator OPERATOR = new Operator();
++
++  //~ Constructors -----------------------------------------------------------
++
++  public SqlJsonTable(SqlParserPos pos, SqlNode jsonValue, SqlNode rowPath,
++      SqlNodeList columns) {
++    super(pos);
++    this.jsonValue = requireNonNull(jsonValue, "jsonValue");
++    this.rowPath = requireNonNull(rowPath, "rowPath");
++    this.columns = requireNonNull(columns, "columns");
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override public SqlOperator getOperator() {
++    return OPERATOR;
++  }
++
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableNullableList.of(jsonValue, rowPath, columns);
++  }
++
++  @SuppressWarnings("NullAway")
++  @Override public void setOperand(int i, @Nullable SqlNode operand) {
++    // Only 'jsonValue' is mutable. (It is required for validation.)
++    switch (i) {
++    case 0:
++      jsonValue = operand;
++      break;
++    default:
++      super.setOperand(i, operand);
++    }
++  }
++
++  /** Operator for {@link SqlJsonTable}. */
++  static class Operator extends SqlSpecialOperator {
++    Operator() {
++      // High precedence, as for a function call: the unparsed form is
++      // self-delimiting, so it never needs parentheses.
++      super(SqlKind.JSON_TABLE.name(), SqlKind.JSON_TABLE, 100);
++    }
++
++    @Override public SqlCall createCall(
++        @Nullable SqlLiteral functionQualifier,
++        SqlParserPos pos,
++        @Nullable SqlNode... operands) {
++      assert operands.length == 3;
++      return new SqlJsonTable(pos, requireNonNull(operands[0], "jsonValue"),
++          requireNonNull(operands[1], "rowPath"),
++          requireNonNull((SqlNodeList) operands[2], "columns"));
++    }
++
++    @Override public void unparse(SqlWriter writer, SqlCall call,
++        int leftPrec, int rightPrec) {
++      final SqlJsonTable jsonTable = (SqlJsonTable) call;
++      final SqlWriter.Frame frame = writer.startFunCall("JSON_TABLE");
++      jsonTable.jsonValue.unparse(writer, 0, 0);
++      writer.sep(",", true);
++      jsonTable.rowPath.unparse(writer, 0, 0);
++      SqlJsonTableColumn.unparseColumns(writer, jsonTable.columns);
++      writer.endFunCall(frame);
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlJsonTableColumn.java b/core/src/main/java/org/apache/calcite/sql/SqlJsonTableColumn.java
+new file mode 100644
+index 000000000..f324b6ad0
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlJsonTableColumn.java
+@@ -0,0 +1,220 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.util.ImmutableNullableList;
++
++import org.jspecify.annotations.Nullable;
++
++import java.util.List;
++import java.util.regex.Pattern;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Parse tree node that represents a column definition in the {@code COLUMNS}
++ * clause of a {@link SqlJsonTable}.
++ *
++ * <p>There are four kinds of column; see {@link ColumnType}.
++ * Syntax:
++ * <blockquote><pre>{@code
++ * column:
++ *       name FOR ORDINALITY
++ *   |   name type [ PATH path ] [ behavior ON EMPTY ] [ behavior ON ERROR ]
++ *   |   name type EXISTS [ PATH path ] [ existsBehavior ON ERROR ]
++ *   |   NESTED [ PATH ] path COLUMNS (column [, column]...)
++ * }</pre></blockquote>
++ *
++ * <p>The {@code ON EMPTY} and {@code ON ERROR} behaviors are held in a flat
++ * list, in the order in which they were written, in the same format as the
++ * operands of {@code JSON_VALUE}: for example
++ * {@code DEFAULT 10 ON EMPTY ERROR ON ERROR} is the list
++ * <code>[DEFAULT, 10, ON EMPTY, ERROR, ON ERROR]</code>.
++ * Whatever was written is preserved, so that the query can be unparsed to
++ * the same text; the defaults ({@code NULL ON EMPTY NULL ON ERROR}) are not
++ * filled in.
++ *
++ * <p>As with {@link SqlJsonTable}, the unparse logic is in the operator,
++ * so that a dialect can override it.
++ */
++public class SqlJsonTableColumn extends SqlCall {
++
++  /** The kinds of column that can occur in a {@code JSON_TABLE}. */
++  public enum ColumnType implements Symbolizable {
++    /** {@code name FOR ORDINALITY}. */
++    ORDINALITY,
++    /** {@code name type [PATH path] [behaviors]}. */
++    REGULAR,
++    /** {@code name type EXISTS [PATH path] [behavior ON ERROR]}. */
++    EXISTS,
++    /** {@code NESTED [PATH] path COLUMNS (...)}. */
++    NESTED
++  }
++
++  public final ColumnType columnType;
++  public final @Nullable SqlIdentifier name;
++  public final @Nullable SqlDataTypeSpec dataType;
++  public final @Nullable SqlNode path;
++  public final SqlNodeList behaviors;
++  public final @Nullable SqlNodeList nestedColumns;
++
++  static final Operator OPERATOR = new Operator();
++
++  /** Matches a name that can be used in a path without quotation marks. */
++  private static final Pattern SIMPLE_KEY =
++      Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*");
++
++  //~ Constructors -----------------------------------------------------------
++
++  private SqlJsonTableColumn(SqlParserPos pos, ColumnType columnType,
++      @Nullable SqlIdentifier name, @Nullable SqlDataTypeSpec dataType,
++      @Nullable SqlNode path, SqlNodeList behaviors,
++      @Nullable SqlNodeList nestedColumns) {
++    super(pos);
++    this.columnType = requireNonNull(columnType, "columnType");
++    this.name = name;
++    this.dataType = dataType;
++    this.path = path;
++    this.behaviors = requireNonNull(behaviors, "behaviors");
++    this.nestedColumns = nestedColumns;
++  }
++
++  /** Creates a {@code name FOR ORDINALITY} column. */
++  public static SqlJsonTableColumn ordinality(SqlParserPos pos,
++      SqlIdentifier name) {
++    return new SqlJsonTableColumn(pos, ColumnType.ORDINALITY, name, null, null,
++        SqlNodeList.EMPTY, null);
++  }
++
++  /** Creates a {@code name type [PATH path] [behaviors]} column. */
++  public static SqlJsonTableColumn regular(SqlParserPos pos,
++      SqlIdentifier name, SqlDataTypeSpec dataType, @Nullable SqlNode path,
++      SqlNodeList behaviors) {
++    return new SqlJsonTableColumn(pos, ColumnType.REGULAR, name, dataType,
++        path, behaviors, null);
++  }
++
++  /** Creates a {@code name type EXISTS [PATH path] [behavior ON ERROR]}
++   * column. */
++  public static SqlJsonTableColumn exists(SqlParserPos pos, SqlIdentifier name,
++      SqlDataTypeSpec dataType, @Nullable SqlNode path,
++      SqlNodeList behaviors) {
++    return new SqlJsonTableColumn(pos, ColumnType.EXISTS, name, dataType, path,
++        behaviors, null);
++  }
++
++  /** Creates a {@code NESTED [PATH] path COLUMNS (...)} column. */
++  public static SqlJsonTableColumn nested(SqlParserPos pos, SqlNode path,
++      SqlNodeList nestedColumns) {
++    return new SqlJsonTableColumn(pos, ColumnType.NESTED, null, null, path,
++        SqlNodeList.EMPTY, nestedColumns);
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override public SqlOperator getOperator() {
++    return OPERATOR;
++  }
++
++  @SuppressWarnings("NullAway")
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableNullableList.of(columnType.symbol(pos), name, dataType,
++        path, behaviors, nestedColumns);
++  }
++
++  /** Returns the path that applies to a column that does not have a
++   * {@code PATH} clause: the member of the current object that has the name of
++   * the column, as in {@code $.name}. The name is quoted if it is not a simple
++   * identifier, as in {@code $."a b"}.
++   *
++   * <p>The result has no mode ({@code lax} or {@code strict}). */
++  public String defaultPath() {
++    final String columnName = requireNonNull(name, "name").getSimple();
++    if (SIMPLE_KEY.matcher(columnName).matches()) {
++      return "$." + columnName;
++    }
++    return "$.\"" + columnName.replace("\\", "\\\\").replace("\"", "\\\"")
++        + "\"";
++  }
++
++  /** Unparses a {@code COLUMNS (column, ...)} clause. */
++  static void unparseColumns(SqlWriter writer, SqlNodeList columns) {
++    writer.keyword("COLUMNS");
++    writer.list(SqlWriter.FrameTypeEnum.PARENTHESES, SqlWriter.COMMA, columns);
++  }
++
++  /** Operator for {@link SqlJsonTableColumn}. */
++  static class Operator extends SqlSpecialOperator {
++    Operator() {
++      // High precedence, so that a column in a list is not parenthesized.
++      super(SqlKind.JSON_TABLE_COLUMN.name(), SqlKind.JSON_TABLE_COLUMN, 100);
++    }
++
++    @Override public SqlCall createCall(
++        @Nullable SqlLiteral functionQualifier,
++        SqlParserPos pos,
++        @Nullable SqlNode... operands) {
++      assert operands.length == 6;
++      final ColumnType columnType =
++          requireNonNull((SqlLiteral) operands[0], "columnType")
++              .getValueAs(ColumnType.class);
++      return new SqlJsonTableColumn(pos, columnType,
++          (SqlIdentifier) operands[1], (SqlDataTypeSpec) operands[2],
++          operands[3], requireNonNull((SqlNodeList) operands[4], "behaviors"),
++          (SqlNodeList) operands[5]);
++    }
++
++    @Override public void unparse(SqlWriter writer, SqlCall call,
++        int leftPrec, int rightPrec) {
++      final SqlJsonTableColumn column = (SqlJsonTableColumn) call;
++      switch (column.columnType) {
++      case ORDINALITY:
++        requireNonNull(column.name, "name").unparse(writer, 0, 0);
++        writer.keyword("FOR");
++        writer.keyword("ORDINALITY");
++        break;
++      case REGULAR:
++      case EXISTS:
++        requireNonNull(column.name, "name").unparse(writer, 0, 0);
++        requireNonNull(column.dataType, "dataType").unparse(writer, 0, 0);
++        if (column.columnType == ColumnType.EXISTS) {
++          writer.keyword("EXISTS");
++        }
++        if (column.path != null) {
++          writer.keyword("PATH");
++          column.path.unparse(writer, 0, 0);
++        }
++        // Each element unparses itself: behavior symbols write their keyword,
++        // "ON EMPTY" and "ON ERROR" are single symbols, and the expression
++        // after DEFAULT is a normal expression.
++        for (SqlNode behavior : column.behaviors) {
++          behavior.unparse(writer, 0, 0);
++        }
++        break;
++      case NESTED:
++        writer.keyword("NESTED");
++        writer.keyword("PATH");
++        requireNonNull(column.path, "path").unparse(writer, 0, 0);
++        unparseColumns(writer, requireNonNull(column.nestedColumns, "columns"));
++        break;
++      default:
++        throw new AssertionError(column.columnType);
++      }
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 25ca817d5..c66059d0e 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -299,6 +299,13 @@ public enum SqlKind {
+   /** MATCH_RECOGNIZE clause. */
+   MATCH_RECOGNIZE,
+ 
++  /** JSON_TABLE table reference, as in
++   * {@code FROM JSON_TABLE(json, '$' COLUMNS (...))}. */
++  JSON_TABLE,
++
++  /** A column definition inside the COLUMNS clause of {@link #JSON_TABLE}. */
++  JSON_TABLE_COLUMN,
++
+   /** SNAPSHOT operator. */
+   SNAPSHOT,
+ 
+@@ -1514,7 +1521,9 @@ public enum SqlKind {
+    * {@link #ORDER_BY},
+    * {@link #COLLECTION_TABLE},
+    * {@link #TABLESAMPLE},
+-   * {@link #UNNEST}
++   * {@link #UNNEST},
++   * {@link #JSON_TABLE},
++   * {@link #JSON_TABLE_COLUMN}
+    * or an aggregate function, DML or DDL.
+    */
+   public static final Set<SqlKind> EXPRESSION =
+@@ -1532,7 +1541,7 @@ public enum SqlKind {
+                   ORDER_BY_ALL, FROM_QUERY, PIPE_CALL, PIPE_INPUT,
+                   NULLS_FIRST, NULLS_LAST, COLLECTION_TABLE, TABLESAMPLE,
+                   VALUES, WITH, WITH_ITEM, CYCLE, SEARCH_CLAUSE, ITEM, SKIP_TO_FIRST, SKIP_TO_LAST,
+-                  JSON_VALUE_EXPRESSION, UNNEST),
++                  JSON_VALUE_EXPRESSION, UNNEST, JSON_TABLE, JSON_TABLE_COLUMN),
+               SET_QUERY, AGGREGATE, DML, DDL));
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlJsonTableUnparser.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlJsonTableUnparser.java
+new file mode 100644
+index 000000000..8ed475ef1
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlJsonTableUnparser.java
+@@ -0,0 +1,377 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.dialect;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.SqlBasicTypeNameSpec;
++import org.apache.calcite.sql.SqlCall;
++import org.apache.calcite.sql.SqlDataTypeSpec;
++import org.apache.calcite.sql.SqlIdentifier;
++import org.apache.calcite.sql.SqlJsonEmptyOrError;
++import org.apache.calcite.sql.SqlJsonTable;
++import org.apache.calcite.sql.SqlJsonTableColumn;
++import org.apache.calcite.sql.SqlJsonValueEmptyOrErrorBehavior;
++import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlWriter;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParserPos;
++
++import org.jspecify.annotations.Nullable;
++
++import java.util.Locale;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Generates the MySQL syntax for {@code JSON_TABLE}.
++ *
++ * <p>The syntax is
++ * <blockquote><pre>{@code
++ * JSON_TABLE(expr, 'path' COLUMNS (column, ...)) [AS] alias
++ *
++ * column:
++ *     name FOR ORDINALITY
++ *   | name type PATH 'path' [{NULL | DEFAULT 'json' | ERROR} ON EMPTY]
++ *                           [{NULL | DEFAULT 'json' | ERROR} ON ERROR]
++ *   | name type EXISTS PATH 'path'
++ *   | NESTED [PATH] 'path' COLUMNS (column, ...)
++ * }</pre></blockquote>
++ *
++ * <p>and it differs from the standard syntax, as it is represented by
++ * {@link SqlJsonTable}, in these ways:
++ * <ul>
++ * <li>A path must start with {@code $}. MySQL has no {@code lax} and
++ *     {@code strict} modes, so a {@code lax} prefix is removed (MySQL's
++ *     behavior is that of {@code lax}), and a {@code strict} path cannot be
++ *     converted.
++ * <li>{@code PATH} is required. If the column does not have one, the standard
++ *     default, {@code '$.name'}, is written.
++ * <li>The default value of an {@code ON EMPTY} or {@code ON ERROR} clause is
++ *     a string that contains JSON, not an expression. A literal is converted
++ *     to its JSON representation; other expressions cannot be converted.
++ * <li>An {@code EXISTS} column cannot have an {@code ON ERROR} clause.
++ * <li>{@code ON EMPTY} is written before {@code ON ERROR}.
++ * <li>A {@code VARCHAR} column must have a length.
++ * <li>A list of column aliases, as in {@code AS t (x, y)}, is not allowed.
++ * <li>An alias is required; see below.
++ * </ul>
++ *
++ * <p>MySQL requires an alias for {@code JSON_TABLE}. The alias is not part of
++ * the {@link SqlJsonTable} node, but of the {@code AS} call that contains it.
++ * If a {@code JSON_TABLE} is not the operand of an {@code AS} call, an alias
++ * is generated, from the position of the {@code JSON_TABLE} in the original
++ * query, such as {@code json_table_1_15}. (If a query has been validated with
++ * identifier expansion, every {@code JSON_TABLE} already has an alias.) The
++ * position is not unique for nodes that were not created by the parser, which
++ * all have position 0, 0.
++ *
++ * <p>Like the other identifiers that the dialect writes, the names of
++ * columns are written as they are in the parse tree, and so is the default
++ * path that is derived from a name. MySQL has unquoted identifiers that keep
++ * their case, and {@link MysqlSqlDialect#DEFAULT_CONTEXT} says so; a query that
++ * was parsed using {@link MysqlSqlDialect#configureParser} therefore has the
++ * names that were written in the original query.
++ *
++ * <p>Things that MySQL cannot represent are reported by throwing
++ * {@link UnsupportedOperationException}, as other dialects do, rather than
++ * by generating SQL that has a different meaning.
++ */
++final class MysqlJsonTableUnparser {
++  /** Matches a path with a mode, such as {@code lax $.a} or
++   * {@code strict$}; group 1 is the mode and group 2 is the rest. */
++  private static final Pattern MODE_PATTERN =
++      Pattern.compile("^\\s*(lax|strict)\\s*(\\$.*)$",
++          Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
++
++  private MysqlJsonTableUnparser() {}
++
++  /** Unparses a JSON_TABLE. */
++  static void unparse(SqlWriter writer, SqlJsonTable jsonTable,
++      int rightPrec) {
++    final boolean needsAlias = !hasAlias(rightPrec);
++    final SqlWriter.Frame frame = writer.startFunCall("JSON_TABLE");
++    jsonTable.jsonValue.unparse(writer, 0, 0);
++    writer.sep(",", true);
++    unparseString(writer, toMysqlPath(jsonTable.rowPath));
++    unparseColumns(writer, jsonTable.columns);
++    writer.endFunCall(frame);
++    if (needsAlias) {
++      final SqlParserPos pos = jsonTable.getParserPosition();
++      writer.keyword("AS");
++      writer.identifier("json_table_" + pos.getLineNum() + "_"
++          + pos.getColumnNum(), true);
++    }
++  }
++
++  /** Returns whether the JSON_TABLE that is being written has an alias, which
++   * is written by the AS call that contains it.
++   *
++   * <p>The AS operator unparses its first operand with its own left
++   * precedence as the right precedence; the other operators that can contain
++   * a table reference, such as joins and SELECT, pass other values. (The
++   * writer's current frame does not help: it is the frame that contains the
++   * AS call.) */
++  private static boolean hasAlias(int rightPrec) {
++    return rightPrec == SqlStdOperatorTable.AS.getLeftPrec();
++  }
++
++  /** Checks that an AS call can be written in MySQL syntax.
++   *
++   * <p>MySQL does not allow a list of column aliases after the alias of a
++   * JSON_TABLE, as in {@code AS t (x, y)}. (The names of the columns can be
++   * changed in the COLUMNS clause.)
++   *
++   * @throws UnsupportedOperationException if it cannot */
++  static void checkAlias(SqlCall asCall) {
++    if (asCall.operandCount() > 2
++        && asCall.operand(0).getKind() == SqlKind.JSON_TABLE) {
++      throw unsupported("a list of column aliases for a JSON_TABLE, such as "
++          + "'AS " + asCall.operand(1) + " (...)'");
++    }
++  }
++
++  /** Unparses a column of a JSON_TABLE. */
++  static void unparse(SqlWriter writer, SqlJsonTableColumn column) {
++    switch (column.columnType) {
++    case ORDINALITY:
++      requireNonNull(column.name, "name").unparse(writer, 0, 0);
++      writer.keyword("FOR");
++      writer.keyword("ORDINALITY");
++      break;
++    case REGULAR:
++      unparseNameAndType(writer, column);
++      writer.keyword("PATH");
++      unparseColumnPath(writer, column);
++      unparseBehaviors(writer, column);
++      break;
++    case EXISTS:
++      if (!column.behaviors.isEmpty()) {
++        throw unsupported("an ON ERROR clause for an EXISTS column of "
++            + "JSON_TABLE");
++      }
++      unparseNameAndType(writer, column);
++      writer.keyword("EXISTS");
++      writer.keyword("PATH");
++      unparseColumnPath(writer, column);
++      break;
++    case NESTED:
++      writer.keyword("NESTED");
++      writer.keyword("PATH");
++      unparseString(writer,
++          toMysqlPath(requireNonNull(column.path, "path")));
++      unparseColumns(writer,
++          requireNonNull(column.nestedColumns, "nestedColumns"));
++      break;
++    default:
++      throw new AssertionError(column.columnType);
++    }
++  }
++
++  private static void unparseColumns(SqlWriter writer, SqlNodeList columns) {
++    writer.keyword("COLUMNS");
++    // Each column is unparsed by the dialect, which calls back to this class.
++    writer.list(SqlWriter.FrameTypeEnum.PARENTHESES, SqlWriter.COMMA, columns);
++  }
++
++  private static void unparseNameAndType(SqlWriter writer,
++      SqlJsonTableColumn column) {
++    final SqlIdentifier name = requireNonNull(column.name, "name");
++    final SqlDataTypeSpec dataType =
++        requireNonNull(column.dataType, "dataType");
++    // MySQL requires the length of a VARCHAR, and there is no length that
++    // is a safe choice (the maximum depends on the character set).
++    if (dataType.getTypeNameSpec() instanceof SqlBasicTypeNameSpec) {
++      final SqlBasicTypeNameSpec spec =
++          (SqlBasicTypeNameSpec) dataType.getTypeNameSpec();
++      if (spec.getTypeName().getSimple().equals("VARCHAR")
++          && spec.getPrecision() == RelDataType.PRECISION_NOT_SPECIFIED) {
++        throw unsupported("a VARCHAR column of JSON_TABLE that does not have "
++            + "a length, such as '" + name.getSimple() + "'");
++      }
++    }
++    name.unparse(writer, 0, 0);
++    dataType.unparse(writer, 0, 0);
++  }
++
++  /** Unparses the path of a column, or the default path if it does not have
++   * one. */
++  private static void unparseColumnPath(SqlWriter writer,
++      SqlJsonTableColumn column) {
++    if (column.path != null) {
++      unparseString(writer, toMysqlPath(column.path));
++    } else {
++      unparseString(writer, column.defaultPath());
++    }
++  }
++
++  /** Unparses the ON EMPTY and ON ERROR behaviors of a regular column.
++   *
++   * <p>The behaviors are held in a flat list; see {@link SqlJsonTableColumn}.
++   * Each behavior is a symbol, followed by a default value if the symbol is
++   * DEFAULT, followed by ON EMPTY or ON ERROR. */
++  private static void unparseBehaviors(SqlWriter writer,
++      SqlJsonTableColumn column) {
++    final SqlNodeList list = column.behaviors;
++    Behavior onEmpty = null;
++    Behavior onError = null;
++    for (int i = 0; i < list.size(); i++) {
++      final SqlJsonValueEmptyOrErrorBehavior kind =
++          ((SqlLiteral) list.get(i))
++              .getValueAs(SqlJsonValueEmptyOrErrorBehavior.class);
++      final SqlNode defaultValue;
++      if (kind == SqlJsonValueEmptyOrErrorBehavior.DEFAULT) {
++        defaultValue = list.get(++i);
++      } else {
++        defaultValue = null;
++      }
++      final SqlJsonEmptyOrError on =
++          ((SqlLiteral) list.get(++i)).getValueAs(SqlJsonEmptyOrError.class);
++      final Behavior behavior = new Behavior(kind, defaultValue);
++      if (on == SqlJsonEmptyOrError.EMPTY) {
++        onEmpty = behavior;
++      } else {
++        onError = behavior;
++      }
++    }
++    // MySQL requires ON EMPTY to be before ON ERROR.
++    if (onEmpty != null) {
++      onEmpty.unparse(writer, "EMPTY");
++    }
++    if (onError != null) {
++      onError.unparse(writer, "ERROR");
++    }
++  }
++
++  /** Writes a string literal, using the quoting rules of the dialect. */
++  private static void unparseString(SqlWriter writer, String s) {
++    SqlLiteral.createCharString(s, SqlParserPos.ZERO).unparse(writer, 0, 0);
++  }
++
++  /** Converts a path to MySQL syntax, by removing the mode. */
++  private static String toMysqlPath(SqlNode path) {
++    if (path.getKind() != SqlKind.LITERAL
++        && path.getKind() != SqlKind.LITERAL_CHAIN) {
++      throw unsupported("a JSON_TABLE path that is not a string literal");
++    }
++    final String s = SqlLiteral.unchain(path).getValueAs(String.class);
++    final Matcher matcher = MODE_PATTERN.matcher(s);
++    if (!matcher.matches()) {
++      return s;
++    }
++    if (requireNonNull(matcher.group(1), "mode").equalsIgnoreCase("strict")) {
++      throw unsupported("strict JSON paths, such as '" + s + "'");
++    }
++    return requireNonNull(matcher.group(2), "path");
++  }
++
++  /** Converts the default value of a column to a JSON string. */
++  private static String toJson(SqlNode node) {
++    if (node.getKind() == SqlKind.LITERAL
++        || node.getKind() == SqlKind.LITERAL_CHAIN) {
++      final SqlLiteral literal = SqlLiteral.unchain(node);
++      final Object value = literal.getValue();
++      switch (literal.getTypeName()) {
++      case NULL:
++        return "null";
++      case BOOLEAN:
++        return value == null ? "null" : value.toString();
++      case CHAR:
++        return jsonString(literal.getValueAs(String.class));
++      case DECIMAL:
++      case DOUBLE:
++        return requireNonNull(literal.toValue(), "value");
++      default:
++        break;
++      }
++    }
++    throw unsupported("a default value of JSON_TABLE that is not a literal "
++        + "of type character, numeric or boolean: " + node);
++  }
++
++  private static String jsonString(String s) {
++    final StringBuilder b = new StringBuilder("\"");
++    for (int i = 0; i < s.length(); i++) {
++      final char c = s.charAt(i);
++      switch (c) {
++      case '"':
++        b.append("\\\"");
++        break;
++      case '\\':
++        b.append("\\\\");
++        break;
++      case '\n':
++        b.append("\\n");
++        break;
++      case '\r':
++        b.append("\\r");
++        break;
++      case '\t':
++        b.append("\\t");
++        break;
++      default:
++        if (c < 0x20) {
++          b.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
++        } else {
++          b.append(c);
++        }
++      }
++    }
++    return b.append('"').toString();
++  }
++
++  private static UnsupportedOperationException unsupported(String what) {
++    return new UnsupportedOperationException("MySQL dialect does not support "
++        + what);
++  }
++
++  /** An ON EMPTY or ON ERROR behavior of a column. */
++  private static class Behavior {
++    final SqlJsonValueEmptyOrErrorBehavior kind;
++    final @Nullable SqlNode defaultValue;
++
++    Behavior(SqlJsonValueEmptyOrErrorBehavior kind,
++        @Nullable SqlNode defaultValue) {
++      this.kind = kind;
++      this.defaultValue = defaultValue;
++    }
++
++    void unparse(SqlWriter writer, String on) {
++      switch (kind) {
++      case NULL:
++        writer.keyword("NULL");
++        break;
++      case ERROR:
++        writer.keyword("ERROR");
++        break;
++      case DEFAULT:
++        writer.keyword("DEFAULT");
++        unparseString(writer,
++            toJson(requireNonNull(defaultValue, "defaultValue")));
++        break;
++      default:
++        throw new AssertionError(kind);
++      }
++      writer.keyword("ON");
++      writer.keyword(on);
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+index 3d2459feb..2c9243911 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -34,6 +34,8 @@ import org.apache.calcite.sql.SqlDialect;
+ import org.apache.calcite.sql.SqlFunction;
+ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
++import org.apache.calcite.sql.SqlJsonTable;
++import org.apache.calcite.sql.SqlJsonTableColumn;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlLiteral;
+ import org.apache.calcite.sql.SqlNode;
+@@ -309,6 +311,20 @@ public class MysqlSqlDialect extends SqlDialect {
+       unparseListAggCall(writer, call, null, leftPrec, rightPrec);
+       break;
+ 
++    case AS:
++      // MySQL does not allow a list of column aliases for a JSON_TABLE.
++      MysqlJsonTableUnparser.checkAlias(call);
++      super.unparseCall(writer, call, leftPrec, rightPrec);
++      break;
++
++    case JSON_TABLE:
++      MysqlJsonTableUnparser.unparse(writer, (SqlJsonTable) call, rightPrec);
++      break;
++
++    case JSON_TABLE_COLUMN:
++      MysqlJsonTableUnparser.unparse(writer, (SqlJsonTableColumn) call);
++      break;
++
+     case EXTRACT:
+       final TimeUnitRange unit = getExtractTimeUnitRange(call);
+       if (unit == null) {
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java
+index 872fde6a4..106a9dfe6 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlInternalOperators.java
+@@ -16,6 +16,7 @@
+  */
+ package org.apache.calcite.sql.fun;
+ 
++import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rex.RexCall;
+ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlCall;
+@@ -31,7 +32,10 @@ import org.apache.calcite.sql.SqlWriter;
+ import org.apache.calcite.sql.type.InferTypes;
+ import org.apache.calcite.sql.type.OperandTypes;
+ import org.apache.calcite.sql.type.ReturnTypes;
++import org.apache.calcite.sql.type.SqlTypeFamily;
++import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.type.SqlTypeTransforms;
++import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.util.Litmus;
+ 
+ import org.jspecify.annotations.Nullable;
+@@ -59,6 +63,23 @@ public abstract class SqlInternalOperators {
+       new SqlInternalOperator("$CYCLE_PATH_CONTAINS", SqlKind.OTHER_FUNCTION,
+           2, true, ReturnTypes.BOOLEAN_NOT_NULL, null, OperandTypes.ANY_ANY);
+ 
++  /** Evaluates the row pattern of a {@code JSON_TABLE}: returns an array that
++   * has an element, a string that contains JSON, for each item that the path
++   * (the second argument) matches in the JSON document (the first argument).
++   *
++   * <p>{@link org.apache.calcite.sql2rel.SqlToRelConverter} unnests the array
++   * to generate the rows of the {@code JSON_TABLE}. */
++  public static final SqlInternalOperator JSON_TABLE_ROWS =
++      new SqlInternalOperator("$JSON_TABLE_ROWS", SqlKind.OTHER_FUNCTION,
++          2, true,
++          opBinding -> {
++            final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
++            return SqlTypeUtil.createArrayType(typeFactory,
++                typeFactory.createSqlType(SqlTypeName.VARCHAR), true);
++          },
++          null,
++          OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER));
++
+   /** Similar to {@link SqlStdOperatorTable#ROW}, but does not print "ROW".
+    *
+    * <p>For arguments [1, TRUE], ROW would print "{@code ROW (1, TRUE)}",
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/JsonTableNamespace.java b/core/src/main/java/org/apache/calcite/sql/validate/JsonTableNamespace.java
+new file mode 100644
+index 000000000..ae80a1966
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/validate/JsonTableNamespace.java
+@@ -0,0 +1,184 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql.validate;
++
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.sql.SqlIdentifier;
++import org.apache.calcite.sql.SqlJsonEmptyOrError;
++import org.apache.calcite.sql.SqlJsonTable;
++import org.apache.calcite.sql.SqlJsonTableColumn;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.sql.type.SqlTypeUtil;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.apache.calcite.util.Static.RESOURCE;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Namespace for a {@code JSON_TABLE} table reference.
++ *
++ * <p>The row type has one field for each column of the {@code COLUMNS}
++ * clause, in the order in which they are declared. The columns of a
++ * {@code NESTED PATH} clause are included in the row type at the position of
++ * the {@code NESTED} clause.
++ *
++ * <p>A {@code FOR ORDINALITY} column has type {@code INTEGER NOT NULL}, unless
++ * it is in a nested clause. All other columns are nullable: a column is
++ * {@code NULL} if its path does not match, and the columns of a nested clause
++ * are {@code NULL} if the nested path does not match anything.
++ *
++ * <p>The first argument is validated in the scope that is passed to the
++ * constructor, which contains the items that appear to the left of the
++ * {@code JSON_TABLE} in the {@code FROM} clause. {@code JSON_TABLE} is
++ * implicitly lateral, so the argument may refer to them.
++ */
++class JsonTableNamespace extends AbstractNamespace {
++  private final SqlJsonTable jsonTable;
++  private final SqlValidatorScope scope;
++
++  JsonTableNamespace(SqlValidatorImpl validator, SqlJsonTable jsonTable,
++      SqlValidatorScope scope, SqlNode enclosingNode) {
++    super(validator, enclosingNode);
++    this.jsonTable = requireNonNull(jsonTable, "jsonTable");
++    this.scope = requireNonNull(scope, "scope");
++  }
++
++  @Override public SqlJsonTable getNode() {
++    return jsonTable;
++  }
++
++  @Override protected RelDataType validateImpl(RelDataType targetRowType) {
++    validateJsonValue();
++    final RelDataTypeFactory.Builder builder =
++        validator.getTypeFactory().builder();
++    addColumns(jsonTable.columns, false, builder, new ArrayList<>());
++    return builder.build();
++  }
++
++  /** Validates the first argument, which must be a character string (or of
++   * unknown type) that contains a JSON document. */
++  private void validateJsonValue() {
++    final RelDataTypeFactory typeFactory = validator.getTypeFactory();
++    validator.inferUnknownTypes(typeFactory.createSqlType(SqlTypeName.VARCHAR),
++        scope, jsonTable.jsonValue);
++    final SqlNode expanded = validator.expand(jsonTable.jsonValue, scope);
++    jsonTable.setOperand(0, expanded);
++    final RelDataType type = validator.deriveType(scope, expanded);
++    if (!SqlTypeUtil.isCharacter(type)
++        && type.getSqlTypeName() != SqlTypeName.ANY) {
++      throw validator.newValidationError(expanded,
++          RESOURCE.jsonTableInvalidJsonValueType(type.toString()));
++    }
++  }
++
++  /** Validates the columns, and adds a field for each to a row type.
++   *
++   * @param columns Column definitions
++   * @param nested Whether the columns are in a NESTED clause
++   * @param builder Builder for the row type
++   * @param names Names of the fields added so far, to detect duplicates
++   */
++  private void addColumns(SqlNodeList columns, boolean nested,
++      RelDataTypeFactory.Builder builder, List<String> names) {
++    final RelDataTypeFactory typeFactory = validator.getTypeFactory();
++    for (SqlNode node : columns) {
++      final SqlJsonTableColumn column = (SqlJsonTableColumn) node;
++      final RelDataType type;
++      switch (column.columnType) {
++      case ORDINALITY:
++        type =
++            typeFactory.createTypeWithNullability(
++                typeFactory.createSqlType(SqlTypeName.INTEGER), nested);
++        break;
++      case REGULAR:
++      case EXISTS:
++        type =
++            typeFactory.createTypeWithNullability(
++                requireNonNull(column.dataType, "dataType")
++                    .deriveType(validator),
++                true);
++        validateBehaviors(column, type);
++        break;
++      case NESTED:
++        addColumns(requireNonNull(column.nestedColumns, "nestedColumns"),
++            true, builder, names);
++        continue;
++      default:
++        throw new AssertionError(column.columnType);
++      }
++      final SqlIdentifier id = requireNonNull(column.name, "name");
++      final String name = id.getSimple();
++      if (validator.catalogReader.nameMatcher().indexOf(names, name) >= 0) {
++        throw validator.newValidationError(id,
++            RESOURCE.duplicateColumnName(name));
++      }
++      names.add(name);
++      builder.add(name, type);
++    }
++  }
++
++  /** Validates the ON EMPTY and ON ERROR behaviors of a column.
++   *
++   * <p>The behaviors are held in a flat list; see {@link SqlJsonTableColumn}.
++   * Each clause may occur at most once, and the expression of each DEFAULT
++   * behavior is validated.
++   *
++   * @param column Column
++   * @param columnType Type of the column, used to infer the type of any
++   *                   dynamic parameter in a DEFAULT expression
++   */
++  private void validateBehaviors(SqlJsonTableColumn column,
++      RelDataType columnType) {
++    final SqlNodeList behaviors = column.behaviors;
++    int emptyCount = 0;
++    int errorCount = 0;
++    for (int i = 0; i < behaviors.size(); i++) {
++      final SqlNode behavior = behaviors.get(i);
++      if (behavior instanceof SqlLiteral
++          && ((SqlLiteral) behavior).getTypeName() == SqlTypeName.SYMBOL) {
++        final Object symbol = ((SqlLiteral) behavior).getValue();
++        if (symbol == SqlJsonEmptyOrError.EMPTY) {
++          ++emptyCount;
++        } else if (symbol == SqlJsonEmptyOrError.ERROR) {
++          ++errorCount;
++        }
++      } else {
++        // The expression of a DEFAULT behavior.
++        validator.inferUnknownTypes(columnType, scope, behavior);
++        final SqlNode expanded = validator.expand(behavior, scope);
++        behaviors.set(i, expanded);
++        validator.deriveType(scope, expanded);
++      }
++    }
++    final SqlIdentifier id = requireNonNull(column.name, "name");
++    if (emptyCount > 1) {
++      throw validator.newValidationError(id,
++          RESOURCE.jsonTableDuplicateBehavior(id.getSimple(), "ON EMPTY"));
++    }
++    if (errorCount > 1) {
++      throw validator.newValidationError(id,
++          RESOURCE.jsonTableDuplicateBehavior(id.getSimple(), "ON ERROR"));
++    }
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index bdae90528..7cc81465d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -66,6 +66,7 @@ import org.apache.calcite.sql.SqlInsert;
+ import org.apache.calcite.sql.SqlIntervalLiteral;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlJoin;
++import org.apache.calcite.sql.SqlJsonTable;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlLambda;
+ import org.apache.calcite.sql.SqlLiteral;
+@@ -2879,6 +2880,26 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     return new PivotNamespace(this, call, enclosingNode);
+   }
+ 
++  /** Registers a JSON_TABLE.
++   *
++   * @param parentScope Scope in which the first argument is validated; it
++   *                    contains the items to the left of the JSON_TABLE
++   * @param usingScope Scope to which the namespace is added, or null
++   */
++  private void registerJsonTable(
++      SqlValidatorScope parentScope,
++      @Nullable SqlValidatorScope usingScope,
++      SqlJsonTable jsonTable,
++      SqlNode enclosingNode,
++      @Nullable String alias,
++      boolean forceNullable) {
++    final JsonTableNamespace namespace =
++        new JsonTableNamespace(this, jsonTable, parentScope, enclosingNode);
++    registerNamespace(usingScope, alias, namespace, forceNullable);
++    registerSubQueries(parentScope, jsonTable.jsonValue);
++    scopes.put(jsonTable, parentScope);
++  }
++
+   private void registerUnpivot(
+       SqlValidatorScope parentScope,
+       SqlValidatorScope usingScope,
+@@ -3046,6 +3067,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       case PIVOT:
+       case UNPIVOT:
+       case MATCH_RECOGNIZE:
++      case JSON_TABLE:
+       case WITH:
+         // give this anonymous construct a name since later
+         // query processing stages rely on it
+@@ -3131,6 +3153,17 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+           alias, forceNullable);
+       return node;
+ 
++    case JSON_TABLE:
++      if (!lateral) {
++        // JSON_TABLE is implicitly lateral, like UNNEST: its first argument
++        // can refer to the items to its left in the FROM clause.
++        return registerFrom(parentScope, usingScope, register, node,
++            enclosingNode, alias, extendList, forceNullable, true);
++      }
++      registerJsonTable(parentScope, register ? usingScope : null,
++          (SqlJsonTable) node, enclosingNode, alias, forceNullable);
++      return newNode;
++
+     case TABLESAMPLE:
+       call = (SqlCall) node;
+       expr = call.operand(0);
+@@ -4531,6 +4564,21 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       }
+     }
+ 
++    // JSON_TABLE is implicitly lateral, like UNNEST, so the same restriction
++    // applies to it.
++    if (isJsonTableNode(right)) {
++      switch (joinType) {
++      case INNER:
++      case LEFT:
++      case CROSS:
++      case COMMA:
++        break;
++      default:
++        throw newValidationError(join.getJoinTypeNode(),
++            RESOURCE.jsonTableInvalidJoinType(joinType.name()));
++      }
++    }
++
+     // Which join types require/allow a ON/USING condition, or allow
+     // a NATURAL keyword?
+     switch (joinType) {
+@@ -4607,6 +4655,22 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++  /**
++   * Returns whether {@code node} is (or wraps, via AS or LATERAL) a
++   * {@code JSON_TABLE} call.
++   */
++  private static boolean isJsonTableNode(SqlNode node) {
++    switch (node.getKind()) {
++    case JSON_TABLE:
++      return true;
++    case AS:
++    case LATERAL:
++      return isJsonTableNode(((SqlCall) node).operand(0));
++    default:
++      return false;
++    }
++  }
++
+   /**
+    * Returns whether {@code node} is (or wraps, via AS or LATERAL) an
+    * {@code UNNEST} call.
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/JsonTableConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/JsonTableConverter.java
+new file mode 100644
+index 000000000..c1e71f2f3
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql2rel/JsonTableConverter.java
+@@ -0,0 +1,292 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql2rel;
++
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.logical.LogicalValues;
++import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.rel.type.RelDataTypeFactory;
++import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.sql.SqlJsonTable;
++import org.apache.calcite.sql.SqlJsonTableColumn;
++import org.apache.calcite.sql.SqlLiteral;
++import org.apache.calcite.sql.SqlNode;
++import org.apache.calcite.sql.SqlNodeList;
++import org.apache.calcite.sql.SqlUtil;
++import org.apache.calcite.sql.fun.SqlInternalOperators;
++import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.type.SqlTypeName;
++import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.ImmutableBitSet;
++
++import com.google.common.collect.ImmutableList;
++
++import org.jspecify.annotations.Nullable;
++
++import java.math.BigDecimal;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.regex.Pattern;
++
++import static org.apache.calcite.util.Static.RESOURCE;
++
++import static java.util.Objects.requireNonNull;
++
++/**
++ * Converts a {@link SqlJsonTable} to relational algebra, by expanding it into
++ * existing operators, so that no new kind of relational expression is needed.
++ *
++ * <p>Each level of the {@code JSON_TABLE} (the {@code JSON_TABLE} itself, and
++ * each {@code NESTED PATH} clause that it contains) generates a collection of
++ * rows, which is unnested. The rows are strings that contain JSON, and the
++ * columns of that level are evaluated against them. For example,
++ *
++ * <blockquote><pre>{@code
++ * JSON_TABLE(j, '$.a[*]' COLUMNS (
++ *   n FOR ORDINALITY,
++ *   x INTEGER PATH '$.x',
++ *   NESTED PATH '$.b[*]' COLUMNS (y INTEGER PATH '$.y')))
++ * }</pre></blockquote>
++ *
++ * <p>becomes
++ *
++ * <blockquote><pre>{@code
++ * Project(n=[$1], x=[JSON_VALUE($0, '$.x')], y=[JSON_VALUE($2, '$.y')])
++ *   Uncollect(passthrough=[0, 1], collection=[2], ordinality, outer)
++ *     Project(row0, ordinality0, rows1=[$JSON_TABLE_ROWS($0, '$.b[*]')])
++ *       Uncollect(ordinality)
++ *         Project(rows0=[$JSON_TABLE_ROWS(j, '$.a[*]')])
++ *           Values(1 row)
++ * }</pre></blockquote>
++ *
++ * <p>The first argument of the {@code JSON_TABLE} can refer to items that are
++ * to the left of it in the {@code FROM} clause. The reference is a
++ * correlation variable, as for an {@code UNNEST}, and
++ * {@link SqlToRelConverter} joins the result to the items on its left.
++ *
++ * <p>A column of a nested level is {@code NULL} if the nested path does not
++ * match, because the nested {@code Uncollect} is an outer one.
++ *
++ * <p>More than one {@code NESTED PATH} at the same level is not supported (it
++ * is the optional feature T827 of the SQL standard).
++ */
++class JsonTableConverter {
++  /** Matches a path that has a mode, {@code lax} or {@code strict}. */
++  private static final Pattern MODE_PATTERN =
++      Pattern.compile("^\\s*(lax|strict)\\s+.+$",
++          Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
++
++  private final SqlToRelConverter.Blackboard bb;
++  private final RelBuilder relBuilder;
++  private final RexBuilder rexBuilder;
++  private final SqlJsonTable jsonTable;
++  /** Row type of the JSON_TABLE, as derived by the validator. */
++  private final RelDataType rowType;
++
++  JsonTableConverter(SqlToRelConverter.Blackboard bb, RelBuilder relBuilder,
++      SqlJsonTable jsonTable, RelDataType rowType) {
++    this.bb = requireNonNull(bb, "bb");
++    this.relBuilder = requireNonNull(relBuilder, "relBuilder");
++    this.rexBuilder = relBuilder.getRexBuilder();
++    this.jsonTable = requireNonNull(jsonTable, "jsonTable");
++    this.rowType = requireNonNull(rowType, "rowType");
++  }
++
++  /** Converts the JSON_TABLE. */
++  RelNode convert() {
++    // The paths and the columns at each level, outermost first.
++    final List<SqlNode> paths = new ArrayList<>();
++    final List<SqlNodeList> columnLists = new ArrayList<>();
++    SqlNode path = jsonTable.rowPath;
++    SqlNodeList columns = jsonTable.columns;
++    for (;;) {
++      paths.add(path);
++      columnLists.add(columns);
++      final SqlJsonTableColumn nested = findNested(columns);
++      if (nested == null) {
++        break;
++      }
++      path = requireNonNull(nested.path, "path");
++      columns = requireNonNull(nested.nestedColumns, "nestedColumns");
++    }
++
++    // Each level adds two fields, the row and its ordinality, so the fields of
++    // level i are at 2 * i and 2 * i + 1.
++    final RexNode json = bb.convertExpression(jsonTable.jsonValue);
++    relBuilder.push(LogicalValues.createOneRow(relBuilder.getCluster()));
++    relBuilder.project(ImmutableList.of(rows(json, paths.get(0))),
++        ImmutableList.of("ROWS0"));
++    relBuilder.uncollect(ImmutableList.of("ROW0"), true, false, false);
++    for (int level = 1; level < paths.size(); level++) {
++      relBuilder.projectPlus(rows(relBuilder.field(2 * (level - 1)), paths.get(level)));
++      final int rowsField =
++          relBuilder.peek().getRowType().getFieldCount() - 1;
++      relBuilder.uncollect(ImmutableBitSet.range(rowsField),
++          ImmutableBitSet.of(rowsField), true, false, true);
++    }
++
++    final List<RexNode> exprs = new ArrayList<>();
++    addColumns(columnLists.get(0), 0, exprs);
++    relBuilder.project(exprs, rowType.getFieldNames());
++    return relBuilder.build();
++  }
++
++  /** Returns the NESTED column in a list of columns, or null if there is none.
++   *
++   * @throws org.apache.calcite.runtime.CalciteContextException if there is
++   * more than one */
++  private static @Nullable SqlJsonTableColumn findNested(SqlNodeList columns) {
++    SqlJsonTableColumn nested = null;
++    for (SqlNode node : columns) {
++      final SqlJsonTableColumn column = (SqlJsonTableColumn) node;
++      if (column.columnType == SqlJsonTableColumn.ColumnType.NESTED) {
++        if (nested != null) {
++          throw SqlUtil.newContextException(column.getParserPosition(),
++              RESOURCE.jsonTableSiblingNestedNotSupported());
++        }
++        nested = column;
++      }
++    }
++    return nested;
++  }
++
++  /** Creates a call that returns the rows of a path in a JSON document. */
++  private RexNode rows(RexNode json, SqlNode path) {
++    return rexBuilder.makeCall(SqlInternalOperators.JSON_TABLE_ROWS, json,
++        rexBuilder.makeLiteral(pathString(path)));
++  }
++
++  /** Adds an expression for each column of a level, and for the levels nested
++   * in it, in the order in which they were declared. This is the order of the
++   * fields of the row type. */
++  private void addColumns(SqlNodeList columns, int level,
++      List<RexNode> exprs) {
++    for (SqlNode node : columns) {
++      final SqlJsonTableColumn column = (SqlJsonTableColumn) node;
++      switch (column.columnType) {
++      case ORDINALITY:
++        exprs.add(relBuilder.field(2 * level + 1));
++        break;
++      case REGULAR:
++        exprs.add(jsonValue(column, level, exprs.size()));
++        break;
++      case EXISTS:
++        exprs.add(jsonExists(column, level, exprs.size()));
++        break;
++      case NESTED:
++        addColumns(requireNonNull(column.nestedColumns, "nestedColumns"),
++            level + 1, exprs);
++        break;
++      default:
++        throw new AssertionError(column.columnType);
++      }
++    }
++  }
++
++  /** Converts a regular column. It has the semantics of {@code JSON_VALUE}. */
++  private RexNode jsonValue(SqlJsonTableColumn column, int level, int ordinal) {
++    final List<RexNode> operands = new ArrayList<>();
++    operands.add(relBuilder.field(2 * level));
++    operands.add(columnPath(column));
++    for (SqlNode behavior : column.behaviors) {
++      operands.add(behavior(behavior));
++    }
++    return rexBuilder.makeCall(fieldType(ordinal), SqlStdOperatorTable.JSON_VALUE,
++        operands);
++  }
++
++  /** Converts an EXISTS column. It has the semantics of
++   * {@code JSON_EXISTS}, converted to the type of the column. */
++  private RexNode jsonExists(SqlJsonTableColumn column, int level, int ordinal) {
++    final RelDataType type = fieldType(ordinal);
++    final RelDataTypeFactory typeFactory = rexBuilder.getTypeFactory();
++    final List<RexNode> operands = new ArrayList<>();
++    operands.add(relBuilder.field(2 * level));
++    operands.add(columnPath(column));
++    if (!column.behaviors.isEmpty()) {
++      // The first element is the behavior; the second is "ON ERROR".
++      operands.add(behavior(column.behaviors.get(0)));
++    }
++    final RexNode exists =
++        rexBuilder.makeCall(
++            typeFactory.createTypeWithNullability(
++                typeFactory.createSqlType(SqlTypeName.BOOLEAN), true),
++            SqlStdOperatorTable.JSON_EXISTS, operands);
++    final RelDataType notNullType =
++        typeFactory.createTypeWithNullability(type, false);
++    switch (type.getSqlTypeName()) {
++    case BOOLEAN:
++      return rexBuilder.makeCast(type, exists);
++    case TINYINT:
++    case SMALLINT:
++    case INTEGER:
++    case BIGINT:
++    case DECIMAL:
++      // CASE WHEN exists THEN 1 WHEN NOT exists THEN 0 ELSE NULL END
++      return rexBuilder.makeCall(type, SqlStdOperatorTable.CASE,
++          ImmutableList.of(exists,
++              rexBuilder.makeExactLiteral(BigDecimal.ONE, notNullType),
++              rexBuilder.makeCall(SqlStdOperatorTable.NOT, exists),
++              rexBuilder.makeExactLiteral(BigDecimal.ZERO, notNullType),
++              rexBuilder.makeNullLiteral(type)));
++    default:
++      throw SqlUtil.newContextException(column.getParserPosition(),
++          RESOURCE.jsonTableExistsTypeNotSupported(
++              requireNonNull(column.name, "name").getSimple(), type.toString()));
++    }
++  }
++
++  /** Returns the type of a field of the row type. */
++  private RelDataType fieldType(int ordinal) {
++    return rowType.getFieldList().get(ordinal).getType();
++  }
++
++  /** Converts the path of a column; if it does not have a PATH clause, the
++   * path is derived from the name of the column. */
++  private RexNode columnPath(SqlJsonTableColumn column) {
++    final String path =
++        column.path != null ? pathString(column.path) : withMode(column.defaultPath());
++    return rexBuilder.makeLiteral(path);
++  }
++
++  /** Converts a symbol, such as {@code ERROR}, to a flag; or the expression
++   * of a DEFAULT behavior, to an expression. */
++  private RexNode behavior(SqlNode node) {
++    if (node instanceof SqlLiteral
++        && ((SqlLiteral) node).getTypeName() == SqlTypeName.SYMBOL) {
++      return rexBuilder.makeFlag(
++          requireNonNull(((SqlLiteral) node).getValueAs(Enum.class)));
++    }
++    return bb.convertExpression(node);
++  }
++
++  /** Returns the text of a path, which has a mode. */
++  private static String pathString(SqlNode path) {
++    return withMode(SqlLiteral.unchain(path).getValueAs(String.class));
++  }
++
++  /** Adds the mode {@code lax} to a path that does not have a mode.
++   *
++   * <p>The SQL standard, and MySQL, treat a missing member as an empty result,
++   * which can trigger {@code ON EMPTY}; {@code strict} would treat it as an
++   * error. (The functions {@code JSON_VALUE} and so on, in Calcite, treat a
++   * path that does not have a mode as {@code strict}.) */
++  private static String withMode(String path) {
++    return MODE_PATTERN.matcher(path).matches() ? path : "lax " + path;
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 32fe1a813..c3a7caaa4 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -123,6 +123,7 @@ import org.apache.calcite.sql.SqlIdentifier;
+ import org.apache.calcite.sql.SqlInsert;
+ import org.apache.calcite.sql.SqlIntervalQualifier;
+ import org.apache.calcite.sql.SqlJoin;
++import org.apache.calcite.sql.SqlJsonTable;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlLambda;
+ import org.apache.calcite.sql.SqlLiteral;
+@@ -2879,6 +2880,10 @@ public class SqlToRelConverter {
+       convertPivot(bb, (SqlPivot) from);
+       return;
+ 
++    case JSON_TABLE:
++      convertJsonTable(bb, (SqlJsonTable) from, fieldNames);
++      return;
++
+     case UNPIVOT:
+       convertUnpivot(bb, (SqlUnpivot) from);
+       return;
+@@ -3209,6 +3214,23 @@ public class SqlToRelConverter {
+     bb.setRoot(rel, false);
+   }
+ 
++  /** Converts a JSON_TABLE, by expanding it into existing operators; see
++   * {@link JsonTableConverter}. The SqlNode is not changed. */
++  private void convertJsonTable(Blackboard bb, SqlJsonTable jsonTable,
++      @Nullable List<String> fieldNames) {
++    replaceSubQueries(bb, jsonTable.jsonValue,
++        RelOptUtil.Logic.TRUE_FALSE_UNKNOWN);
++    final RelDataType rowType =
++        requireNonNull(validator().getNamespace(jsonTable),
++            () -> "namespace for " + jsonTable).getRowType();
++    RelNode rel =
++        new JsonTableConverter(bb, relBuilder, jsonTable, rowType).convert();
++    if (fieldNames != null) {
++      rel = relBuilder.push(rel).rename(fieldNames).build();
++    }
++    bb.setRoot(rel, true);
++  }
++
+   protected void convertPivot(Blackboard bb, SqlPivot pivot) {
+     final SqlValidatorScope scope = validator().getJoinScope(pivot);
+     final Blackboard pivotBb = createBlackboard(scope, null, false);
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 9d2cc1f14..daf8ffbf1 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -522,6 +522,8 @@ public enum BuiltInMethod {
+       String.class, String.class),
+   JSON_EXISTS3(JsonFunctions.StatefulFunction.class, "jsonExists",
+       String.class, String.class, SqlJsonExistsErrorBehavior.class),
++  JSON_TABLE_ROWS(JsonFunctions.StatefulFunction.class, "jsonTableRows",
++      String.class, String.class),
+   JSON_VALUE(JsonFunctions.StatefulFunction.class, "jsonValue",
+       String.class, String.class,
+       SqlJsonValueEmptyOrErrorBehavior.class, Object.class,
+diff --git a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+index 62f335e80..e8f514922 100644
+--- a/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
++++ b/core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties
+@@ -23,6 +23,7 @@ BangEqualNotAllowed=Bang equal ''!='' is not allowed under the current SQL confo
+ PercentRemainderNotAllowed=Percent remainder ''%'' is not allowed under the current SQL conformance level
+ LimitStartCountOrAllNotAllowed=''LIMIT start, {0}'' is not allowed under the current SQL conformance level
+ OffsetLimitNotAllowed=''OFFSET start LIMIT count'' is not allowed under the current SQL conformance level
++JsonTablePlanNotSupported=The PLAN clause of JSON_TABLE is not supported
+ ApplyNotAllowed=APPLY operator is not allowed under the current SQL conformance level
+ ValueNotAllowed=VALUE is not allowed under the current SQL conformance level
+ PipeSyntaxNotAllowed=Pipe syntax is not allowed under the current SQL conformance level
+@@ -134,6 +135,11 @@ JoinRequiresCondition=INNER, LEFT, RIGHT, FULL, or ASOF join requires a conditio
+ DisallowsQualifyingCommonColumn=Cannot qualify common column ''{0}''
+ CrossJoinDisallowsCondition=Cannot specify condition (NATURAL keyword, or ON or USING clause) following CROSS JOIN
+ UnnestInvalidJoinType=UNNEST is only supported with INNER, LEFT, CROSS, or COMMA join, not ''{0}''
++JsonTableInvalidJoinType=JSON_TABLE is only supported with INNER, LEFT, CROSS, or COMMA join, not ''{0}''
++JsonTableInvalidJsonValueType=The first argument of JSON_TABLE must be a character string, not ''{0}''
++JsonTableDuplicateBehavior=JSON_TABLE column ''{0}'' has more than one {1} clause
++JsonTableSiblingNestedNotSupported=JSON_TABLE with more than one NESTED PATH clause at the same level is not supported
++JsonTableExistsTypeNotSupported=JSON_TABLE does not support an EXISTS column ''{0}'' of type ''{1}''
+ NaturalDisallowsOnOrUsing=Cannot specify NATURAL keyword with ON or USING clause
+ ColumnInUsingNotUnique=Column name ''{0}'' in NATURAL join or USING clause is not unique on one side of join
+ NaturalOrUsingColumnNotCompatible=Column ''{0}'' matched using NATURAL keyword or USING clause has incompatible types: cannot compare ''{1}'' to ''{2}''
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+index cd34d3fe9..455c38043 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+@@ -79,6 +79,7 @@ class SqlAdvisorTest extends SqlValidatorTestCase {
+   protected static final List<String> FROM_KEYWORDS =
+       Arrays.asList(
+           "KEYWORD(()",
++          "KEYWORD(JSON_TABLE)",
+           "KEYWORD(LATERAL)",
+           "KEYWORD(TABLE)",
+           "KEYWORD(UNNEST)");
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java b/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java
+index 9ac6db246..5f66559f2 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlAdvisorJdbcTest.java
+@@ -148,6 +148,7 @@ class SqlAdvisorJdbcTest {
+         CalciteAssert.checkResultUnordered(
+             "id=; names=null; type=MATCH",
+             "id=(; names=[(]; type=KEYWORD",
++            "id=JSON_TABLE; names=[JSON_TABLE]; type=KEYWORD", // is this in the right place ?
+             "id=LATERAL; names=[LATERAL]; type=KEYWORD",
+             "id=TABLE; names=[TABLE]; type=KEYWORD",
+             "id=UNNEST; names=[UNNEST]; type=KEYWORD",
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java b/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
+index 9ebc696f0..26fbfc3b0 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlJsonFunctionsTest.java
+@@ -492,6 +492,52 @@ class SqlJsonFunctionsTest {
+     assertJsonType(is("DOUBLE"), "11.22");
+   }
+ 
++  /** Tests the function that implements the row pattern of
++   * {@code JSON_TABLE}; see
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2871">[CALCITE-2871]
++   * Implement JSON_TABLE table function</a>. */
++  @Test void testJsonTableRows() {
++    final JsonFunctions.StatefulFunction f = new JsonFunctions.StatefulFunction();
++
++    // A definite path matches at most one item. If the item is an array, it
++    // is not unnested.
++    assertThat(f.jsonTableRows("{\"a\": {\"b\": 1}}", "lax $.a"),
++        is(Collections.singletonList("{\"b\":1}")));
++    assertThat(f.jsonTableRows("{\"a\": [1, 2]}", "lax $.a"),
++        is(Collections.singletonList("[1,2]")));
++    assertThat(f.jsonTableRows("{\"a\": 1}", "lax $"),
++        is(Collections.singletonList("{\"a\":1}")));
++    assertThat(f.jsonTableRows("{\"a\": \"x\"}", "lax $.a"),
++        is(Collections.singletonList("\"x\"")));
++
++    // An indefinite path matches each item.
++    assertThat(f.jsonTableRows("[{\"a\": 1}, {\"a\": 2}, 3, \"x\"]", "lax $[*]"),
++        is(Arrays.asList("{\"a\":1}", "{\"a\":2}", "3", "\"x\"")));
++    assertThat(f.jsonTableRows("{\"a\": [{\"b\": 1}, {\"b\": 2}]}", "lax $.a[*]"),
++        is(Arrays.asList("{\"b\":1}", "{\"b\":2}")));
++    assertThat(f.jsonTableRows("{\"a\": [{\"b\": 1}, {\"b\": 2}]}", "lax $.a[*].b"),
++        is(Arrays.asList("1", "2")));
++    // A JSON null that is an item of an array is an item.
++    assertThat(f.jsonTableRows("[1, null]", "lax $[*]"),
++        is(Arrays.asList("1", "null")));
++
++    // No items if the path matches nothing, in lax and in strict mode.
++    assertThat(f.jsonTableRows("{\"a\": 1}", "lax $.b"), is(Collections.emptyList()));
++    assertThat(f.jsonTableRows("{\"a\": 1}", "lax $.b[*]"), is(Collections.emptyList()));
++    assertThat(f.jsonTableRows("{\"a\": 1}", "strict $.b"), is(Collections.emptyList()));
++    assertThat(f.jsonTableRows("{\"a\": []}", "lax $.a[*]"), is(Collections.emptyList()));
++
++    // No items if the document or the path is not valid.
++    assertThat(f.jsonTableRows("not json", "lax $"), is(Collections.emptyList()));
++    assertThat(f.jsonTableRows("{\"a\": 1}", "lax $.[["), is(Collections.emptyList()));
++
++    // If a path has no mode, it is treated as strict, as in other JSON
++    // functions. (JSON_TABLE adds "lax" before calling this function.)
++    assertThat(f.jsonTableRows("{\"a\": 1}", "$.b"), is(Collections.emptyList()));
++    assertThat(f.jsonTableRows("{\"a\": 1}", "$.a"),
++        is(Collections.singletonList("1")));
++  }
++
+   @Test void testJsonDepth() {
+     assertJsonDepth(is(1), "{}");
+     assertJsonDepth(is(1), "false");
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index c40ae724e..5015a743b 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -5900,6 +5900,62 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).ok();
+   }
+ 
++  /** Tests that a {@code JSON_TABLE} is expanded into an unnested array of
++   * rows, and an expression for each column; see
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2871">[CALCITE-2871]
++   * Implement JSON_TABLE table function</a>. */
++  @Test void testJsonTable() {
++    final String sql = "select *\n"
++        + "from json_table('[{\"a\": 1}]', '$[*]' columns (\n"
++        + "  n for ordinality,\n"
++        + "  a integer path '$.a' default 5 on empty,\n"
++        + "  b varchar(5),\n"
++        + "  c boolean exists path '$.c',\n"
++        + "  d integer exists path 'strict $.d' false on error)) as t";
++    sql(sql).ok();
++  }
++
++  /** Tests that each {@code NESTED PATH} clause is an outer, pass-through
++   * unnest of the rows of the level above. */
++  @Test void testJsonTableNested() {
++    final String sql = "select *\n"
++        + "from json_table('[]', '$[*]' columns (\n"
++        + "  a integer path '$.a',\n"
++        + "  nested path '$.b[*]' columns (\n"
++        + "    b integer path '$.b',\n"
++        + "    nested path '$.c[*]' columns (\n"
++        + "      c integer path '$'))))";
++    sql(sql).ok();
++  }
++
++  /** Tests that a {@code JSON_TABLE} can refer to a table on its left; the
++   * reference is a correlation variable. */
++  @Test void testJsonTableLateral() {
++    final String sql = "select dept.deptno, t.a\n"
++        + "from dept, json_table(dept.name, '$' columns (a integer)) as t";
++    sql(sql).ok();
++  }
++
++  /** Tests that the second {@code NESTED PATH} at one level is rejected. */
++  @Test void testJsonTableSiblingNestedPaths() {
++    final String sql = "select *\n"
++        + "from json_table('{}', '$' columns (\n"
++        + "  nested path '$.a' columns (x integer),\n"
++        + "  nested path '$.b' columns (y integer)))";
++    sql(sql).throws_("JSON_TABLE with more than one NESTED PATH clause at the "
++        + "same level is not supported");
++  }
++
++  /** Tests that an EXISTS column of a type that cannot hold the result is
++   * rejected. */
++  @Test void testJsonTableExistsType() {
++    final String sql = "select *\n"
++        + "from json_table('{}', '$' columns (\n"
++        + "  a varchar(5) exists))";
++    sql(sql).throws_("JSON_TABLE does not support an EXISTS column 'A' of type "
++        + "'VARCHAR(5)'");
++  }
++
+   @Test void testPivot() {
+     final String sql = "SELECT *\n"
+         + "FROM (SELECT mgr, deptno, job, sal FROM emp)\n"
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 085c2cb49..5454f6dc8 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -11066,6 +11066,167 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .fails("UNNEST is only supported with INNER, LEFT, CROSS, or COMMA join, not 'RIGHT'");
+   }
+ 
++  /** Tests the row type of a {@code JSON_TABLE}; see
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2871">[CALCITE-2871]
++   * Implement JSON_TABLE table function</a>. */
++  @Test void testJsonTable() {
++    // One field per column. All are nullable, except ordinality.
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " n for ordinality,\n"
++        + " a integer path '$.a',\n"
++        + " b varchar(10),\n"
++        + " c boolean exists path '$.c'))")
++        .type("RecordType(INTEGER NOT NULL N, INTEGER A, VARCHAR(10) B, "
++            + "BOOLEAN C) NOT NULL");
++
++    // The alias is optional, and may be followed by a list of column aliases.
++    sql("select t.a from json_table('{}', '$' columns (a integer)) as t")
++        .columnType("INTEGER");
++    sql("select a from json_table('{}', '$' columns (a integer))")
++        .columnType("INTEGER");
++    sql("select t.x from json_table('{}', '$' columns (a integer)) as t (x)")
++        .columnType("INTEGER");
++    sql("select t.a from json_table('{}', '$' columns (a integer)) as t (^x, y^)")
++        .fails("List of column aliases must have same degree as table; "
++            + "table has 1 columns \\('A'\\), whereas alias list has 2 columns");
++    sql("select t.^b^ from json_table('{}', '$' columns (a integer)) as t")
++        .fails("Column 'B' not found in table 'T'");
++
++    // A dynamic parameter is an acceptable first argument.
++    sql("select * from json_table(?, '$' columns (a integer))").ok();
++  }
++
++  /** Tests that the columns of a NESTED PATH clause are included in the row
++   * type, in the order in which they are declared, and are nullable. */
++  @Test void testJsonTableNested() {
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " a integer,\n"
++        + " nested path '$.b[*]' columns (\n"
++        + "  n for ordinality,\n"
++        + "  c integer path '$.c',\n"
++        + "  nested '$.d[*]' columns (e varchar(5))),\n"
++        + " f integer))")
++        .type("RecordType(INTEGER A, INTEGER N, INTEGER C, VARCHAR(5) E, "
++            + "INTEGER F) NOT NULL");
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " n for ordinality,\n"
++        + " nested path '$.b[*]' columns (m for ordinality)))")
++        .type("RecordType(INTEGER NOT NULL N, INTEGER M) NOT NULL");
++  }
++
++  /** Tests that the first argument of {@code JSON_TABLE} can refer to the items
++   * to its left in the FROM clause, but not to those on its right. */
++  @Test void testJsonTableLateral() {
++    sql("select * from dept, json_table(dept.name, '$' "
++        + "columns (a integer path '$.a')) as t")
++        .type("RecordType(INTEGER NOT NULL DEPTNO, VARCHAR(10) NOT NULL NAME, "
++            + "INTEGER A) NOT NULL");
++    sql("select t.a from dept as d, json_table(d.name, '$' "
++        + "columns (a integer)) as t").ok();
++    sql("select d.deptno, t.a from dept as d cross join "
++        + "json_table(d.name, '$' columns (a integer)) as t").ok();
++    sql("select * from dept as d, emp as e, "
++        + "json_table(d.name || e.ename, '$' columns (a integer)) as t").ok();
++
++    // Not visible: an item to the right, or the JSON_TABLE's own alias.
++    sql("select * from json_table(^d^.name, '$' columns (a integer)) as t, "
++        + "dept as d")
++        .fails("Table 'D' not found");
++    sql("select * from dept as d, json_table(^t^.a, '$' "
++        + "columns (a integer)) as t")
++        .fails("Table 'T' not found");
++    sql("select * from dept, json_table(dept.^nosuch^, '$' "
++        + "columns (a integer)) as t")
++        .fails("Column 'NOSUCH' not found in table 'DEPT'");
++  }
++
++  /** Tests the join types with which {@code JSON_TABLE} can be used. It is
++   * implicitly lateral, so it can be the right side of an INNER, LEFT, CROSS
++   * or comma join, as {@code UNNEST} can. */
++  @Test void testJsonTableJoinType() {
++    final String jt = "json_table(dept.name, '$' columns (a integer)) as t";
++    sql("select * from dept inner join " + jt + " on true").ok();
++    sql("select * from dept left join " + jt + " on true").ok();
++    sql("select * from dept cross join " + jt).ok();
++    sql("select * from dept, " + jt).ok();
++    sql("select * from dept right ^join^ " + jt + " on true")
++        .fails("JSON_TABLE is only supported with INNER, LEFT, CROSS, or "
++            + "COMMA join, not 'RIGHT'");
++    sql("select * from dept full ^join^ " + jt + " on true")
++        .fails("JSON_TABLE is only supported with INNER, LEFT, CROSS, or "
++            + "COMMA join, not 'FULL'");
++
++    // On the right side of a LEFT join, all columns are nullable, even an
++    // ordinality column.
++    sql("select * from dept inner join json_table(dept.name, '$' "
++        + "columns (n for ordinality)) as t on true")
++        .type("RecordType(INTEGER NOT NULL DEPTNO, VARCHAR(10) NOT NULL NAME, "
++            + "INTEGER NOT NULL N) NOT NULL");
++    sql("select * from dept left join json_table(dept.name, '$' "
++        + "columns (n for ordinality)) as t on true")
++        .type("RecordType(INTEGER NOT NULL DEPTNO, VARCHAR(10) NOT NULL NAME, "
++            + "INTEGER N) NOT NULL");
++
++    // JSON_TABLE can be on the left of a join.
++    sql("select * from json_table('{}', '$' columns (a integer)) as t, dept")
++        .ok();
++  }
++
++  /** Tests the validation of the column definitions of
++   * {@code JSON_TABLE}. */
++  @Test void testJsonTableInvalid() {
++    // The first argument must be a character string.
++    sql("select * from json_table(^1^, '$' columns (a integer))")
++        .fails("The first argument of JSON_TABLE must be a character string, "
++            + "not 'INTEGER'");
++
++    // Column names must be unique, including those in NESTED clauses.
++    sql("select * from json_table('{}', '$' columns (a integer, ^a^ varchar(10)))")
++        .fails("Duplicate column name 'A' in output");
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " a integer,\n"
++        + " nested path '$.b' columns (^a^ integer)))")
++        .fails("Duplicate column name 'A' in output");
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " n for ordinality, ^n^ for ordinality))")
++        .fails("Duplicate column name 'N' in output");
++
++    // Each of ON EMPTY and ON ERROR may be specified at most once, but they
++    // may be in either order.
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " ^a^ integer path '$.a' null on empty error on empty))")
++        .fails("JSON_TABLE column 'A' has more than one ON EMPTY clause");
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " ^a^ integer path '$.a' null on error default 1 on error))")
++        .fails("JSON_TABLE column 'A' has more than one ON ERROR clause");
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " a integer path '$.a' default 1 on empty error on error,\n"
++        + " b integer path '$.b' error on error null on empty))").ok();
++
++    // The expression of a DEFAULT behavior is validated.
++    sql("select * from json_table('{}', '$' columns (\n"
++        + " a integer path '$.a' default ^nosuch^ on empty))")
++        .fails("Column 'NOSUCH' not found in any table");
++    sql("select * from dept, json_table(dept.name, '$' columns (\n"
++        + " a integer path '$.a' default dept.deptno on empty)) as t").ok();
++  }
++
++  /** Tests that a validated {@code JSON_TABLE} is still a {@code JSON_TABLE}
++   * when it is converted back to SQL: the identifiers in its first argument
++   * are expanded, but it is not rewritten into other constructs. The result
++   * can be parsed and validated again. */
++  @Test void testJsonTableExpansion() {
++    final String sql = "select * from dept,\n"
++        + " json_table(name, '$' columns (a integer path '$.a')) as t";
++    final String rewritten = "SELECT `DEPT`.`DEPTNO`, `DEPT`.`NAME`, `T`.`A`\n"
++        + "FROM `CATALOG`.`SALES`.`DEPT` AS `DEPT`,\n"
++        + "JSON_TABLE(`DEPT`.`NAME`, '$' COLUMNS (`A` INTEGER PATH '$.a')) AS `T`";
++    sql(sql)
++        .withValidatorIdentifierExpansion(true)
++        .rewritesTo(rewritten);
++    sql(rewritten).withParserConfig(c -> c.withQuoting(Quoting.BACK_TICK)).ok();
++  }
++
+   @Test void unnestMapMustNameColumnsKeyAndValueWhenNotAliased() {
+     sql("select * from unnest(map[1, 12, 2, 22])")
+         .type("RecordType(INTEGER NOT NULL KEY, INTEGER NOT NULL VALUE) NOT NULL");
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index b199f9bda..123339613 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -5335,6 +5335,82 @@ LogicalProject(EXPR$0=[JSON_QUERY($1, 'lax $', FLAG(WITHOUT_ARRAY), FLAG(SqlJson
+ ]]>
+     </Resource>
+   </TestCase>
++  <TestCase name="testJsonTable">
++    <Resource name="sql">
++      <![CDATA[select *
++from json_table('[{"a": 1}]', '$[*]' columns (
++  n for ordinality,
++  a integer path '$.a' default 5 on empty,
++  b varchar(5),
++  c boolean exists path '$.c',
++  d integer exists path 'strict $.d' false on error)) as t]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(N=[$1], A=[JSON_VALUE($0, 'lax $.a', FLAG(DEFAULT), 5, FLAG(ON EMPTY))], B=[JSON_VALUE($0, 'lax $.B')], C=[JSON_EXISTS($0, 'lax $.c')], D=[CASE(JSON_EXISTS($0, 'strict $.d', FLAG(FALSE)), 1, NOT(JSON_EXISTS($0, 'strict $.d', FLAG(FALSE))), 0, null:INTEGER)])
++  Uncollect(withOrdinality=[true], expandStructFields=[false])
++    LogicalProject(ROWS0=[$JSON_TABLE_ROWS('[{"a": 1}]', 'lax $[*]')])
++      LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJsonTableExistsType">
++    <Resource name="sql">
++      <![CDATA[select *
++from json_table('{}', '$' columns (
++  a varchar(5) exists))]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJsonTableLateral">
++    <Resource name="sql">
++      <![CDATA[select dept.deptno, t.a
++from dept, json_table(dept.name, '$' columns (a integer)) as t]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(DEPTNO=[$0], A=[$2])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], A=[$3])
++    LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{2}])
++      LogicalProject(DEPTNO=[$0], NAME=[$1], $f2=[$JSON_TABLE_ROWS($1, 'lax $')])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++      LogicalProject(A=[JSON_VALUE($0, 'lax $.A')])
++        Uncollect(withOrdinality=[true], expandStructFields=[false])
++          LogicalProject(ROWS0=[$cor0.$f2])
++            LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJsonTableNested">
++    <Resource name="sql">
++      <![CDATA[select *
++from json_table('[]', '$[*]' columns (
++  a integer path '$.a',
++  nested path '$.b[*]' columns (
++    b integer path '$.b',
++    nested path '$.c[*]' columns (
++      c integer path '$'))))]]>
++    </Resource>
++    <Resource name="plan">
++      <![CDATA[
++LogicalProject(A=[JSON_VALUE($0, 'lax $.a')], B=[JSON_VALUE($2, 'lax $.b')], C=[JSON_VALUE($4, 'lax $')])
++  Uncollect(passthrough=[{0, 1, 2, 3}], collectionFields=[{4}], withOrdinality=[true], expandStructFields=[false], isOuter=[true])
++    LogicalProject(ROW0=[$0], ORDINALITY=[$1], $f2=[$2], ORDINALITY0=[$3], $f4=[$JSON_TABLE_ROWS($2, 'lax $.c[*]')])
++      Uncollect(passthrough=[{0, 1}], collectionFields=[{2}], withOrdinality=[true], expandStructFields=[false], isOuter=[true])
++        LogicalProject(ROW0=[$0], ORDINALITY=[$1], $f2=[$JSON_TABLE_ROWS($0, 'lax $.b[*]')])
++          Uncollect(withOrdinality=[true], expandStructFields=[false])
++            LogicalProject(ROWS0=[$JSON_TABLE_ROWS('[]', 'lax $[*]')])
++              LogicalValues(tuples=[[{ 0 }]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testJsonTableSiblingNestedPaths">
++    <Resource name="sql">
++      <![CDATA[select *
++from json_table('{}', '$' columns (
++  nested path '$.a' columns (x integer),
++  nested path '$.b' columns (y integer)))]]>
++    </Resource>
++  </TestCase>
+   <TestCase name="testJsonType">
+     <Resource name="sql">
+       <![CDATA[select json_type(ename)
+diff --git a/core/src/test/resources/sql/json_table.iq b/core/src/test/resources/sql/json_table.iq
+new file mode 100644
+index 000000000..89fbd7d12
+--- /dev/null
++++ b/core/src/test/resources/sql/json_table.iq
+@@ -0,0 +1,353 @@
++# json_table.iq - Tests for the JSON_TABLE table function
++#
++# Licensed to the Apache Software Foundation (ASF) under one or more
++# contributor license agreements.  See the NOTICE file distributed with
++# this work for additional information regarding copyright ownership.
++# The ASF licenses this file to you under the Apache License, Version 2.0
++# (the "License"); you may not use this file except in compliance with
++# the License.  You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++!use scott
++!set outputformat mysql
++
++# [CALCITE-2871] Implement JSON_TABLE table function
++#
++# One row for each item that the row path matches; regular columns, an
++# ordinality column, and a column that is missing from one of the items.
++select *
++from json_table('[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}, {"a": 3}]', '$[*]'
++  columns (
++    n for ordinality,
++    a integer path '$.a',
++    b varchar(10) path '$.b')) as t;
+++---+---+---+
++| N | A | B |
+++---+---+---+
++| 1 | 1 | x |
++| 2 | 2 | y |
++| 3 | 3 |   |
+++---+---+---+
++(3 rows)
++
++!ok
++
++# The alias is optional; a column that does not have a PATH uses the member
++# that has the name of the column. The name is as the SQL parser sees it, so a
++# name that is not quoted is in upper case.
++select *
++from json_table('{"a": 1, "b": 2}', '$' columns ("a" integer, "b" integer));
+++---+---+
++| a | b |
+++---+---+
++| 1 | 2 |
+++---+---+
++(1 row)
++
++!ok
++
++select *
++from json_table('{"A": 1, "b": 2}', '$' columns (a integer, "b" integer, c integer));
+++---+---+---+
++| A | b | C |
+++---+---+---+
++| 1 | 2 |   |
+++---+---+---+
++(1 row)
++
++!ok
++
++# A path without a mode is lax: a missing member is empty (not an error), so
++# ON EMPTY applies. In strict mode a missing member is an error, so ON ERROR
++# applies (and the default is NULL).
++select *
++from json_table('[{"a": 1}, {"b": 2}]', '$[*]' columns (
++  n for ordinality,
++  default_mode integer path '$.a' default 99 on empty,
++  lax_mode integer path 'lax $.a' default 99 on empty,
++  strict_mode integer path 'strict $.a' default 99 on empty)) as t;
+++---+--------------+----------+-------------+
++| N | DEFAULT_MODE | LAX_MODE | STRICT_MODE |
+++---+--------------+----------+-------------+
++| 1 |            1 |        1 |           1 |
++| 2 |           99 |       99 |             |
+++---+--------------+----------+-------------+
++(2 rows)
++
++!ok
++
++select *
++from json_table('[{"a": 1}, {"b": 2}]', '$[*]' columns (
++  n for ordinality,
++  a integer path '$.a' null on empty,
++  b integer path '$.b' default -1 on empty)) as t;
+++---+---+----+
++| N | A | B  |
+++---+---+----+
++| 1 | 1 | -1 |
++| 2 |   |  2 |
+++---+---+----+
++(2 rows)
++
++!ok
++
++# EXISTS columns, of various types.
++select *
++from json_table('[{"a": 1}, {"b": 2}, {}]', '$[*]' columns (
++  n for ordinality,
++  has_a boolean exists path '$.a',
++  has_b integer exists path '$.b',
++  has_c tinyint exists)) as t;
+++---+-------+-------+-------+
++| N | HAS_A | HAS_B | HAS_C |
+++---+-------+-------+-------+
++| 1 | true  |     0 |     0 |
++| 2 | false |     1 |     0 |
++| 3 | false |     0 |     0 |
+++---+-------+-------+-------+
++(3 rows)
++
++!ok
++
++# A definite path (no wildcard) identifies one item, even if it is an array.
++select *
++from json_table('{"items": [1, 2]}', '$.items' columns (
++  v varchar(10) path '$')) as t;
+++---+
++| V |
+++---+
++|   |
+++---+
++(1 row)
++
++!ok
++
++# An indefinite path has an item for each match.
++select *
++from json_table('{"items": [1, 2, 3]}', '$.items[*]' columns (
++  n for ordinality,
++  v integer path '$')) as t;
+++---+---+
++| N | V |
+++---+---+
++| 1 | 1 |
++| 2 | 2 |
++| 3 | 3 |
+++---+---+
++(3 rows)
++
++!ok
++
++# No rows if the path does not match, or the document is not valid JSON.
++select count(*) as c
++from json_table('{"a": 1}', '$.b[*]' columns (v integer path '$')) as t;
+++---+
++| C |
+++---+
++| 0 |
+++---+
++(1 row)
++
++!ok
++
++select count(*) as c
++from json_table('not json', '$[*]' columns (v integer path '$')) as t;
+++---+
++| C |
+++---+
++| 0 |
+++---+
++(1 row)
++
++!ok
++
++# A table that is on the left of a JSON_TABLE can be referenced by it.
++select b.id, jt.name, jt.n
++from (values (1, '{"names": ["alice", "alan"]}'),
++             (2, '{"names": ["bob"]}'),
++             (3, '{"names": []}')) as b(id, doc),
++  json_table(b.doc, '$.names[*]' columns (
++    n for ordinality,
++    name varchar(10) path '$')) as jt
++order by b.id, jt.n;
+++----+-------+---+
++| ID | NAME  | N |
+++----+-------+---+
++|  1 | alice | 1 |
++|  1 | alan  | 2 |
++|  2 | bob   | 1 |
+++----+-------+---+
++(3 rows)
++
++!ok
++
++# LEFT JOIN: a row on the left that has no match on the right is retained.
++select b.id, jt.name, jt.n
++from (values (1, '{"names": ["alice", "alan"]}'),
++             (2, '{"names": ["bob"]}'),
++             (3, '{"names": []}')) as b(id, doc)
++  left join json_table(b.doc, '$.names[*]' columns (
++    n for ordinality,
++    name varchar(10) path '$')) as jt on true
++order by b.id, jt.n;
+++----+-------+---+
++| ID | NAME  | N |
+++----+-------+---+
++|  1 | alice | 1 |
++|  1 | alan  | 2 |
++|  2 | bob   | 1 |
++|  3 |       |   |
+++----+-------+---+
++(4 rows)
++
++!ok
++
++# The JSON_TABLE is expanded in a query that has other clauses.
++select jt.k, count(*) as c, sum(jt.v) as s
++from json_table('[{"k": "a", "v": 1}, {"k": "b", "v": 2}, {"k": "a", "v": 3}]',
++  '$[*]' columns (
++    k varchar(5) path '$.k',
++    v integer path '$.v')) as jt
++where jt.v > 0
++group by jt.k
++order by jt.k;
+++---+---+---+
++| K | C | S |
+++---+---+---+
++| a | 2 | 4 |
++| b | 1 | 2 |
+++---+---+---+
++(2 rows)
++
++!ok
++
++# The columns of a NESTED PATH are NULL if it does not match.
++select *
++from json_table('[{"id": 1, "p": [{"t": "home"}, {"t": "work"}]},
++                  {"id": 2, "p": []},
++                  {"id": 3}]', '$[*]' columns (
++  id integer path '$.id',
++  nested path '$.p[*]' columns (
++    t varchar(10) path '$.t',
++    k for ordinality))) as jt;
+++----+------+---+
++| ID | T    | K |
+++----+------+---+
++|  1 | home | 1 |
++|  1 | work | 2 |
++|  2 |      |   |
++|  3 |      |   |
+++----+------+---+
++(4 rows)
++
++!ok
++
++# Nested paths can be nested, and a column can follow a nested path. The
++# ordinality of a nested path is counted separately.
++select *
++from json_table('[{"a": 1, "b": [{"c": 10, "d": [100, 200]}, {"c": 20, "d": []}]},
++                  {"a": 2, "b": []}]', '$[*]' columns (
++  a integer path '$.a',
++  nested '$.b[*]' columns (
++    nb for ordinality,
++    c integer path '$.c',
++    nested '$.d[*]' columns (
++      nd for ordinality,
++      d integer path '$')),
++  z integer path '$.a')) as jt;
+++---+----+----+----+-----+---+
++| A | NB | C  | ND | D   | Z |
+++---+----+----+----+-----+---+
++| 1 |  1 | 10 |  1 | 100 | 1 |
++| 1 |  1 | 10 |  2 | 200 | 1 |
++| 1 |  2 | 20 |    |     | 1 |
++| 2 |    |    |    |     | 2 |
+++---+----+----+----+-----+---+
++(4 rows)
++
++!ok
++
++# A column alias list renames the columns.
++select x, y
++from json_table('{"a": 1, "b": 2}', '$' columns ("a" integer, "b" integer)) as t(x, y);
+++---+---+
++| X | Y |
+++---+---+
++| 1 | 2 |
+++---+---+
++(1 row)
++
++!ok
++
++# ERROR ON EMPTY is raised when the path does not match.
++select *
++from json_table('[{"a": 1}, {"b": 2}]', '$[*]' columns (
++  a integer path '$.a' error on empty)) as t;
++Empty result of JSON_VALUE function is not allowed
++!error
++
++# More than one NESTED PATH at the same level is not supported.
++select *
++from json_table('{}', '$' columns (
++  nested path '$.a' columns (x integer),
++  nested path '$.b' columns (y integer))) as t;
++JSON_TABLE with more than one NESTED PATH clause at the same level is not supported
++!error
++
++# An EXISTS column must be boolean or numeric.
++select *
++from json_table('{}', '$' columns (has_a varchar(5) exists path '$.a')) as t;
++JSON_TABLE does not support an EXISTS column 'HAS_A' of type 'VARCHAR(5)'
++!error
++
++# JSON_TABLE is not supported on the right of a RIGHT or FULL join (validator).
++select *
++from (values (1, '{}')) as b(id, doc)
++  right join json_table(b.doc, '$' columns (x integer)) as t on true;
++JSON_TABLE is only supported with INNER, LEFT, CROSS, or COMMA join, not 'RIGHT'
++!error
++
++# The examples in reference.md.
++select *
++from json_table('[{"id": 1, "p": [{"t": "home"}, {"t": "work"}]},
++                  {"id": 2, "p": []},
++                  {"id": 3}]', '$[*]' columns (
++  id integer path '$.id',
++  nested path '$.p[*]' columns (
++    t varchar(10) path '$.t',
++    k for ordinality))) as jt;
+++----+------+---+
++| ID | T    | K |
+++----+------+---+
++|  1 | home | 1 |
++|  1 | work | 2 |
++|  2 |      |   |
++|  3 |      |   |
+++----+------+---+
++(4 rows)
++
++!ok
++
++select d.id, jt.*
++from (values (1, '{"a": 1}'), (2, '{"b": 2}')) as d (id, doc),
++  json_table(d.doc, '$' columns (
++    a integer path '$.a' default 99 on empty,
++    has_b boolean exists path '$.b')) as jt;
+++----+----+-------+
++| ID | A  | HAS_B |
+++----+----+-------+
++|  1 |  1 | false |
++|  2 | 99 | true  |
+++----+----+-------+
++(2 rows)
++
++!ok
++
++# End of json_table.iq
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index a305e1eb7..9b222fc2b 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -758,6 +758,7 @@ COLLATION_NAME,
+ COLLATION_SCHEMA,
+ **COLLECT**,
+ **COLUMN**,
++COLUMNS,
+ COLUMN_NAME,
+ COMMAND_FUNCTION,
+ COMMAND_FUNCTION_CODE,
+@@ -965,6 +966,7 @@ JSON,
+ **JSON_OBJECTAGG**,
+ **JSON_QUERY**,
+ **JSON_SCOPE**,
++**JSON_TABLE**,
+ **JSON_VALUE**,
+ K,
+ KEY,
+@@ -1034,6 +1036,7 @@ NANOSECOND,
+ **NATURAL**,
+ **NCHAR**,
+ **NCLOB**,
++NESTED,
+ NESTING,
+ **NEW**,
+ **NEXT**,
+@@ -3098,9 +3101,117 @@ Comparison:
+ |JSON QUERY WITH UNCONDITIONAL ARRAY WRAPPER | [ "[1,2]" ] | [ [1,2] ]   | [ "hi" ]
+ |JSON QUERY WITH CONDITIONAL ARRAY WRAPPER   | [ "[1,2]" ] | [1,2]       | [ "hi" ]
+ 
+-Not implemented:
++#### JSON_TABLE
++
++| Operator syntax        | Description
++|:---------------------- |:-----------
++| JSON_TABLE(jsonValue, path COLUMNS ( column [, column ]* ) ) | A table that has a row for each item that *path* matches in *jsonValue*, and a field for each *column*
++
++{% highlight sql %}
++column:
++      name FOR ORDINALITY
++  |   name type [ PATH path ]
++        [ { ERROR | NULL | DEFAULT expr } ON EMPTY ]
++        [ { ERROR | NULL | DEFAULT expr } ON ERROR ]
++  |   name type EXISTS [ PATH path ]
++        [ { TRUE | FALSE | UNKNOWN | ERROR } ON ERROR ]
++  |   NESTED [ PATH ] path COLUMNS ( column [, column ]* )
++{% endhighlight %}
++
++`JSON_TABLE` is a table reference, and can occur wherever a table can occur
++in a `FROM` clause. Like `UNNEST`, it is implicitly lateral: *jsonValue* can
++refer to the tables that are to the left of it in the `FROM` clause. The
++alias is optional, and `JSON_TABLE` can be the right side of an `INNER`,
++`LEFT`, `CROSS` or comma join, but not of a `RIGHT` or `FULL` join.
++
++Note:
++
++* The row path *path* is evaluated against *jsonValue*, and generates a row
++  for each item that it matches. A path that is definite, such as `$.a.b`,
++  matches at most one item, even if that item is an array; a path that has
++  a wildcard, such as `$.a[*]`, matches each element. There are no rows if
++  the path does not match anything, or if *jsonValue* is not valid JSON.
++* Each *column* is evaluated against the item of a row, so its *path* is
++  relative to that item.
++  * A `FOR ORDINALITY` column has the number of the row, counted from 1. It
++    has type `INTEGER`.
++  * A column with a *type* has the value that `JSON_VALUE(item, path
++    RETURNING type ...)` would have, and the `ON EMPTY` and `ON ERROR`
++    clauses have the same meaning.
++  * An `EXISTS` column has the value that `JSON_EXISTS(item, path ...)` would
++    have. Its *type* must be `BOOLEAN` or an exact numeric type; in the
++    latter case the value is 1 or 0.
++  * `NESTED PATH` generates a row for each item that the nested *path*
++    matches in the item of the row above; its columns follow in the result.
++    The rows of the level above are retained if the nested path does not
++    match anything, and the columns of the nested level are `NULL`. Each
++    nested path counts its own `FOR ORDINALITY` column.
++* The fields of the table are the columns, in the order in which they are
++  declared (including those of `NESTED PATH` clauses, at the position of
++  the clause). All fields can be `NULL`, except a `FOR ORDINALITY` column
++  that is not in a nested path. Column names must be unique.
++* If a column does not have a `PATH` clause, its path is `$.name`, where
++  *name* is the name of the column as it is after the parser has processed
++  it. Therefore, unless the name is quoted, it is in upper case; write
++  `"name"` to match `{"name": ...}`.
++* A path that does not have a mode (`lax` or `strict`) is `lax` in
++  `JSON_TABLE`, as in the SQL standard and in MySQL: a member that is
++  missing is empty (and the `ON EMPTY` clause applies), not an error. (The
++  functions `JSON_VALUE` and so on treat a path that does not have a mode as
++  `strict`.)
++* Not supported: the `PLAN` clause, the `PASSING` clause, columns with
++  `FORMAT JSON`, and a `JSON_TABLE`-level `ON ERROR` clause. A `JSON_TABLE`
++  that has more than one `NESTED PATH` at the same level can be parsed and
++  validated, but not converted to a query plan.
++* Converting a query to the MySQL dialect generates MySQL syntax for
++  `JSON_TABLE`: the `lax` mode is removed from paths (a `strict` path cannot
++  be converted), a path is written for each column, default values are
++  converted to JSON strings, and an alias is generated if there is none.
++  A list of column aliases, as in `AS jt (x, y)`, cannot be converted;
++  name the columns in the `COLUMNS` clause instead.
++
++Example Data:
++
++{% highlight json %}
++[{"id": 1, "p": [{"t": "home"}, {"t": "work"}]},
++ {"id": 2, "p": []},
++ {"id": 3}]
++{% endhighlight json %}
++
++Example: one row for each element of the array, and each element of the
++nested arrays.
++
++{% highlight sql %}
++SELECT *
++FROM JSON_TABLE(doc, '$[*]' COLUMNS (
++  id INTEGER PATH '$.id',
++  NESTED PATH '$.p[*]' COLUMNS (
++    t VARCHAR(10) PATH '$.t',
++    k FOR ORDINALITY))) AS jt
++{% endhighlight %}
++
++|ID |T    |K
++|--:|:----|--:
++|1  |home |1
++|1  |work |2
++|2  |NULL |NULL
++|3  |NULL |NULL
++
++Example: a table to the left of the `JSON_TABLE`, and the `ON EMPTY` and
++`EXISTS` clauses.
++
++{% highlight sql %}
++SELECT d.id, jt.*
++FROM (VALUES (1, '{"a": 1}'), (2, '{"b": 2}')) AS d (id, doc),
++  JSON_TABLE(d.doc, '$' COLUMNS (
++    a INTEGER PATH '$.a' DEFAULT 99 ON EMPTY,
++    has_b BOOLEAN EXISTS PATH '$.b')) AS jt
++{% endhighlight %}
+ 
+-* JSON_TABLE
++|ID |A  |HAS_B
++|--:|--:|:----
++|1  |1  |false
++|2  |99 |true
+ 
+ #### Constructor Functions
+ 
+diff --git a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index e95028472..f89cfe945 100644
+--- a/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -33,6 +33,7 @@ import org.apache.calcite.sql.SqlSetOption;
+ import org.apache.calcite.sql.SqlUnknownLiteral;
+ import org.apache.calcite.sql.SqlWriterConfig;
+ import org.apache.calcite.sql.dialect.AnsiSqlDialect;
++import org.apache.calcite.sql.dialect.MysqlSqlDialect;
+ import org.apache.calcite.sql.dialect.SparkSqlDialect;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql.parser.SqlParser.Config;
+@@ -90,6 +91,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.Matchers.hasSize;
+ import static org.hamcrest.Matchers.hasToString;
+ import static org.junit.jupiter.api.Assertions.assertNotSame;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assumptions.assumeFalse;
+ 
+@@ -335,6 +337,7 @@ public class SqlParserTest {
+       "JSON_OBJECTAGG",                                                    "c",
+       "JSON_QUERY",                                                        "c",
+       "JSON_SCOPE",                                                        "c",
++      "JSON_TABLE",                                                        "c",
+       "JSON_VALUE",                                                        "c",
+       "KEEP",                                              "2011",
+       "KEY",                           "92", "99",
+@@ -9953,6 +9956,317 @@ public class SqlParserTest {
+             + "RETURNING INTEGER DEFAULT 10 ON EMPTY ERROR ON ERROR)");
+   }
+ 
++  /** Tests the {@code JSON_TABLE} table reference; see
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-2871">[CALCITE-2871]
++   * Implement JSON_TABLE table function</a>. */
++  @Test void testJsonTable() {
++    final String sql = "select * from json_table('{\"a\": 1}', 'lax $'\n"
++        + " columns (a integer path 'lax $.a')) as t";
++    final String expected = "SELECT *\n"
++        + "FROM JSON_TABLE('{\"a\": 1}', 'lax $' "
++        + "COLUMNS (`A` INTEGER PATH 'lax $.a')) AS `T`";
++    sql(sql).ok(expected);
++
++    // The alias, and a column alias list, are parsed like those of any other
++    // table reference; the alias is optional.
++    sql("select * from json_table('{}', '$' columns (a integer))")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE('{}', '$' COLUMNS (`A` INTEGER))");
++    sql("select * from json_table('{}', '$' columns (a integer)) as t (x)")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE('{}', '$' COLUMNS (`A` INTEGER)) AS `T` (`X`)");
++  }
++
++  /** Tests that the first argument of {@code JSON_TABLE} can refer to a table
++   * that appears earlier in the FROM clause. */
++  @Test void testJsonTableLateral() {
++    final String sql = "select b.id, jt.name\n"
++        + "from bookclub as b,\n"
++        + " json_table(b.jcol, 'lax $' columns (name varchar(30))) as jt";
++    final String expected = "SELECT `B`.`ID`, `JT`.`NAME`\n"
++        + "FROM `BOOKCLUB` AS `B`,\n"
++        + "JSON_TABLE(`B`.`JCOL`, 'lax $' "
++        + "COLUMNS (`NAME` VARCHAR(30))) AS `JT`";
++    sql(sql).ok(expected);
++  }
++
++  /** Tests the four kinds of column of {@code JSON_TABLE}. */
++  @Test void testJsonTableColumns() {
++    // Ordinality, regular (with and without PATH), EXISTS, NESTED.
++    final String sql = "select * from json_table('{}', 'lax $'\n"
++        + " columns (\n"
++        + "  n for ordinality,\n"
++        + "  a integer path 'lax $.a',\n"
++        + "  b varchar(10),\n"
++        + "  c boolean exists path 'lax $.c',\n"
++        + "  d boolean exists,\n"
++        + "  nested path 'lax $.e[*]' columns (\n"
++        + "   f integer path 'lax $.f',\n"
++        + "   nested 'lax $.g[*]' columns (h integer path 'lax $.h')))) as t";
++    final String expected = "SELECT *\n"
++        + "FROM JSON_TABLE('{}', 'lax $' COLUMNS ("
++        + "`N` FOR ORDINALITY, "
++        + "`A` INTEGER PATH 'lax $.a', "
++        + "`B` VARCHAR(10), "
++        + "`C` BOOLEAN EXISTS PATH 'lax $.c', "
++        + "`D` BOOLEAN EXISTS, "
++        + "NESTED PATH 'lax $.e[*]' COLUMNS ("
++        + "`F` INTEGER PATH 'lax $.f', "
++        + "NESTED PATH 'lax $.g[*]' COLUMNS (`H` INTEGER PATH 'lax $.h')))) "
++        + "AS `T`";
++    sql(sql).ok(expected);
++  }
++
++  /** Tests the ON EMPTY and ON ERROR behaviors of {@code JSON_TABLE}
++   * columns. The behaviors that were written are preserved; the defaults
++   * are not filled in. */
++  @Test void testJsonTableBehaviors() {
++    final String sql = "select * from json_table('{}', '$' columns (\n"
++        + " a integer path '$.a' default 10 on empty error on error,\n"
++        + " b integer path '$.b' null on empty,\n"
++        + " c integer path '$.c' error on error,\n"
++        + " d boolean exists path '$.d' unknown on error,\n"
++        + " e boolean exists path '$.e' error on error)) as t";
++    final String expected = "SELECT *\n"
++        + "FROM JSON_TABLE('{}', '$' COLUMNS ("
++        + "`A` INTEGER PATH '$.a' DEFAULT 10 ON EMPTY ERROR ON ERROR, "
++        + "`B` INTEGER PATH '$.b' NULL ON EMPTY, "
++        + "`C` INTEGER PATH '$.c' ERROR ON ERROR, "
++        + "`D` BOOLEAN EXISTS PATH '$.d' UNKNOWN ON ERROR, "
++        + "`E` BOOLEAN EXISTS PATH '$.e' ERROR ON ERROR)) AS `T`";
++    sql(sql).ok(expected);
++  }
++
++  /** NESTED is a non-reserved keyword, so it can be used as a column name,
++   * including as the name of a column in a JSON_TABLE. */
++  @Test void testJsonTableNestedAsIdentifier() {
++    sql("select * from json_table('{}', '$' columns (nested integer path '$.n'))")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE('{}', '$' COLUMNS (`NESTED` INTEGER PATH '$.n'))");
++    sql("select nested from t")
++        .ok("SELECT `NESTED`\n"
++            + "FROM `T`");
++  }
++
++  /** Tests the parts of the {@code JSON_TABLE} syntax that are not supported:
++   * the PLAN clause, the PASSING clause, and a path that is not a string
++   * literal. */
++  @Test void testJsonTableUnsupported() {
++    sql("select * from json_table('{}', '$' columns (a integer) ^plan^ default (inner))")
++        .fails("The PLAN clause of JSON_TABLE is not supported");
++    sql("select * from json_table('{}', '$' ^passing^ 1 as x columns (a integer))")
++        .fails("(?s).*Encountered \"passing\" at .*");
++    sql("select * from json_table('{}', ^p^ columns (a integer))")
++        .fails("(?s).*Encountered \"p\" at .*");
++    // At least one column is required.
++    sql("select * from json_table('{}', '$' columns (^)^)")
++        .fails("(?s).*Encountered \"\\)\" at .*");
++  }
++
++  /** Tests that {@code JSON_TABLE} can be converted to MySQL syntax, in
++   * which a path has no mode and must be present, and the default of an
++   * {@code ON EMPTY} or {@code ON ERROR} clause is a JSON string. */
++  @Test void testJsonTableMysql() {
++    final SqlParserFixture f = fixture().withDialect(MysqlSqlDialect.DEFAULT);
++
++    // The example from CALCITE-2871: the modes are removed.
++    f.sql("select bookclub.id, jt.name, jt.type, jt.number\n"
++        + "from bookclub,\n"
++        + " json_table(bookclub.jcol, 'lax $' columns (\n"
++        + "  name varchar(30) path 'lax $.Name',\n"
++        + "  nested path 'lax $.phoneNumber[*]' columns (\n"
++        + "   type varchar(10) path 'lax $.type',\n"
++        + "   number char(12) path 'lax $.number'))) as jt")
++        .ok("SELECT `bookclub`.`id`, `jt`.`name`, `jt`.`type`, `jt`.`number`\n"
++            + "FROM `bookclub`,\n"
++            + "JSON_TABLE(`bookclub`.`jcol`, '$' COLUMNS ("
++            + "`name` VARCHAR(30) PATH '$.Name', "
++            + "NESTED PATH '$.phoneNumber[*]' COLUMNS ("
++            + "`type` VARCHAR(10) PATH '$.type', "
++            + "`number` CHAR(12) PATH '$.number'))) AS `jt`");
++
++    // The mode is optional, and may be in upper case or have no space.
++    f.sql("select * from json_table(j, '$' columns (a int path 'LAX$.a')) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS (`a` INTEGER PATH '$.a')) AS `t`");
++
++    // MySQL requires a path, so the default path is written. A name that is
++    // not a simple identifier is quoted.
++    f.sql("select * from json_table(j, '$' columns (\n"
++        + " a int,\n"
++        + " `a b` int,\n"
++        + " `a\"b` int,\n"
++        + " c int exists,\n"
++        + " n for ordinality)) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS ("
++            + "`a` INTEGER PATH '$.a', "
++            + "`a b` INTEGER PATH '$.\"a b\"', "
++            + "`a\"b` INTEGER PATH '$.\"a\\\\\"b\"', "
++            + "`c` INTEGER EXISTS PATH '$.c', "
++            + "`n` FOR ORDINALITY)) AS `t`");
++
++    // ON EMPTY is written before ON ERROR, and NULL and ERROR are unchanged.
++    f.sql("select * from json_table(j, '$' columns (\n"
++        + " a int path '$.a' error on error null on empty,\n"
++        + " b int path '$.b' error on error,\n"
++        + " c int path '$.c' error on empty)) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS ("
++            + "`a` INTEGER PATH '$.a' NULL ON EMPTY ERROR ON ERROR, "
++            + "`b` INTEGER PATH '$.b' ERROR ON ERROR, "
++            + "`c` INTEGER PATH '$.c' ERROR ON EMPTY)) AS `t`");
++
++    // The default is a JSON string, so a literal is converted to JSON.
++    f.sql("select * from json_table(j, '$' columns (\n"
++        + " a int path '$.a' default 10 on empty default -1.5 on error,\n"
++        + " b boolean path '$.b' default true on empty,\n"
++        + " c varchar(10) path '$.c' default 'x' on error,\n"
++        + " d varchar(10) path '$.d' default 'a\"b\\c' on empty)) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS ("
++            + "`a` INTEGER PATH '$.a' DEFAULT '10' ON EMPTY "
++            + "DEFAULT '-1.5' ON ERROR, "
++            + "`b` BOOLEAN PATH '$.b' DEFAULT 'true' ON EMPTY, "
++            + "`c` VARCHAR(10) PATH '$.c' DEFAULT '\"x\"' ON ERROR, "
++            + "`d` VARCHAR(10) PATH '$.d' "
++            // The value is a"b\c; the JSON string is "a\"b\\c"; and each
++            // backslash in it is doubled again in a MySQL string literal.
++            + "DEFAULT '\"a\\\\\"b\\\\\\\\c\"' ON EMPTY)) AS `t`");
++  }
++
++  /** Tests that the names of the columns of a {@code JSON_TABLE}, and the
++   * default paths that are derived from them, are written as they are in the
++   * query. This is what the MySQL dialect does for all identifiers: it says
++   * that unquoted identifiers keep their case, and parses accordingly. */
++  @Test void testJsonTableMysqlCase() {
++    final SqlParserFixture f = fixture().withDialect(MysqlSqlDialect.DEFAULT);
++    f.sql("select * from json_table(j, '$' columns (\n"
++        + " Name int, `Odd Name` int, N for ordinality)) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS ("
++            + "`Name` INTEGER PATH '$.Name', "
++            + "`Odd Name` INTEGER PATH '$.\"Odd Name\"', "
++            + "`N` FOR ORDINALITY)) AS `t`");
++  }
++
++  /** Tests that an alias is generated for a {@code JSON_TABLE} that does not
++   * have one, because MySQL requires it. */
++  @Test void testJsonTableMysqlAlias() {
++    final SqlParserFixture f = fixture().withDialect(MysqlSqlDialect.DEFAULT);
++    final String jt = "JSON_TABLE(`j`, '$' COLUMNS (`a` INTEGER PATH '$.a'))";
++
++    // The alias is named after the position of the JSON_TABLE.
++    f.sql("select * from json_table(j, '$' columns (a int))")
++        .ok("SELECT *\n"
++            + "FROM " + jt + " AS `json_table_1_15`");
++
++    // Each JSON_TABLE has its own alias, in any kind of join.
++    f.sql("select * from t,\n"
++        + " json_table(t.j, '$' columns (a int)),\n"
++        + " json_table(t.k, '$' columns (b int))")
++        .ok("SELECT *\n"
++            + "FROM `t`,\n"
++            + "JSON_TABLE(`t`.`j`, '$' COLUMNS (`a` INTEGER PATH '$.a'))"
++            + " AS `json_table_2_2`,\n"
++            + "JSON_TABLE(`t`.`k`, '$' COLUMNS (`b` INTEGER PATH '$.b'))"
++            + " AS `json_table_3_2`");
++    f.sql("select * from t left join json_table(t.j, '$' columns (a int))"
++        + " on true")
++        .ok("SELECT *\n"
++            + "FROM `t`\n"
++            + "LEFT JOIN JSON_TABLE(`t`.`j`, '$' COLUMNS (`a` INTEGER PATH '$.a'))"
++            + " AS `json_table_1_27` ON TRUE");
++
++    // If there is an alias, it is not changed, and no other is written.
++    f.sql("select * from json_table(j, '$' columns (a int)) as t")
++        .ok("SELECT *\n"
++            + "FROM " + jt + " AS `t`");
++
++    // MySQL does not allow a list of column aliases for a JSON_TABLE (see
++    // testJsonTableMysqlUnsupported), but it is not an error for other tables.
++    f.sql("select * from t as a (x)")
++        .ok("SELECT *\n"
++            + "FROM `t` AS `a` (`x`)");
++  }
++
++  /** Tests that {@code JSON_TABLE} is not converted to MySQL syntax if MySQL
++   * cannot represent it, because that would change its meaning. */
++  @Test void testJsonTableMysqlUnsupported() {
++    // MySQL does not have strict paths.
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, 'strict $' columns (a int)) as t",
++        "does not support strict JSON paths, such as 'strict $'");
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns (a int path 'strict $.a')) "
++            + "as t",
++        "does not support strict JSON paths, such as 'strict $.a'");
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns ("
++            + "nested path ' Strict $.b' columns (a int))) as t",
++        "does not support strict JSON paths");
++
++    // MySQL does not have ON ERROR for EXISTS columns.
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns ("
++            + "a int exists path '$.a' false on error)) as t",
++        "does not support an ON ERROR clause for an EXISTS column");
++
++    // MySQL can only have a JSON string as a default.
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns ("
++            + "a int path '$.a' default 1 + 2 on empty)) as t",
++        "does not support a default value of JSON_TABLE that is not a "
++            + "literal");
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns ("
++            + "a date path '$.a' default date '2020-01-01' on empty)) as t",
++        "does not support a default value of JSON_TABLE that is not a "
++            + "literal");
++
++    // MySQL does not allow a list of column aliases for a JSON_TABLE (the
++    // names can be changed in the COLUMNS clause); the query is valid in
++    // standard SQL, so it is not rejected until it is converted to MySQL.
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns (a int)) as t (x)",
++        "does not support a list of column aliases for a JSON_TABLE, such as "
++            + "'AS t (...)'");
++
++    // MySQL requires a length for VARCHAR; anything else is OK.
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns (a int, b varchar)) as t",
++        "does not support a VARCHAR column of JSON_TABLE that does not have "
++            + "a length, such as 'b'");
++    checkJsonTableMysqlUnsupported(
++        "select * from json_table(j, '$' columns ("
++            + "nested path '$.n' columns (c character varying exists))) as t",
++        "does not support a VARCHAR column of JSON_TABLE that does not have "
++            + "a length, such as 'c'");
++    final SqlParserFixture f = fixture().withDialect(MysqlSqlDialect.DEFAULT);
++    f.sql("select * from json_table(j, '$' columns (a varchar(5), b char, "
++        + "c char(3), d decimal(5, 2), e double)) as t")
++        .ok("SELECT *\n"
++            + "FROM JSON_TABLE(`j`, '$' COLUMNS ("
++            + "`a` VARCHAR(5) PATH '$.a', `b` CHAR PATH '$.b', "
++            + "`c` CHAR(3) PATH '$.c', `d` DECIMAL(5, 2) PATH '$.d', "
++            + "`e` DOUBLE PATH '$.e')) AS `t`");
++  }
++
++  private void checkJsonTableMysqlUnsupported(String sql, String message) {
++    final SqlParser.Config config =
++        MysqlSqlDialect.DEFAULT.configureParser(SqlParser.config());
++    final SqlNode node;
++    try {
++      node = SqlParser.create(sql, config).parseQuery();
++    } catch (SqlParseException e) {
++      throw new RuntimeException(e);
++    }
++    final UnsupportedOperationException e =
++        assertThrows(UnsupportedOperationException.class,
++            () -> node.toSqlString(MysqlSqlDialect.DEFAULT));
++    assertThat(e.getMessage(), containsString(message));
++  }
++
+   @Test void testJsonQuery() {
+     expr("json_query('{\"foo\": \"bar\"}', 'lax $' WITHOUT ARRAY WRAPPER)")
+         .ok("JSON_QUERY('{\"foo\": \"bar\"}', "

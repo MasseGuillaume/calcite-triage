@@ -1,0 +1,200 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 9685bd97b..59d7d6f96 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -694,18 +694,13 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+ 
+     for (String name : commonColumnNames) {
+       if (matcher.matches(identifier.getSimple(), name)) {
+-        final List<SqlNode> qualifiedNode = new ArrayList<>();
+-        for (ScopeChild child : requireNonNull(scope, "scope").children) {
+-          if (matcher.indexOf(child.namespace.getRowType().getFieldNames(), name) >= 0) {
+-            final SqlIdentifier exp =
+-                new SqlIdentifier(
+-                    ImmutableList.of(child.name, name),
+-                    identifier.getParserPosition());
+-            qualifiedNode.add(exp);
+-          }
+-        }
+-
+-        assert qualifiedNode.size() == 2;
++        // Take the column from each input of this join, not from every table
++        // of the FROM clause; an input that is a NATURAL or USING join on the
++        // column gives one column, as in 'a JOIN b USING (x) JOIN c USING (x)'
++        final List<SqlNode> qualifiedNode =
++            ImmutableList.of(
++                joinInputColumn(join, true, name, identifier, scope),
++                joinInputColumn(join, false, name, identifier, scope));
+ 
+         // COALESCE is only needed for FULL JOIN; for RIGHT JOIN use the right
+         // column (always non-null), and for INNER/LEFT JOIN use the left column.
+@@ -763,6 +758,46 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++  /** Returns the column {@code name} of an input of a join.
++   *
++   * @param join       Join whose left or right input has the column
++   * @param left       Whether to use the left input (true) or the right
++   *                   input (false); not the join type
++   * @param name       Column name
++   * @param identifier Identifier being expanded, for the parser position
++   * @param scope      Scope of the SELECT
++   */
++  private SqlNode joinInputColumn(SqlJoin join, boolean left, String name,
++      SqlIdentifier identifier, SelectScope scope) {
++    final SqlNode input = left ? join.getLeft() : join.getRight();
++    final SqlIdentifier id =
++        new SqlIdentifier(name, identifier.getParserPosition());
++    final List<ScopeChild> children;
++    if (input instanceof SqlJoin) {
++      // A NATURAL or USING join on the column gives one column
++      final SqlNode expanded =
++          expandExprFromJoin((SqlJoin) input, id, scope, false);
++      if (expanded != id) {
++        return expanded;
++      }
++      children = ((ListScope) getJoinScope(input)).children;
++    } else {
++      // The tables of the left input come first in the join's scope
++      final List<ScopeChild> joinChildren =
++          ((ListScope) getJoinScope(join)).children;
++      children =
++          ImmutableList.of(left ? joinChildren.get(0) : Util.last(joinChildren));
++    }
++    final SqlNameMatcher matcher = catalogReader.nameMatcher();
++    for (ScopeChild child : children) {
++      if (matcher.indexOf(child.namespace.getRowType().getFieldNames(), name) >= 0) {
++        return new SqlIdentifier(ImmutableList.of(child.name, name),
++            identifier.getParserPosition());
++      }
++    }
++    throw new AssertionError("column " + name + " not found in " + input);
++  }
++
+   private static void validateQualifiedCommonColumn(SqlJoin join,
+       SqlIdentifier identifier, SelectScope scope, SqlValidatorImpl validator) {
+     List<String> names = validator.usingNames(join);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index ab3167f2a..cc444c7f7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -6925,6 +6925,30 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql(sql3).type(type3);
+   }
+ 
++  /** Test case of
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-7940">[CALCITE-7940]
++   * AssertionError when selecting a common column of three tables joined with USING</a>. */
++  @Test void testJoinUsingThreeWayCommonColumn() {
++    sql("select deptno from emp\n"
++        + "join dept using (deptno)\n"
++        + "join dept as d2 using (deptno)").ok();
++    sql("select deptno from emp\n"
++        + "full join dept using (deptno)\n"
++        + "join dept as d2 using (deptno)").ok();
++    sql("select deptno from emp\n"
++        + "natural join dept\n"
++        + "natural join dept as d2").ok();
++    sql("select deptno, count(*) from emp\n"
++        + "join dept using (deptno)\n"
++        + "join dept as d2 using (deptno)\n"
++        + "group by deptno\n"
++        + "order by deptno").ok();
++    // Inputs that wrap a table
++    sql("select deptno from emp\n"
++        + "join dept as d tablesample bernoulli(50) using (deptno)\n"
++        + "join unnest(array[10]) as u (deptno) using (deptno)").ok();
++  }
++
+   @Test void testWhere() {
+     sql("select * from emp where ^sal^")
+         .fails("WHERE clause must be a condition");
+diff --git a/core/src/test/resources/sql/join.iq b/core/src/test/resources/sql/join.iq
+index baf040d0a..2bba1e1a6 100644
+--- a/core/src/test/resources/sql/join.iq
++++ b/core/src/test/resources/sql/join.iq
+@@ -576,6 +576,83 @@ order by deptno, ename;
+ 
+ !ok
+ 
++# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
++# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
++select deptno, count(*) as c
++from emp
++join dept using (deptno)
++join dept as d2 using (deptno)
++group by deptno
++order by deptno;
+++--------+---+
++| DEPTNO | C |
+++--------+---+
++|     10 | 3 |
++|     20 | 5 |
++|     30 | 6 |
+++--------+---+
++(3 rows)
++
++!ok
++
++# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
++# The right input is a FULL JOIN; its common column is
++# COALESCE(c.x, d.x), and d has no row for x = 2
++# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
++select x
++from (values (1), (2)) as a (x)
++join (values (1), (2)) as b (x) using (x)
++join ((values (1), (2)) as c (x)
++  full join (values (1)) as d (x) using (x)) using (x)
++order by x;
+++---+
++| X |
+++---+
++| 1 |
++| 2 |
+++---+
++(2 rows)
++
++!ok
++
++# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
++# FULL JOIN of three tables; the common column is
++# COALESCE(COALESCE(a.x, b.x), c.x)
++# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
++select x
++from (values (1)) as a (x)
++full join (values (2)) as b (x) using (x)
++full join (values (3)) as c (x) using (x)
++order by x;
+++---+
++| X |
+++---+
++| 1 |
++| 2 |
++| 3 |
+++---+
++(3 rows)
++
++!ok
++
++# [CALCITE-7940] AssertionError when selecting a common column of three tables joined with USING.
++# Same result on PostgreSQL 18.6, DuckDB 2.0.0, Oracle 26ai.
++select *
++from (values (1, 'a')) as a (x, p)
++full join (values (2, 'b')) as b (x, q) using (x)
++full join (values (3, 'c')) as c (x, r) using (x)
++order by x;
+++---+---+---+---+
++| X | P | Q | R |
+++---+---+---+---+
++| 1 | a |   |   |
++| 2 |   | b |   |
++| 3 |   |   | c |
+++---+---+---+---+
++(3 rows)
++
++!ok
++
+ # Push aggregate through join
+ select distinct dept.deptno, emp.deptno
+ from "scott".emp join "scott".dept using (deptno);

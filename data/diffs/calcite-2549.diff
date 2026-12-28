@@ -1,0 +1,209 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index e8c9a4880..14ff4ec01 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -108,6 +108,7 @@ import com.google.common.collect.Iterables;
+ import com.google.common.collect.LinkedHashMultimap;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Multimap;
++import com.google.common.collect.Sets;
+ 
+ import org.checkerframework.checker.initialization.qual.NotOnlyInitialized;
+ import org.checkerframework.checker.initialization.qual.UnknownInitialization;
+@@ -4367,6 +4368,8 @@ public abstract class RelOptUtil {
+       if (fieldAccess.getReferenceExpr() instanceof RexCorrelVariable) {
+         final RexCorrelVariable v =
+             (RexCorrelVariable) fieldAccess.getReferenceExpr();
++        assert variables.contains(v.id) || !variableFields.containsKey(v.id)
++            : "correlate id used out of scope";
+         variableFields.put(v.id, fieldAccess.getField().getIndex());
+       }
+       return super.visitFieldAccess(fieldAccess);
+@@ -4683,6 +4686,8 @@ public abstract class RelOptUtil {
+     private final VariableUsedVisitor vuv = new VariableUsedVisitor(this);
+ 
+     @Override public RelNode visit(RelNode other) {
++      assert Sets.intersection(other.getVariablesSet(), vuv.variables).isEmpty()
++          : "correlate id used out of scope";
+       other.collectVariablesUsed(vuv.variables);
+       other.accept(vuv);
+       RelNode result = super.visit(other);
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 79da97219..26f8af49f 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -4060,15 +4060,20 @@ public class RelBuilder {
+    *   {@link CorrelationId} is present and the {@link JoinRelType} is FULL or RIGHT.
+    */
+   private boolean checkIfCorrelated(Set<CorrelationId> variablesSet,
+-      JoinRelType joinType, RelNode leftNode, RelNode rightRel) {
+-    if (variablesSet.size() != 1) {
++      JoinRelType joinType, RelNode leftRel, RelNode rightRel) {
++    if (variablesSet.isEmpty()) {
+       return false;
++    } else if (variablesSet.size() != 1) {
++      String idsString = variablesSet.stream()
++          .map(Object::toString)
++          .collect(Collectors.joining(", "));
++      throw new IllegalArgumentException("multiple correlate ids not supported: " + idsString);
+     }
+     if (!config.convertCorrelateToJoin()) {
+       return true;
+     }
+     CorrelationId id = Iterables.getOnlyElement(variablesSet);
+-    if (!RelOptUtil.notContainsCorrelation(leftNode, id, Litmus.IGNORE)) {
++    if (!RelOptUtil.notContainsCorrelation(leftRel, id, Litmus.IGNORE)) {
+       throw new IllegalArgumentException("variable " + id
+           + " must not be used by left input to correlation");
+     }
+@@ -4077,9 +4082,8 @@ public class RelBuilder {
+     case FULL:
+       throw new IllegalArgumentException("Correlated " + joinType + " join is not supported");
+     default:
+-      return !RelOptUtil.correlationColumns(
+-          Iterables.getOnlyElement(variablesSet),
+-          rightRel).isEmpty();
++      Set<CorrelationId> rightIds = RelOptUtil.getVariablesUsed(rightRel);
++      return 0 != Sets.intersection(rightIds, variablesSet).size();
+     }
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java b/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
+index 5421c8f9c..5f0e06351 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelOptUtilTest.java
+@@ -34,6 +34,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.rel.type.RelDataTypeSystem;
+ import org.apache.calcite.rex.RexBuilder;
++import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexInputRef;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.schema.SchemaPlus;
+@@ -44,6 +45,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.test.CalciteAssert;
+ import org.apache.calcite.tools.Frameworks;
+ import org.apache.calcite.tools.RelBuilder;
++import org.apache.calcite.util.Holder;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.TestUtil;
+ import org.apache.calcite.util.Util;
+@@ -53,6 +55,7 @@ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
+ 
++import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -67,6 +70,7 @@ import static org.hamcrest.CoreMatchers.is;
+ import static org.hamcrest.MatcherAssert.assertThat;
+ import static org.hamcrest.Matchers.hasToString;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
+ import static org.junit.jupiter.api.Assertions.fail;
+ 
+ /**
+@@ -726,6 +730,49 @@ class RelOptUtilTest {
+     assertThat(castNode2.explain(), is(expectNode2.explain()));
+   }
+ 
++  @Test void testGetVariablesUsedVaribleUsedAfter() {
++    assertThrows(AssertionError.class, () -> {
++      final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
++      RelNode relNode = relBuilder
++          .scan("DEPT")
++          .variable(v)
++          .filter(ImmutableSet.of(v.get().id),
++              relBuilder.equals(
++                  relBuilder.field(v.get(), "DEPTNO"),
++                  relBuilder.field(1, 0, "DEPTNO")))
++          .filter(
++              relBuilder.equals(
++                  relBuilder.field(v.get(), "DEPTNO"),
++                  relBuilder.field(1, 0, "DEPTNO")))
++          .build();
++      RelOptUtil.getVariablesUsed(relNode);
++    }, "correlate id used out of scope");
++  }
++
++  @Test void testGetVariablesUsedVaribleUsedBefore() {
++    assertThrows(AssertionError.class, () -> {
++      final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
++      RelNode right = relBuilder
++          .scan("DEPT")
++          .variable(v)
++          .filter(ImmutableSet.of(v.get().id),
++              relBuilder.equals(
++                  relBuilder.field(v.get(), "DEPTNO"),
++                  relBuilder.field(1, 0, "DEPTNO")))
++          .build();
++      RelNode relNode = relBuilder
++          .scan("EMP")
++          .filter(
++              relBuilder.equals(
++                  relBuilder.field(v.get(), "DEPTNO"),
++                  relBuilder.field(1, 0, "DEPTNO")))
++          .push(right)
++          .join(JoinRelType.INNER)
++          .build();
++      RelOptUtil.getVariablesUsed(relNode);
++    }, "correlate id used out of scope");
++  }
++
+   /** Dummy sub-class of ConverterRule, to check whether generated descriptions
+    * are OK. */
+   private static class MyConverterRule extends ConverterRule {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index 901d37dc2..7dc0641ca 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -4139,7 +4139,7 @@ public class RelBuilderTest {
+     RelNode root = builder.scan("EMP")
+         .variable(v::set)
+         .scan("DEPT")
+-        .filter(Collections.singletonList(v.get().id),
++        .filter(
+             builder.or(
+                 builder.and(
+                     builder.lessThan(builder.field(v.get(), "DEPTNO"),
+@@ -4158,9 +4158,7 @@ public class RelBuilderTest {
+         + "requiredColumns=[{5, 7}])\n"
+         + "  LogicalTableScan(table=[[scott, EMP]])\n"
+         + "  LogicalFilter(condition=[=($cor0.SAL, 1000)])\n"
+-        + "    LogicalFilter(condition=[OR("
+-        + "SEARCH($cor0.DEPTNO, Sarg[(20..30)]), "
+-        + "IS NULL($2))], variablesSet=[[$cor0]])\n"
++        + "    LogicalFilter(condition=[OR(SEARCH($cor0.DEPTNO, Sarg[(20..30)]), IS NULL($2))])\n"
+         + "      LogicalTableScan(table=[[scott, DEPT]])\n";
+ 
+     assertThat(root, hasTree(expected));
+@@ -4338,6 +4336,28 @@ public class RelBuilderTest {
+     assertThat(root, hasTree(expected));
+   }
+ 
++  @Test void testMultipleIdCorrelateJoin() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final Holder<@Nullable RexCorrelVariable> v1 = Holder.empty();
++    final Holder<@Nullable RexCorrelVariable> v2 = Holder.empty();
++
++
++    assertThrows(IllegalArgumentException.class, () -> {
++      builder
++          .scan("EMP")
++          .variable(v1)
++          .variable(v2)
++          .scan("DEPT")
++          .filter(
++              builder.equals(
++                  builder.field(v1.get(), "DEPTNO"),
++                  builder.field(v2.get(), "DEPTNO")))
++          .join(JoinRelType.INNER, builder.literal(true),
++              ImmutableSet.of(v1.get().id, v2.get().id))
++          .build();
++    }, "multiple correlate ids not supported: $cor0, $cor1");
++  }
++
+   @Test void testSimpleSemiCorrelateViaJoin() {
+     RelNode root = buildSimpleCorrelateWithJoin(JoinRelType.SEMI);
+     final String expected = ""

@@ -1,0 +1,525 @@
+diff --git a/core/src/main/java/org/apache/calcite/DataContext.java b/core/src/main/java/org/apache/calcite/DataContext.java
+index c4cafe689..84d17fffa 100644
+--- a/core/src/main/java/org/apache/calcite/DataContext.java
++++ b/core/src/main/java/org/apache/calcite/DataContext.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.adapter.java.JavaTypeFactory;
+ import org.apache.calcite.linq4j.QueryProvider;
+ import org.apache.calcite.linq4j.tree.Expressions;
+ import org.apache.calcite.linq4j.tree.ParameterExpression;
++import org.apache.calcite.runtime.ExceptionHandler;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.sql.advise.SqlAdvisor;
+ 
+@@ -100,7 +101,10 @@ public interface DataContext {
+     /** Time zone in which the current statement is executing. Required;
+      * defaults to the time zone of the JVM if the connection does not specify a
+      * time zone. */
+-    TIME_ZONE("timeZone", TimeZone.class);
++    TIME_ZONE("timeZone", TimeZone.class),
++
++    /** Handler handles exceptions produced by runtime execution. */
++    EXCEPTION_HANDLER("exceptionHandler", ExceptionHandler.class);
+ 
+     public final String camelName;
+     public final Class clazz;
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableCalc.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableCalc.java
+index 54eec737d..a50b1c2be 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableCalc.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableCalc.java
+@@ -42,6 +42,7 @@ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexProgram;
+ import org.apache.calcite.rex.RexSimplify;
+ import org.apache.calcite.rex.RexUtil;
++import org.apache.calcite.runtime.ExceptionHandlers;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.util.BuiltInMethod;
+@@ -250,18 +251,19 @@ public class EnumerableCalc extends Calc implements EnumerableRel {
+     builder.add(
+         Expressions.return_(
+             null,
+-            Expressions.new_(
+-                BuiltInMethod.ABSTRACT_ENUMERABLE_CTOR.constructor,
+-                // TODO: generics
+-                //   Collections.singletonList(inputRowType),
+-                NO_EXPRS,
+-                ImmutableList.<MemberDeclaration>of(
+-                    Expressions.methodDecl(
+-                        Modifier.PUBLIC,
+-                        enumeratorType,
+-                        BuiltInMethod.ENUMERABLE_ENUMERATOR.method.getName(),
+-                        NO_PARAMS,
+-                        Blocks.toFunctionBlock(body))))));
++            ExceptionHandlers.wrapEnumerableExpression(
++                Expressions.new_(
++                    BuiltInMethod.ABSTRACT_ENUMERABLE_CTOR.constructor,
++                    // TODO: generics
++                    //   Collections.singletonList(inputRowType),
++                    NO_EXPRS,
++                    ImmutableList.<MemberDeclaration>of(
++                        Expressions.methodDecl(
++                            Modifier.PUBLIC,
++                            enumeratorType,
++                            BuiltInMethod.ENUMERABLE_ENUMERATOR.method.getName(),
++                            NO_PARAMS,
++                            Blocks.toFunctionBlock(body)))), DataContext.ROOT)));
+     return implementor.result(physType, builder.toBlock());
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+index b366aeac2..8308d1df9 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.avatica.ConnectionConfig;
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.model.JsonSchema;
++import org.apache.calcite.runtime.ExceptionHandler;
+ import org.apache.calcite.sql.validate.SqlConformance;
+ 
+ /** Interface for reading connection properties within Calcite code. There is
+@@ -70,6 +71,8 @@ public interface CalciteConnectionConfig extends ConnectionConfig {
+   <T> T typeSystem(Class<T> typeSystemClass, T defaultTypeSystem);
+   /** @see CalciteConnectionProperty#CONFORMANCE */
+   SqlConformance conformance();
++  /** @see CalciteConnectionProperty#EXCEPTION_HANDLER */
++  ExceptionHandler exceptionHandler();
+ }
+ 
+ // End CalciteConnectionConfig.java
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+index 6c176b866..e29824f43 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+@@ -21,6 +21,8 @@ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.model.JsonSchema;
+ import org.apache.calcite.prepare.CalciteCatalogReader;
++import org.apache.calcite.runtime.ExceptionHandler;
++import org.apache.calcite.runtime.ExceptionHandlerEnum;
+ import org.apache.calcite.runtime.GeoFunctions;
+ import org.apache.calcite.sql.SqlOperatorTable;
+ import org.apache.calcite.sql.fun.OracleSqlOperatorTable;
+@@ -183,6 +185,11 @@ public class CalciteConnectionConfigImpl extends ConnectionConfigImpl
+     return CalciteConnectionProperty.CONFORMANCE.wrap(properties)
+         .getEnum(SqlConformanceEnum.class);
+   }
++
++  @Override public ExceptionHandler exceptionHandler() {
++    return CalciteConnectionProperty.EXCEPTION_HANDLER.wrap(properties)
++        .getEnum(ExceptionHandlerEnum.class);
++  }
+ }
+ 
+ // End CalciteConnectionConfigImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+index dea9200ac..476606b81 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionProperty.java
+@@ -20,6 +20,7 @@ import org.apache.calcite.avatica.ConnectionProperty;
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
+ import org.apache.calcite.model.JsonSchema;
++import org.apache.calcite.runtime.ExceptionHandlerEnum;
+ import org.apache.calcite.sql.validate.SqlConformanceEnum;
+ import org.apache.calcite.util.Bug;
+ 
+@@ -141,7 +142,10 @@ public enum CalciteConnectionProperty implements ConnectionProperty {
+   TYPE_SYSTEM("typeSystem", Type.PLUGIN, null, false),
+ 
+   /** SQL conformance level. */
+-  CONFORMANCE("conformance", Type.ENUM, SqlConformanceEnum.DEFAULT, false);
++  CONFORMANCE("conformance", Type.ENUM, SqlConformanceEnum.DEFAULT, false),
++
++  /** The exception handler, which is called when exception is thrown by runtime execution. */
++  EXCEPTION_HANDLER("exceptionHandler", Type.ENUM, ExceptionHandlerEnum.THROW, false);
+ 
+   private final String camelName;
+   private final Type type;
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+index 7df8c3ee5..619c5da65 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteConnectionImpl.java
+@@ -305,6 +305,7 @@ abstract class CalciteConnectionImpl
+       throw new RuntimeException(e);
+     }
+     map.put(DataContext.Variable.CANCEL_FLAG.camelName, cancelFlag);
++    map.put(DataContext.Variable.EXCEPTION_HANDLER.camelName, config().exceptionHandler());
+     final DataContext dataContext = createDataContext(map, signature.rootSchema);
+     return signature.enumerable(dataContext);
+   }
+diff --git a/core/src/main/java/org/apache/calcite/runtime/ExceptionHandler.java b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandler.java
+new file mode 100644
+index 000000000..a02b75d5d
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandler.java
+@@ -0,0 +1,29 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.linq4j.function.Experimental;
++
++/**
++ * Exception handler that handles exceptions.
++ */
++@Experimental
++public interface ExceptionHandler {
++  void handleException(Throwable t);
++}
++
++// End ExceptionHandler.java
+diff --git a/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlerEnum.java b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlerEnum.java
+new file mode 100644
+index 000000000..bcf7868df
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlerEnum.java
+@@ -0,0 +1,50 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.linq4j.function.Experimental;
++
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++/**
++ * Enumeration of exception handlers.
++ */
++@Experimental
++public enum ExceptionHandlerEnum implements ExceptionHandler {
++  THROW() {
++    @Override public void handleException(Throwable t) {
++      throw new RuntimeException(t);
++    }
++  },
++
++  DISCARD() {
++    @Override public void handleException(Throwable t) {
++      LOGGER.debug("Encountered exception while running SQL, discarded", t);
++    }
++  },
++
++  LOG() {
++    @Override public void handleException(Throwable t) {
++      LOGGER.warn("Encountered exception while running SQL", t);
++    }
++  };
++
++  private static final Logger LOGGER = LoggerFactory.getLogger("org.apache.calcite.runtime");
++}
++
++// End ExceptionHandlerEnum.java
+diff --git a/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlers.java b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlers.java
+new file mode 100644
+index 000000000..85d76de83
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/runtime/ExceptionHandlers.java
+@@ -0,0 +1,97 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.runtime;
++
++import org.apache.calcite.DataContext;
++import org.apache.calcite.linq4j.AbstractEnumerable;
++import org.apache.calcite.linq4j.DelegatingEnumerator;
++import org.apache.calcite.linq4j.Enumerable;
++import org.apache.calcite.linq4j.Enumerator;
++import org.apache.calcite.linq4j.function.Experimental;
++import org.apache.calcite.linq4j.tree.Expression;
++import org.apache.calcite.linq4j.tree.Expressions;
++import org.apache.calcite.util.BuiltInMethod;
++
++/**
++ * Utilities pertaining to {@link org.apache.calcite.runtime.ExceptionHandler}
++ */
++@Experimental
++public final class ExceptionHandlers {
++
++  private ExceptionHandlers() {}
++
++  public static Expression wrapEnumerableExpression(Expression delegate, Expression dataContext) {
++    return Expressions.call(BuiltInMethod.EXCEPTION_HANDLER_WRAP_ENUMERABLE.method, delegate,
++        dataContext);
++  }
++
++  public static <T> Enumerable<T> wrapEnumerable(Enumerable<T> delegate, DataContext dataContext) {
++    ExceptionHandler handler = DataContext.Variable.EXCEPTION_HANDLER.get(dataContext);
++    if (handler == null) {
++      // fall back to default behavior
++      handler = ExceptionHandlerEnum.THROW;
++    }
++    if (handler == ExceptionHandlerEnum.THROW) {
++      // no need to wrap;
++      return delegate;
++    }
++    return wrapEnumerable_(delegate, handler);
++  }
++
++
++  /**
++   * Wraps an {@link Enumerable} with an {@link ExceptionHandler}.
++   * @param delegate The {@link Enumerable} to be wrapped.
++   * @param exceptionHandler The {@link ExceptionHandler} to be called when exceptions are
++   *                         encountered.
++   * @param <T> Element type of the input {@link Enumerable}.
++   * @return An {@link Enumerable} instance with any produced exception to be handled by this
++   * {@link ExceptionHandler}.
++   */
++  private static <T> Enumerable<T> wrapEnumerable_(Enumerable<T> delegate,
++                                                   ExceptionHandler exceptionHandler) {
++    return new AbstractEnumerable<T>() {
++      @Override public Enumerator<T> enumerator() {
++        return new DelegatingEnumerator<T>(delegate.enumerator()) {
++          private T current;
++          @Override public boolean moveNext() {
++            boolean hasNext;
++            for (;;) {
++              try {
++                hasNext = delegate.moveNext();
++                if (!hasNext) {
++                  return false;
++                }
++                current = delegate.current();
++              } catch (Throwable t) {
++                exceptionHandler.handleException(t);
++                continue;
++              }
++              return true;
++            }
++          }
++
++          @Override public T current() {
++            return current;
++          }
++        };
++      }
++    };
++  }
++}
++
++// End ExceptionHandlers.java
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 45db5e7ec..8c0ae4600 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -72,6 +72,7 @@ import org.apache.calcite.runtime.ArrayBindable;
+ import org.apache.calcite.runtime.BinarySearch;
+ import org.apache.calcite.runtime.Bindable;
+ import org.apache.calcite.runtime.Enumerables;
++import org.apache.calcite.runtime.ExceptionHandlers;
+ import org.apache.calcite.runtime.FlatLists;
+ import org.apache.calcite.runtime.RandomFunction;
+ import org.apache.calcite.runtime.ResultSetEnumerable;
+@@ -432,7 +433,9 @@ public enum BuiltInMethod {
+   CONTEXT_VALUES(Context.class, "values", true),
+   CONTEXT_ROOT(Context.class, "root", true),
+   DATA_CONTEXT_GET_QUERY_PROVIDER(DataContext.class, "getQueryProvider"),
+-  METADATA_REL(Metadata.class, "rel");
++  METADATA_REL(Metadata.class, "rel"),
++  EXCEPTION_HANDLER_WRAP_ENUMERABLE(ExceptionHandlers.class, "wrapEnumerable", Enumerable.class,
++      DataContext.class);
+ 
+   public final Method method;
+   public final Constructor constructor;
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcFrontJdbcBackLinqMiddleTest.java b/core/src/test/java/org/apache/calcite/test/JdbcFrontJdbcBackLinqMiddleTest.java
+index b08498f88..c76273175 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcFrontJdbcBackLinqMiddleTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcFrontJdbcBackLinqMiddleTest.java
+@@ -270,7 +270,7 @@ public class JdbcFrontJdbcBackLinqMiddleTest {
+         .query(
+             "select \"store\".\"store_country\" as \"c0\", sum(\"inventory_fact_1997\".\"supply_time\") as \"m0\" from \"store\" as \"store\", \"inventory_fact_1997\" as \"inventory_fact_1997\" where \"inventory_fact_1997\".\"store_id\" = \"store\".\"store_id\" group by \"store\".\"store_country\"")
+         .planContains(
+-            " left.join(right, new org.apache.calcite.linq4j.function.Function1() {\n");
++            ".join(");
+   }
+ }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 08414bef2..7bce315d0 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -58,6 +58,7 @@ import org.apache.calcite.rel.rules.IntersectToDistinctRule;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rex.RexNode;
++import org.apache.calcite.runtime.ExceptionHandlerEnum;
+ import org.apache.calcite.runtime.FlatLists;
+ import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.runtime.SqlFunctions;
+@@ -93,6 +94,7 @@ import org.apache.calcite.util.Smalls;
+ import org.apache.calcite.util.TryThreadLocal;
+ import org.apache.calcite.util.Util;
+ 
++import com.google.common.base.Throwables;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.LinkedListMultimap;
+ import com.google.common.collect.Multimap;
+@@ -6659,6 +6661,124 @@ public class JdbcTest {
+     connection.close();
+   }
+ 
++  @Test public void testExceptionHandler1() {
++    try {
++      // ensures that ExceptionHandlerEnum.THROW is the default behavior.
++      CalciteAssert.that()
++          .query("select x / y from "
++              + "(values (1, 2), (2, 1), (3, 0), (2, 2), (1, 0), (2, 1), (3, 8)) as t(X, Y) "
++              + "limit 10")
++          .returns(resultSet -> {
++            for (;;) {
++              try {
++                if (!resultSet.next()) {
++                  break;
++                }
++              } catch (SQLException e) {
++                throw new RuntimeException(e);
++              }
++            }
++          });
++      fail("expected error");
++    } catch (Exception e) {
++      assertThat(
++          Throwables.getStackTraceAsString(e),
++          containsString("/ by zero"));
++    }
++  }
++
++  @Test public void testExceptionHandler2() {
++    try {
++      CalciteAssert.that()
++          .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.THROW)
++          .query("select x / y from "
++              + "(values (1, 2), (2, 1), (3, 0), (2, 2), (1, 0), (2, 1), (3, 8)) as t(X, Y) "
++              + "limit 10")
++          .returns(resultSet -> {
++            for (;;) {
++              try {
++                if (!resultSet.next()) {
++                  break;
++                }
++              } catch (SQLException e) {
++                throw new RuntimeException(e);
++              }
++            }
++          });
++      fail("expected error");
++    } catch (Exception e) {
++      assertThat(
++          Throwables.getStackTraceAsString(e),
++          containsString("/ by zero"));
++    }
++  }
++
++  @Test public void testExceptionHandler3() {
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.DISCARD)
++        .query("select x / y from "
++            + "(values (1, 2), (2, 1), (3, 0), (2, 2), (1, 0), (2, 1), (3, 8)) as t(X, Y) "
++            + "limit 10")
++        .returns("EXPR$0=0\n"
++            + "EXPR$0=2\n"
++            + "EXPR$0=1\n"
++            + "EXPR$0=2\n"
++            + "EXPR$0=0\n");
++  }
++
++  @Test public void testExceptionHandler4() {
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.LOG)
++        .query("select x / y from "
++            + "(values (1, 2), (2, 1), (3, 0), (2, 2), (1, 0), (2, 1), (3, 8)) as t(X, Y) "
++            + "limit 10")
++        .returns("EXPR$0=0\n"
++            + "EXPR$0=2\n"
++            + "EXPR$0=1\n"
++            + "EXPR$0=2\n"
++            + "EXPR$0=0\n");
++  }
++
++  @Test public void testExceptionHandler5() {
++    // discard all rows
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.DISCARD)
++        .query("select x / y from "
++            + "(values (1, 0), (2, 0), (3, 0)) as t(X, Y) limit 10")
++        .returns("");
++  }
++
++  @Test public void testExceptionHandler6() {
++    // discard all rows with limit
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.DISCARD)
++        .query("select x / y from "
++            + "(values (1, 0), (2, 0), (3, 0)) as t(X, Y) limit 1")
++        .returns("");
++  }
++
++  @Test public void testExceptionHandler7() {
++    // in aggregate call
++    // discard rows: (2, sum(1 / 0)), (3, sum(1 / 0))
++    // output row: (1, sum(1 / 1))
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.DISCARD)
++        .query("select x, sum(1 / y) from "
++            + "(values (2, 0), (1, 1), (3, 0)) as t(X, Y) group by x limit 10")
++        .returns("X=1; EXPR$1=1\n");
++  }
++
++  @Test public void testExceptionHandler8() {
++    // a special case:
++    // agg call "count(*)" returns the predicated row number without doing division
++    // calculation, so that exception handler ExceptionHandlerEnum.DISCARD will not be called.
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.EXCEPTION_HANDLER, ExceptionHandlerEnum.DISCARD)
++        .query("select count(*) from (select x / y from "
++            + "(values (1, 0), (2, 0), (3, 0)) as t(X, Y))")
++        .returns("EXPR$0=3\n");
++  }
++
+   private static String sums(int n, boolean c) {
+     final StringBuilder b = new StringBuilder();
+     for (int i = 0; i < n; i++) {

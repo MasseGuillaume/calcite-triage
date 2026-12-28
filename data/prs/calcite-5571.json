@@ -1,0 +1,336 @@
+{
+ "number": 5571,
+ "title": "[CALCITE-7921] BigQuery string literals should decode backslash escape sequences",
+ "state": "OPEN",
+ "isDraft": false,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-12-23T23:18:34Z",
+ "updatedAt": "2026-12-24T21:33:46Z",
+ "reviewDecision": null,
+ "mergeable": "MERGEABLE",
+ "additions": 349,
+ "deletions": 43,
+ "changedFiles": 12,
+ "url": "https://github.com/apache/calcite/pull/5571",
+ "body": "## Jira Link\n\n[CALCITE-7921](https://issues.apache.org/jira/browse/CALCITE-7921)\n\n## Changes Proposed\n\nWith `Lex.BIG_QUERY`, the parser removed the quotes of a string literal but kept its escape sequences, so `'a\\nb'` had 4 characters, not 3. Results were silently wrong: `REGEXP_CONTAINS('abc 123', '\\\\d+')` returned false. An example from the BigQuery documentation in `big-query.iq` had the wrong expected output (`\\\\w+&` does not match; it now returns `dogs&`, as documented).\n\n* **Parser.** Single- and double-quoted literals, including those in `DATE '...'` and similar, now decode the [GoogleSQL escape sequences](https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#escape_sequences). Anything else, such as `\\q`, `\\x4` or a surrogate, is an error, as in BigQuery. `replaceEscapedChars` is not reused because it follows PostgreSQL's rules.\n* **Unparser.** `BigQuerySqlDialect` writes line breaks as `\\n` and `\\r`, because a BigQuery quoted literal cannot span lines.\n* **`REGEXP_REPLACE` (BigQuery) and `CONTAINS_SUBSTR`.** Both removed one level of escaping at run time, which made up for the parser. With the parser fixed they would decode twice (`CONTAINS_SUBSTR('C:\\\\temp', 'temp')` would be false), so I removed that step. For JSON text, `CONTAINS_SUBSTR` now normalizes the decoded values instead of the text, so `\\u` escapes in JSON still match.\n\nBehavior changes to be aware of:\n\n* A query that relied on `'\\d'` being kept as is now fails to parse; it must be written `'\\\\d'`. Raw strings are CALCITE-7922.\n* The parser change is limited to `Lex.BIG_QUERY`, but the two function changes apply with any lexer, because the functions are enabled by library. For example, `CONTAINS_SUBSTR` no longer decodes `\\u2168` in a value under any lexer.\n* With other lexers, the replacement in BigQuery's `REGEXP_REPLACE` is now `'\\1'`, where `'\\\\1'` also worked before. I changed the existing tests accordingly.\n* The public method `SqlFunctions.RegexFunction.replaceNonDollarIndexedString` keeps its behavior and is deprecated, because Calcite no longer uses it.\n* `'\\u2168'` now behaves like the character itself, so with the default character set (ISO-8859-1) the query is rejected. A BigQuery example in `big-query.iq` passed before because `CONTAINS_SUBSTR` decoded the escape; it is now an expected error, next to the same check with `'\\u00b2'`. I did not give such literals a `UTF16` character set, as `E'...'` does, because comparing them with a column would then fail.\n\nValidation: I ran the escape sequences, the illegal literals and the `REGEXP_*` queries whose tests this PR adds or changes with `execute_query` 2026.12.3 from the [GoogleSQL releases](https://github.com/google/googlesql/releases), and the results match. I have not run anything on BigQuery itself. `execute_query` has no `CONTAINS_SUBSTR`, so the new results of that function are not validated.\n\nNot changed, or limited:\n\n* Escape sequences in back-tick identifiers, and triple-quoted and raw strings.\n* Elements of PostgreSQL-style array strings (`'{\"a\", \"b\"}'`) use the same tokens, and keep their current behavior.\n* `SqlDialect.unquoteStringLiteral` does not decode escapes. It already did not undo doubled backslashes, and has no callers outside tests.\n\n## Testing\n\n* New tests in `SqlParserTest`, `SqlParserUtilTest`, `RelToSqlConverterTest`, `SqlOperatorTest` and `big-query.iq`; those for the parser, the dialect and `big-query.iq` fail without the change.\n* I compared the parser with `CUnescapeInternal` from the GoogleSQL source on 300,000 random literals: same value or an error in both, no differences. Each value also survived unparsing and parsing again.\n* `:core:test`, `:babel:test`, `:server:test`, `autostyleCheck` and `checkstyle` pass on JDK 17. I did not run the full `./gradlew build` or check against a live BigQuery.\n",
+ "author": {
+  "login": "mansur-akhmadi"
+ },
+ "labels": {
+  "nodes": []
+ },
+ "comments": {
+  "totalCount": 3,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAd6mjDc="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-23T23:21:32Z",
+    "body": "This PR says \"BigQuery\" but the parser changes are unconditional."
+   },
+   {
+    "author": {
+     "login": "mansur-akhmadi"
+    },
+    "createdAt": "2026-12-24T00:06:39Z",
+    "body": "The code in `parseBackslashString` has no condition of its own, but only the BigQuery lexer reaches it. The two tokens it handles, `BIG_QUERY_QUOTED_STRING` and `BIG_QUERY_DOUBLE_QUOTED_STRING`, are defined only in the lexical states `BQID` and `BQHID`. `LexicalState.forConfig` selects `BQID` for BigQuery's quoting (`BACK_TICK_BACKSLASH`), or for back-ticks combined with both BigQuery literal styles and hyphenated table names. Every other `Lex` produces `QUOTED_STRING`, which this PR does not touch.\n\nThe one other user of those tokens is `parseArray()`, for PostgreSQL-style array strings. It always switches to `BQID`, and the `parsingArrayString` flag keeps its old behavior.\n\nThat wasn't obvious from the grammar, so in f1f1995f0 I added a comment there and extended the test to check that every `Lex` except `BIG_QUERY` leaves backslashes alone.\n\nWhat does apply with any lexer is the change to the functions `CONTAINS_SUBSTR` and BigQuery's `REGEXP_REPLACE`, since they are enabled by library. I've made that explicit in the description."
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-12-24T10:53:59Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5571) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [6 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5571&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5571&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5571&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [99.4% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5571&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [9.2% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5571&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5571)\n\n"
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 6,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0xMi0yNFQxOTowNTo1MFq0MjAyNi0xMi0yNFQxOTowNDozMlrPAAAAAYNv_YI="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T00:24:52Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mansur-akhmadi"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T10:28:00Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mansur-akhmadi"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T10:28:02Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mansur-akhmadi"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T10:28:03Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mansur-akhmadi"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T10:28:04Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-12-24T19:04:32Z",
+    "body": ""
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 6,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNFQxOTowNToyM1rOyLPWaA=="
+  },
+  "nodes": [
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "babel/src/test/resources/sql/big-query.iq",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T00:24:52Z",
+       "body": "for every such test it would be ideal if it can be validated with bigquery. Add a comment if the result WAS validated. As you see, some results WERE incorrect. We don't want that to keep happening."
+      },
+      {
+       "author": {
+        "login": "mansur-akhmadi"
+       },
+       "createdAt": "2026-12-24T10:28:00Z",
+       "body": "I don't have access to BigQuery, so I ran the queries with `execute_query` 2026.12.3 from the [GoogleSQL releases](https://github.com/google/googlesql/releases), Google's reference implementation of the dialect. In d8637ef61 I added a comment to each `REGEXP_*` test in this file that the PR adds or changes, and to the ones in `SqlOperatorTest`. All results match, including the corrected `dogs&` row.\n\n`execute_query` doesn't have `CONTAINS_SUBSTR`. The two new tests of that function are marked as not validated. If you can run them on BigQuery, that would settle it:\n\n```sql\nSELECT CONTAINS_SUBSTR('\\u00b2', '2');\nSELECT CONTAINS_SUBSTR('C:\\\\temp', 'TEMP'), CONTAINS_SUBSTR('C:\\\\users', '\\\\Users');\n```\n\nI expect `true` for all three.\n\nI also changed the expected error of the `\\u2168` query to the outer message, because Quidem truncates long stack traces and the inner one could be cut off."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T00:28:36Z",
+       "body": "This is a public function. I know that functions in SqlFunctions are not considered part of the stable API, but someone else could be using this, and this change can break their code. Can this change be made in a safe way?"
+      },
+      {
+       "author": {
+        "login": "mansur-akhmadi"
+       },
+       "createdAt": "2026-12-24T10:28:02Z",
+       "body": "Yes. In d8637ef61 `replaceNonDollarIndexedString` behaves as before, including the error messages, and its original test is back. It is deprecated, because `REGEXP_REPLACE` now uses a private method that doesn't remove a level of backslashes.\n\n`regexpReplaceNonDollarIndexed` is also public and does change: it implements the SQL function, so it has to take the decoded replacement."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T00:30:07Z",
+       "body": "is this change related to this issue?"
+      },
+      {
+       "author": {
+        "login": "mansur-akhmadi"
+       },
+       "createdAt": "2026-12-24T10:28:03Z",
+       "body": "Yes. `CONTAINS_SUBSTR` called `unescapeJava` on both arguments at run time, which made up for the parser not decoding literals. With the parser fixed, values would be decoded twice: in `CONTAINS_SUBSTR('C:\\\\temp', 'temp')` the value is `C:\\temp`, and the second pass turns `\\t` into a tab, so the result would be false.\n\nThe JSON branch changes for the same reason. It relied on that call to decode `\\u` escapes in the JSON text, so it now parses the JSON first and normalizes the values."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T00:33:21Z",
+       "body": "Can you document how these results were validated to be correct?"
+      },
+      {
+       "author": {
+        "login": "mansur-akhmadi"
+       },
+       "createdAt": "2026-12-24T10:28:04Z",
+       "body": "I ran them all with `execute_query` 2026.12.3, GoogleSQL's reference implementation, in both single and double quotes. For the valid literals I compared `TO_CODE_POINTS(<literal>)` with the expected value, and each illegal literal is rejected with a syntax error about the escape. The javadoc of the test now says this, with an example of each (d8637ef61). Only the error text is Calcite's own."
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "babel/src/test/resources/sql/big-query.iq",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T19:04:32Z",
+       "body": "I think the original error is better"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "babel/src/test/resources/sql/big-query.iq",
+    "comments": {
+     "totalCount": 1,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-12-24T19:05:23Z",
+       "body": "it's not useful to say that something is not validated\nyou have to find a way to ascertain that this is correct. Otherwise what's the point of the test?\n"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "babel/src/test/resources/sql/big-query.iq",
+    "additions": 49,
+    "deletions": 11
+   },
+   {
+    "path": "core/src/main/codegen/templates/Parser.jj",
+    "additions": 22,
+    "deletions": 6
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/CalciteResource.java",
+    "additions": 3,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java",
+    "additions": 27,
+    "deletions": 13
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/sql/dialect/BigQuerySqlDialect.java",
+    "additions": 4,
+    "deletions": 2
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/sql/parser/SqlParserUtil.java",
+    "additions": 101,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties",
+    "additions": 1,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java",
+    "additions": 24,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/sql/parser/SqlParserUtilTest.java",
+    "additions": 18,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/SqlFunctionsTest.java",
+    "additions": 7,
+    "deletions": 6
+   },
+   {
+    "path": "testkit/src/main/java/org/apache/calcite/sql/parser/SqlParserTest.java",
+    "additions": 84,
+    "deletions": 0
+   },
+   {
+    "path": "testkit/src/main/java/org/apache/calcite/test/SqlOperatorTest.java",
+    "additions": 9,
+    "deletions": 5
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-12-24T10:26:32Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-7921": [
+   "body",
+   "title"
+  ],
+  "CALCITE-7922": [
+   "body"
+  ]
+ }
+}

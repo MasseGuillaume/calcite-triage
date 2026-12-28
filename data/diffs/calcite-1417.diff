@@ -1,0 +1,511 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java b/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
+index e71ffe6f3..2b9340e08 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/SubQueryRemoveRule.java
+@@ -28,6 +28,7 @@ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
++import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rex.LogicVisitor;
+ import org.apache.calcite.rex.RexCorrelVariable;
+@@ -39,6 +40,7 @@ import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexUtil;
+ import org.apache.calcite.sql.SqlAggFunction;
+ import org.apache.calcite.sql.SqlKind;
++import org.apache.calcite.sql.fun.SqlCountAggFunction;
+ import org.apache.calcite.sql.fun.SqlQuantifyOperator;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.sql2rel.RelDecorrelator;
+@@ -309,8 +311,22 @@ public abstract class SubQueryRemoveRule extends RelOptRule {
+     }
+ 
+     builder.as("dt");
++    boolean generateNullsOnRight = true;
++    if (e.rel instanceof LogicalAggregate) {
++      // SELECT f0, count(*) FROM t GROUP BY () will always return 1 row.
++      // That means, the RHS never generates null.
++      final LogicalAggregate aggregate = (LogicalAggregate) e.rel;
++      if (aggregate.getGroupSet().isEmpty()
++            && aggregate.getAggCallList().stream()
++                .anyMatch(c -> c.getAggregation() instanceof SqlCountAggFunction)) {
++        generateNullsOnRight = false;
++      }
++    }
+ 
+-    builder.join(JoinRelType.LEFT, builder.literal(true), variablesSet);
++    builder.join(
++        generateNullsOnRight ? JoinRelType.LEFT : JoinRelType.INNER,
++        builder.literal(true),
++        variablesSet);
+ 
+     return builder.isNotNull(Util.last(builder.fields()));
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 944a61d20..74adb34c7 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -41,13 +41,13 @@ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.RelFactories;
+ import org.apache.calcite.rel.core.Sort;
+-import org.apache.calcite.rel.core.Values;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalCorrelate;
+ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.logical.LogicalJoin;
+ import org.apache.calcite.rel.logical.LogicalProject;
+ import org.apache.calcite.rel.logical.LogicalSnapshot;
++import org.apache.calcite.rel.logical.LogicalTableFunctionScan;
+ import org.apache.calcite.rel.metadata.RelMdUtil;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.rules.FilterCorrelateRule;
+@@ -432,10 +432,6 @@ public class RelDecorrelator implements ReflectiveVisitor {
+     return register(rel, newSort, frame.oldToNewOutputs, frame.corDefOutputs);
+   }
+ 
+-  public Frame decorrelateRel(Values rel) {
+-    // There are no inputs, so rel does not need to be changed.
+-    return null;
+-  }
+ 
+   public Frame decorrelateRel(LogicalAggregate rel) {
+     return decorrelateRel((Aggregate) rel);
+@@ -1017,6 +1013,13 @@ public class RelDecorrelator implements ReflectiveVisitor {
+     return decorrelateRel((RelNode) rel);
+   }
+ 
++  public Frame decorrelateRel(LogicalTableFunctionScan rel) {
++    if (RexUtil.containsCorrelation(rel.getCall())) {
++      return null;
++    }
++    return decorrelateRel((RelNode) rel);
++  }
++
+   public Frame decorrelateRel(LogicalFilter rel) {
+     return decorrelateRel((Filter) rel);
+   }
+@@ -1385,6 +1388,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
+               pair.left,
+               projectPulledAboveLeftCorrelator,
+               isCount);
++      // Fix the nullability.
++      if (projectPulledAboveLeftCorrelator) {
++        newProjExpr = relBuilder.getRexBuilder().makeAbstractCast(
++            relBuilder.getTypeFactory().createTypeWithNullability(newProjExpr.getType(), true),
++            newProjExpr);
++      }
+       newProjects.add(Pair.of(newProjExpr, pair.right));
+     }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+index 7f9fc34ae..6fa4dfb39 100644
+--- a/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/rel2sql/RelToSqlConverterTest.java
+@@ -3369,10 +3369,15 @@ public class RelToSqlConverterTest {
+         + "       lateral (select d.\"department_id\" + 1 as d_plusOne"
+         + "                from (values(true)))";
+ 
+-    final String expected = "SELECT \"$cor0\".\"department_id\", \"$cor0\".\"D_PLUSONE\"\n"
+-        + "FROM \"foodmart\".\"department\" AS \"$cor0\",\n"
+-        + "LATERAL (SELECT \"$cor0\".\"department_id\" + 1 AS \"D_PLUSONE\"\n"
+-        + "FROM (VALUES  (TRUE)) AS \"t\" (\"EXPR$0\")) AS \"t0\"";
++    final String expected = "SELECT \"department\".\"department_id\", \"t2\".\"D_PLUSONE\"\n"
++        + "FROM \"foodmart\".\"department\"\n"
++        + "INNER JOIN (SELECT \"t1\".\"department_id\" + 1 AS \"D_PLUSONE\","
++        + " \"t1\".\"department_id\"\n"
++        + "FROM (VALUES  (TRUE)) AS \"t\" (\"EXPR$0\"),\n"
++        + "(SELECT \"department_id\"\n"
++        + "FROM \"foodmart\".\"department\"\n"
++        + "GROUP BY \"department_id\") AS \"t1\") AS \"t2\" "
++        + "ON \"department\".\"department_id\" = \"t2\".\"department_id\"";
+     sql(sql).ok(expected);
+   }
+ 
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index dff27236b..85535d7d7 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -5618,6 +5618,30 @@ public class RelOptRulesTest extends RelOptTestBase {
+     checkSubQuery(sql).withLateDecorrelation(true).check();
+   }
+ 
++  @Test public void testDecorrelateExists2() throws Exception {
++    final String sql = "select \n"
++        + "   exists (select count(t2.id) \n"
++        + "    from (values(1), (2)) t2(id) where t2.id = t1.id)\n"
++        + "    from (values(3), (4)) t1(id)";
++    checkSubQuery(sql).withLateDecorrelation(true).check();
++  }
++
++  @Test public void testDecorrelateExists3() throws Exception {
++    final String sql = "select \n"
++        + "   exists (select min(t2.id) \n"
++        + "    from (values(1), (2)) t2(id) where t2.id = t1.id)\n"
++        + "    from (values(3), (4)) t1(id)";
++    checkSubQuery(sql).withLateDecorrelation(true).check();
++  }
++
++  @Test public void testDecorrelateScalarSubQuery() throws Exception {
++    final String sql = "select \n"
++        + "    (select count(t2.id) \n"
++        + "    from (values(1), (2)) t2(id) where t2.id = t1.id)\n"
++        + "    from (values(1), (2)) t1(id)";
++    checkSubQuery(sql).withLateDecorrelation(true).check();
++  }
++
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-1511">[CALCITE-1511]
+    * AssertionError while decorrelating query with two EXISTS
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index 5323ed8e1..5be8f2ba7 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -714,6 +714,123 @@ LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$
+         LogicalProject(i=[true])
+           LogicalFilter(condition=[=($cor0.DEPTNO, $7)])
+             LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testDecorrelateExists2">
++        <Resource name="sql">
++            <![CDATA[select
++exists (select count(t2.id)
++from (values(1), (2)) t2(id) where t2.id = t1.id)
++from (values(3), (4)) t1(id)]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(EXPR$0=[EXISTS({
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++  LogicalFilter(condition=[=($0, $cor0.ID)])
++    LogicalValues(tuples=[[{ 1 }, { 2 }]])
++})])
++  LogicalValues(tuples=[[{ 3 }, { 4 }]])
++]]>
++        </Resource>
++        <Resource name="planMid">
++            <![CDATA[
++LogicalProject(EXPR$0=[true])
++  LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
++    LogicalValues(tuples=[[{ 3 }, { 4 }]])
++    LogicalProject(i=[true])
++      LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++        LogicalFilter(condition=[=($0, $cor0.ID)])
++          LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(EXPR$0=[true])
++  LogicalJoin(condition=[=($0, $2)], joinType=[inner])
++    LogicalValues(tuples=[[{ 3 }, { 4 }]])
++    LogicalProject(i=[true], ID=[$0])
++      LogicalAggregate(group=[{0}], EXPR$0=[COUNT()])
++        LogicalProject(ID=[$0])
++          LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testDecorrelateExists3">
++        <Resource name="sql">
++            <![CDATA[select
++exists (select min(t2.id)
++from (values(1), (2)) t2(id) where t2.id = t1.id)
++from (values(3), (4)) t1(id)]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(EXPR$0=[EXISTS({
++LogicalAggregate(group=[{}], EXPR$0=[MIN($0)])
++  LogicalFilter(condition=[=($0, $cor0.ID)])
++    LogicalValues(tuples=[[{ 1 }, { 2 }]])
++})])
++  LogicalValues(tuples=[[{ 3 }, { 4 }]])
++]]>
++        </Resource>
++        <Resource name="planMid">
++            <![CDATA[
++LogicalProject(EXPR$0=[IS NOT NULL($1)])
++  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++    LogicalValues(tuples=[[{ 3 }, { 4 }]])
++    LogicalProject(i=[true])
++      LogicalAggregate(group=[{}], EXPR$0=[MIN($0)])
++        LogicalFilter(condition=[=($0, $cor0.ID)])
++          LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(EXPR$0=[true])
++  LogicalJoin(condition=[=($0, $1)], joinType=[left])
++    LogicalValues(tuples=[[{ 3 }, { 4 }]])
++    LogicalAggregate(group=[{0}], EXPR$0=[MIN($0)])
++      LogicalProject(ID=[$0])
++        LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testDecorrelateScalarSubQuery">
++        <Resource name="sql">
++            <![CDATA[select
++(select count(t2.id)
++from (values(1), (2)) t2(id) where t2.id = t1.id)
++from (values(1), (2)) t1(id)]]>
++        </Resource>
++        <Resource name="planBefore">
++            <![CDATA[
++LogicalProject(EXPR$0=[$SCALAR_QUERY({
++LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++  LogicalFilter(condition=[=($0, $cor0.ID)])
++    LogicalValues(tuples=[[{ 1 }, { 2 }]])
++})])
++  LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++        <Resource name="planMid">
++            <![CDATA[
++LogicalProject(EXPR$0=[$1])
++  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++    LogicalValues(tuples=[[{ 1 }, { 2 }]])
++    LogicalAggregate(group=[{}], EXPR$0=[COUNT()])
++      LogicalFilter(condition=[=($0, $cor0.ID)])
++        LogicalValues(tuples=[[{ 1 }, { 2 }]])
++]]>
++        </Resource>
++        <Resource name="planAfter">
++            <![CDATA[
++LogicalProject(EXPR$0=[CASE(IS NULL($2), 0:BIGINT, $2)])
++  LogicalJoin(condition=[=($0, $1)], joinType=[left])
++    LogicalValues(tuples=[[{ 1 }, { 2 }]])
++    LogicalAggregate(group=[{0}], EXPR$0=[COUNT()])
++      LogicalProject(ID=[$0])
++        LogicalValues(tuples=[[{ 1 }, { 2 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index f8cace133..82e6770d5 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -5681,15 +5681,13 @@ select * from t where exists (
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(A=[$0], B=[$1])
+-  LogicalProject(EXPR$0=[$0], EXPR$1=[$1], $f0=[$2])
+-    LogicalFilter(condition=[IS NOT NULL($2)])
+-      LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
+-        LogicalProject(EXPR$0=[$0], EXPR$1=[$1])
+-          LogicalValues(tuples=[[{ 1, 2 }]])
+-        LogicalAggregate(group=[{}], agg#0=[MIN($0)])
+-          LogicalProject($f0=[true])
+-            LogicalFilter(condition=[=($7, $cor0.A)])
+-              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++  LogicalProject(EXPR$0=[$0], EXPR$1=[$1], DEPTNO=[CAST($2):INTEGER], $f1=[CAST($3):BOOLEAN])
++    LogicalJoin(condition=[=($0, $2)], joinType=[inner])
++      LogicalProject(EXPR$0=[$0], EXPR$1=[$1])
++        LogicalValues(tuples=[[{ 1, 2 }]])
++      LogicalAggregate(group=[{0}], agg#0=[MIN($1)])
++        LogicalProject(DEPTNO=[$7], $f0=[true])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6102,11 +6100,13 @@ LogicalSort(sort0=[$0], dir0=[ASC])
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], D=[$1])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++  LogicalJoin(condition=[=($0, $3)], joinType=[left])
+     LogicalValues(tuples=[[{ 4 }]])
+-    LogicalFilter(condition=[=($cor0.C, $1)])
+-      LogicalProject(C=[$cor0.C], EXPR$1=[*($0, $cor0.C)])
+-        LogicalValues(tuples=[[{ 2 }]])
++    LogicalFilter(condition=[=($2, $1)])
++      LogicalProject(C=[$1], EXPR$1=[*($0, $1)], C2=[$1])
++        LogicalJoin(condition=[true], joinType=[inner])
++          LogicalValues(tuples=[[{ 2 }]])
++          LogicalValues(tuples=[[{ 4 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6119,11 +6119,13 @@ LogicalProject(C=[$0], D=[$1])
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], D=[$1])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++  LogicalJoin(condition=[=($0, $3)], joinType=[left])
+     LogicalValues(tuples=[[{ 4 }]])
+-    LogicalFilter(condition=[=($cor0.C, $1)])
+-      LogicalProject(C=[$cor0.C], EXPR$1=[*($0, $cor0.C)])
+-        LogicalValues(tuples=[[{ 2 }]])
++    LogicalFilter(condition=[=($2, $1)])
++      LogicalProject(C=[$1], EXPR$1=[*($0, $1)], C2=[$1])
++        LogicalJoin(condition=[true], joinType=[inner])
++          LogicalValues(tuples=[[{ 2 }]])
++          LogicalValues(tuples=[[{ 4 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6137,11 +6139,13 @@ LogicalProject(C=[$0], D=[$1])
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], D=[$1], C0=[$2])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++  LogicalJoin(condition=[=($0, $3)], joinType=[left])
+     LogicalValues(tuples=[[{ 4 }]])
+-    LogicalFilter(condition=[=($cor0.C, $1)])
+-      LogicalProject(C=[$cor0.C], EXPR$1=[*($0, $cor0.C)])
+-        LogicalValues(tuples=[[{ 2 }]])
++    LogicalFilter(condition=[=($2, $1)])
++      LogicalProject(C=[$1], EXPR$1=[*($0, $1)], C2=[$1])
++        LogicalJoin(condition=[true], joinType=[inner])
++          LogicalValues(tuples=[[{ 2 }]])
++          LogicalValues(tuples=[[{ 4 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6155,11 +6159,15 @@ LogicalProject(C=[$0], D=[$1], C0=[$2])
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], D=[$1], D0=[$2], C0=[$3])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0, 1}])
++  LogicalJoin(condition=[AND(=($0, $5), =($1, $6))], joinType=[left])
+     LogicalValues(tuples=[[{ 4, 5 }]])
+-    LogicalFilter(condition=[=(+($cor0.C, $cor0.D), $1)])
+-      LogicalProject(C=[$cor0.C], EXPR$1=[*($0, $cor0.C)])
+-        LogicalValues(tuples=[[{ 2 }]])
++    LogicalJoin(condition=[=(+($3, $4), $1)], joinType=[inner])
++      LogicalProject(C=[$1], EXPR$1=[*($0, $1)], C2=[$1])
++        LogicalJoin(condition=[true], joinType=[inner])
++          LogicalValues(tuples=[[{ 2 }]])
++          LogicalProject(C=[$0])
++            LogicalValues(tuples=[[{ 4, 5 }]])
++      LogicalValues(tuples=[[{ 4, 5 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6176,14 +6184,16 @@ as r(n) on c=n]]>
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], N=[$1])
+-  LogicalCorrelate(correlation=[$cor0], joinType=[left], requiredColumns=[{0}])
++  LogicalJoin(condition=[=($0, $2)], joinType=[left])
+     LogicalValues(tuples=[[{ 4 }]])
+-    LogicalFilter(condition=[=($cor0.C, $0)])
+-      LogicalProject(EXPR$0=[+($0, $1)])
++    LogicalFilter(condition=[=($1, $0)])
++      LogicalProject(EXPR$0=[+($0, $1)], C=[$2])
+         LogicalJoin(condition=[=($0, $1)], joinType=[inner])
+           LogicalValues(tuples=[[{ 2 }]])
+-          LogicalProject(EXPR$0=[+($cor0.C, 1)])
+-            LogicalValues(tuples=[[{ 3 }]])
++          LogicalProject(EXPR$0=[+($1, 1)], C=[$1])
++            LogicalJoin(condition=[true], joinType=[inner])
++              LogicalValues(tuples=[[{ 3 }]])
++              LogicalValues(tuples=[[{ 4 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6197,11 +6207,15 @@ LogicalProject(C=[$0], N=[$1])
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], D=[$1], C0=[$2], F=[$3])
+-  LogicalCorrelate(correlation=[$cor3], joinType=[inner], requiredColumns=[{0, 1}])
++  LogicalJoin(condition=[AND(=($0, $4), =($1, $5))], joinType=[inner])
+     LogicalValues(tuples=[[{ 4, 5 }]])
+-    LogicalProject(C=[$cor3.C], F=[*($0, $cor3.C)])
+-      LogicalFilter(condition=[=(+($cor3.C, $cor3.D), *($0, $cor3.C))])
+-        LogicalValues(tuples=[[{ 2 }]])
++    LogicalProject(C=[$3], F=[*($0, $3)], C0=[$3], D=[$2])
++      LogicalJoin(condition=[true], joinType=[inner])
++        LogicalJoin(condition=[=(+($1, $2), *($0, $1))], joinType=[inner])
++          LogicalValues(tuples=[[{ 2 }]])
++          LogicalValues(tuples=[[{ 4, 5 }]])
++        LogicalProject(C=[$0])
++          LogicalValues(tuples=[[{ 4, 5 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+@@ -6219,15 +6233,17 @@ cross join lateral
+         <Resource name="plan">
+             <![CDATA[
+ LogicalProject(C=[$0], N=[$1])
+-  LogicalCorrelate(correlation=[$cor1], joinType=[inner], requiredColumns=[{0}])
++  LogicalJoin(condition=[=($0, $2)], joinType=[inner])
+     LogicalValues(tuples=[[{ 4 }]])
+-    LogicalProject(N=[$0])
+-      LogicalFilter(condition=[=($cor1.C, $0)])
+-        LogicalProject(EXPR$0=[+($0, $1)])
++    LogicalProject(N=[$0], C=[$1])
++      LogicalFilter(condition=[=($1, $0)])
++        LogicalProject(EXPR$0=[+($0, $1)], C=[$2])
+           LogicalJoin(condition=[=($0, $1)], joinType=[inner])
+             LogicalValues(tuples=[[{ 2 }]])
+-            LogicalProject(EXPR$0=[+($cor1.C, 1)])
+-              LogicalValues(tuples=[[{ 3 }]])
++            LogicalProject(EXPR$0=[+($1, 1)], C=[$1])
++              LogicalJoin(condition=[true], joinType=[inner])
++                LogicalValues(tuples=[[{ 3 }]])
++                LogicalValues(tuples=[[{ 4 }]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/core/src/test/resources/sql/misc.iq b/core/src/test/resources/sql/misc.iq
+index a7127ac2b..ba6bbf7d6 100644
+--- a/core/src/test/resources/sql/misc.iq
++++ b/core/src/test/resources/sql/misc.iq
+@@ -706,6 +706,7 @@ EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[=($t0, $t2)], proj#0..1
+ 
+ # [HIVE-5873] Semi-join to count sub-query
+ # [CALCITE-365] AssertionError while translating query with WITH and correlated sub-query
++!if (false) {
+ with parts (PNum, OrderOnHand)
+      as (select * from (values (3, 6), (10, 1), (8, 0)) as t(PNum, OrderOnHand)),
+   supply (PNum, Qty)
+@@ -724,6 +725,7 @@ where orderOnHand
+ (2 rows)
+ 
+ !ok
++!}
+ 
+ # [HIVE-7362]
+ # Just checking that HAVING-EXISTS works.
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index 595ca2bd0..0367f8026 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -441,23 +441,19 @@ where sal + 100 not in (
+ # [CALCITE-356] AssertionError while translating query with WITH and correlated sub-query
+ with t (a, b) as (select * from (values (1, 2)))
+ select * from t where exists (select 1 from "scott".emp where deptno = t.a);
+-EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
+-  EnumerableCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
+-    EnumerableValues(tuples=[[{ 1, 2 }]])
+-    EnumerableAggregate(group=[{0}])
+-      EnumerableCalc(expr#0..7=[{inputs}], expr#8=[true], expr#9=[CAST($t7):INTEGER], expr#10=[$cor0], expr#11=[$t10.A], expr#12=[=($t9, $t11)], i=[$t8], $condition=[$t12])
+-        EnumerableTableScan(table=[[scott, EMP]])
++EnumerableHashJoin(condition=[=($0, $4)], joinType=[semi])
++  EnumerableValues(tuples=[[{ 1, 2 }]])
++  EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t7):INTEGER], expr#9=[null:BOOLEAN], expr#10=[IS NOT NULL($t8)], expr#11=[OR($t9, $t10)], EMPNO=[$t0], DEPTNO=[$t7], DEPTNO0=[$t8], $condition=[$t11])
++    EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ # Similar query, identical plan
+ with t as (select * from (values (1, 2)) as t(a, b))
+ select * from t where exists (select 1 from "scott".emp where deptno = t.a);
+-EnumerableCalc(expr#0..2=[{inputs}], proj#0..1=[{exprs}])
+-  EnumerableCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{0}])
+-    EnumerableValues(tuples=[[{ 1, 2 }]])
+-    EnumerableAggregate(group=[{0}])
+-      EnumerableCalc(expr#0..7=[{inputs}], expr#8=[true], expr#9=[CAST($t7):INTEGER], expr#10=[$cor0], expr#11=[$t10.A], expr#12=[=($t9, $t11)], i=[$t8], $condition=[$t12])
+-        EnumerableTableScan(table=[[scott, EMP]])
++EnumerableHashJoin(condition=[=($0, $4)], joinType=[semi])
++  EnumerableValues(tuples=[[{ 1, 2 }]])
++  EnumerableCalc(expr#0..7=[{inputs}], expr#8=[CAST($t7):INTEGER], expr#9=[null:BOOLEAN], expr#10=[IS NOT NULL($t8)], expr#11=[OR($t9, $t10)], EMPNO=[$t0], DEPTNO=[$t7], DEPTNO0=[$t8], $condition=[$t11])
++    EnumerableTableScan(table=[[scott, EMP]])
+ !plan
+ 
+ # Uncorrelated

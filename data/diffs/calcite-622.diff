@@ -1,0 +1,180 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java b/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
+index 002382c71..aa4aca491 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlCallBinding.java
+@@ -219,7 +219,7 @@ public class SqlCallBinding extends SqlOperatorBinding {
+     try {
+       final SqlNode node = call.operand(ordinal);
+       return SqlLiteral.unchain(node).getValueAs(clazz);
+-    } catch (IllegalArgumentException e) {
++    } catch (AssertionError e) {
+       return null;
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlMonotonicBinaryOperator.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlMonotonicBinaryOperator.java
+index 968f2aebb..98856ddac 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlMonotonicBinaryOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlMonotonicBinaryOperator.java
+@@ -17,6 +17,7 @@
+ package org.apache.calcite.sql.fun;
+ 
+ import org.apache.calcite.sql.SqlBinaryOperator;
++import org.apache.calcite.sql.SqlIntervalLiteral;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlOperatorBinding;
+ import org.apache.calcite.sql.type.SqlOperandTypeChecker;
+@@ -100,18 +101,21 @@ public class SqlMonotonicBinaryOperator extends SqlBinaryOperator {
+       }
+       assert getName().equals("*");
+       if (!call.isOperandNull(0, true)) {
+-        switch (call.getOperandLiteralValue(0, BigDecimal.class).signum()) {
+-        case -1:
+-          // negative constant * mono1 --> reverse mono1
+-          return mono1.reverse();
+-
+-        case 0:
+-          // 0 * mono1 --> constant (zero)
+-          return SqlMonotonicity.CONSTANT;
+-
+-        default:
+-          // positive constant * mono1 --> mono1
+-          return mono1;
++        final Object v0 = call.getOperandLiteralValue(0, BigDecimal.class);
++        if (v0 != null) {
++          switch (signum(v0)) {
++          case -1:
++            // negative constant * mono1 --> reverse mono1
++            return mono1.reverse();
++
++          case 0:
++            // 0 * mono1 --> constant (zero)
++            return SqlMonotonicity.CONSTANT;
++
++          default:
++            // positive constant * mono1 --> mono1
++            return mono1;
++          }
+         }
+       }
+     }
+@@ -149,6 +153,16 @@ public class SqlMonotonicBinaryOperator extends SqlBinaryOperator {
+ 
+     return super.getMonotonicity(call);
+   }
++
++  private int signum(Object o) {
++    if (o instanceof BigDecimal) {
++      return ((BigDecimal) o).signum();
++    } else if (o instanceof SqlIntervalLiteral.IntervalValue) {
++      return ((SqlIntervalLiteral.IntervalValue) o).getSign();
++    } else {
++      return 1;
++    }
++  }
+ }
+ 
+ // End SqlMonotonicBinaryOperator.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index a8574f217..9c2170e9f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -3292,7 +3292,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+ 
+   private SqlNode stripDot(SqlNode node) {
+     if (node != null && node.getKind() == SqlKind.DOT) {
+-      return ((SqlCall) node).operand(0);
++      return stripDot(((SqlCall) node).operand(0));
+     }
+     return node;
+   }
+diff --git a/core/src/test/java/org/apache/calcite/test/MockCatalogReader.java b/core/src/test/java/org/apache/calcite/test/MockCatalogReader.java
+index cd427471c..23c6b94ba 100644
+--- a/core/src/test/java/org/apache/calcite/test/MockCatalogReader.java
++++ b/core/src/test/java/org/apache/calcite/test/MockCatalogReader.java
+@@ -1666,16 +1666,24 @@ public class MockCatalogReader extends CalciteCatalogReader {
+                     .build())
+             .kind(StructKind.PEEK_FIELDS_NO_EXPAND)
+             .build();
++    final RelDataType abRecordType =
++        typeFactory.builder()
++            .add("A", varchar10Type)
++            .add("B", varchar10Type)
++            .build();
+     final RelDataType skillRecordType =
+         typeFactory.builder()
+             .add("TYPE", varchar10Type)
+             .add("DESC", varchar20Type)
++            .add("OTHERS", abRecordType)
+             .build();
+     final RelDataType empRecordType =
+         typeFactory.builder()
+             .add("EMPNO", intType)
+             .add("ENAME", varchar10Type)
+-            .add("SKILLS", typeFactory.createArrayType(skillRecordType, -1))
++            .add("DETAIL",
++                typeFactory.builder().add("SKILLS",
++                    typeFactory.createArrayType(skillRecordType, -1)).build())
+             .build();
+     final RelDataType empListType =
+         typeFactory.createArrayType(empRecordType, -1);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 9648ded99..95a506be7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -1103,7 +1103,7 @@ public class SqlToRelConverterTest extends SqlToRelTestBase {
+   }
+ 
+   @Test public void testArrayOfRecord() {
+-    sql("select employees[1].skills[2+3].desc from dept_nested").ok();
++    sql("select employees[1].detail.skills[2+3].desc from dept_nested").ok();
+   }
+ 
+   @Test public void testUnnestArray() {
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 3b0b83174..82b7686e7 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -7433,8 +7433,9 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     final String type = "RecordType(INTEGER NOT NULL DEPTNO,"
+         + " INTEGER NOT NULL EMPNO,"
+         + " VARCHAR(10) NOT NULL ENAME,"
+-        + " RecordType(VARCHAR(10) NOT NULL TYPE, VARCHAR(20) NOT NULL DESC)"
+-        + " NOT NULL ARRAY NOT NULL SKILLS) NOT NULL";
++        + " RecordType(RecordType(VARCHAR(10) NOT NULL TYPE, VARCHAR(20) NOT NULL DESC,"
++        + " RecordType(VARCHAR(10) NOT NULL A, VARCHAR(10) NOT NULL B) NOT NULL OTHERS)"
++        + " NOT NULL ARRAY NOT NULL SKILLS) NOT NULL DETAIL) NOT NULL";
+     sql(sql).type(type);
+ 
+     // equivalent query using CROSS JOIN
+@@ -7816,8 +7817,12 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+         .fails("Unknown field 'NE'");
+     sql("SELECT name, dept_nested.employees[1].ename as ename from dept_nested")
+         .type("RecordType(VARCHAR(10) NOT NULL NAME, VARCHAR(10) ENAME) NOT NULL");
+-    sql("SELECT dept_nested.employees[1].skills[1].desc as DESCRIPTION from dept_nested")
++    sql("SELECT dept_nested.employees[1].detail.skills[1].desc as DESCRIPTION\n"
++        + "from dept_nested")
+         .type("RecordType(VARCHAR(20) DESCRIPTION) NOT NULL");
++    sql("SELECT dept_nested.employees[1].detail.skills[1].others.a as oa\n"
++        + "from dept_nested")
++        .type("RecordType(VARCHAR(10) OA) NOT NULL");
+   }
+ 
+   /** Test case for
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 48c6e0031..f5d30af2e 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -361,11 +361,11 @@ window w as (partition by productId)]]>
+     </TestCase>
+     <TestCase name="testArrayOfRecord">
+         <Resource name="sql">
+-            <![CDATA[select employees[1].skills[2+3].desc from dept_nested]]>
++            <![CDATA[select employees[1].detail.skills[2+3].desc from dept_nested]]>
+         </Resource>
+         <Resource name="plan">
+             <![CDATA[
+-LogicalProject(EXPR$0=[DOT(ITEM(DOT(ITEM($2, 1), 'SKILLS'), +(2, 3)), 'DESC')])
++LogicalProject(EXPR$0=[DOT(ITEM(DOT(DOT(ITEM($2, 1), 'DETAIL'), 'SKILLS'), +(2, 3)), 'DESC')])
+   LogicalTableScan(table=[[CATALOG, SALES, DEPT_NESTED]])
+ ]]>
+         </Resource>

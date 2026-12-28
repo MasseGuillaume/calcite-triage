@@ -1,0 +1,519 @@
+{
+ "number": 5225,
+ "title": "[CALCITE-7744] ORDER BY agg(col) on a query where an alias shadows col produces an invalid plan containing an aggregate call in a Project",
+ "state": "MERGED",
+ "isDraft": false,
+ "merged": true,
+ "mergedAt": "2026-10-31T05:20:03Z",
+ "closedAt": "2026-10-31T05:20:03Z",
+ "createdAt": "2026-08-26T12:47:19Z",
+ "updatedAt": "2026-10-31T05:20:03Z",
+ "reviewDecision": "APPROVED",
+ "mergeable": "UNKNOWN",
+ "additions": 182,
+ "deletions": 6,
+ "changedFiles": 6,
+ "url": "https://github.com/apache/calcite/pull/5225",
+ "body": "## Jira Link\n\n[CALCITE-7744](https://issues.apache.org/jira/browse/CALCITE-7744)\n\n## Changes Proposed\n\nAn ORDER BY aggregate can expand a SELECT-list alias that already contains an aggregate. Without this fix, Calcite accepts the query and produces an invalid plan. This change rejects the nested aggregate during validation, points at the written ORDER BY expression, and identifies the aggregate alias.\n\nThe validator resolves aliases before checking for nested aggregates while keeping already-validated parts of an expression intact. Valid subqueries and bound parameters still work.\n\nPostgreSQL-style name resolution remains separate under [CALCITE-7875](https://issues.apache.org/jira/browse/CALCITE-7875).\n\n## Testing Done\n\nThe same JDBC reproducer ran on the PR base at https://github.com/apache/calcite/commit/f511791d1b49437635a960f07032f7c2f9a137f7 and the final source at https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0. It uses OpenJDK 21 on macOS and Calcite's SCOTT fixture, binds the parameter to 1, and checks returned values.\n\n| # | Scenario | Command | Result |\n|---|----------|---------|--------|\n| 1 | CALCITE-7744 query, DESC, and a larger expression | JDBC invocation below | The base produces an invalid plan with MAX inside a Project; the final source rejects the queries during validation. |\n| 2 | Aggregate alias inside FILTER | Same JDBC invocation | The final source reports FILTER must not contain aggregate expression. |\n| 3 | IN, EXISTS, ALL, bound parameter, CURRENT_DATE, and a measure alias inside an expression | Same JDBC invocation | All six return the expected 14 rows on both sources. |\n| 4 | Direct ORDER BY of a measure alias | Same JDBC invocation | This control still fails with CannotPlanException on both sources. The complete runner exits 1 in both cases. |\n\nSave the Java reproducer below in CALCITE_REPRO_DIR, alongside this build setup as repro.init.gradle:\n\n```groovy\ngradle.projectsEvaluated {\n    def core = gradle.rootProject.findProject(\":core\")\n    if (core == null) {\n        return\n    }\n    def classpath = core.sourceSets.test.runtimeClasspath\n    core.tasks.register(\"writeOrderByReproArgs\") {\n        dependsOn classpath\n        doLast {\n            new File(System.getenv(\"CALCITE_REPRO_DIR\"), \"java.args\")\n                .setText(\"-classpath\\n\\\"${classpath.asPath}\\\"\\n\", \"UTF-8\")\n        }\n    }\n}\n```\n\nRun the build command from either Calcite checkout and use a JDK 21 JAVA_HOME. Both sources ran the same commands:\n\n```bash\n./gradlew --offline --init-script \"$CALCITE_REPRO_DIR/repro.init.gradle\" :core:writeOrderByReproArgs --no-daemon --no-scan --console=plain --no-configuration-cache --max-workers=2\ncd \"$CALCITE_REPRO_DIR\" && \"$JAVA_HOME/bin/java\" @java.args OrderByAliasRepro.java outcomes.json\njq -r '.[] | select(.scenario == \"nested_alias\") | .logical_plan // .causes[]' outcomes.json\njq '[.[] | {scenario, row_count, rejected_in_validator, passed}]' outcomes.json\n```\n\nThe query:\n\n```sql\nselect max(sal) as sal, deptno, job from emp\ngroup by deptno, job order by max(sal)\n```\n\nBefore, on the PR base:\n\n```text\nLogicalSort(sort0=[$3], dir0=[ASC])\n  LogicalProject(SAL=[$2], DEPTNO=[$0], JOB=[$1], EXPR$3=[$3])\n    LogicalAggregate(group=[{0, 1}], SAL=[MAX($2)], agg#1=[MAX($3)])\n      LogicalProject(DEPTNO=[$7], JOB=[$2], SAL=[$5], $f3=[MAX($5)])\n        LogicalTableScan(table=[[scott, EMP]])\n```\n\nAfter, on the final source:\n\n```text\njava.sql.SQLException: Error while preparing statement [select max(sal) as sal, deptno, job from emp\ngroup by deptno, job order by max(sal)]\norg.apache.calcite.runtime.CalciteContextException: From line 2, column 31 to line 2, column 38: Aggregate expressions cannot be nested: 'SAL' is a SELECT-list alias for an aggregate expression\norg.apache.calcite.sql.validate.SqlValidatorException: Aggregate expressions cannot be nested: 'SAL' is a SELECT-list alias for an aggregate expression\n```\n\nThe base scenario summary:\n\n```json\n[\n  {\n    \"scenario\": \"in\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"exists\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"all\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"parameter\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"current_date\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"measure_expression\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"measure_root\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  },\n  {\n    \"scenario\": \"scalar_control\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nonshadowed_aggregate\",\n    \"row_count\": 9,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nested_alias\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  },\n  {\n    \"scenario\": \"nested_alias_desc\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  },\n  {\n    \"scenario\": \"nested_alias_expression\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  },\n  {\n    \"scenario\": \"filter_alias\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  }\n]\n```\n\nThe final scenario summary:\n\n```json\n[\n  {\n    \"scenario\": \"in\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"exists\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"all\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"parameter\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"current_date\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"measure_expression\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"measure_root\",\n    \"row_count\": null,\n    \"rejected_in_validator\": false,\n    \"passed\": false\n  },\n  {\n    \"scenario\": \"scalar_control\",\n    \"row_count\": 14,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nonshadowed_aggregate\",\n    \"row_count\": 9,\n    \"rejected_in_validator\": null,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nested_alias\",\n    \"row_count\": null,\n    \"rejected_in_validator\": true,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nested_alias_desc\",\n    \"row_count\": null,\n    \"rejected_in_validator\": true,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"nested_alias_expression\",\n    \"row_count\": null,\n    \"rejected_in_validator\": true,\n    \"passed\": true\n  },\n  {\n    \"scenario\": \"filter_alias\",\n    \"row_count\": null,\n    \"rejected_in_validator\": true,\n    \"passed\": true\n  }\n]\n```\n\nThe direct measure-alias control is outside this repair. Both sources still report:\n\n```text\nCaused by: org.apache.calcite.plan.RelOptPlanner$CannotPlanException: There are not enough rules to produce a node with desired properties: convention=ENUMERABLE, sort=[2].\nEXIT_CODE=1\n```\n\n<details>\n<summary>Reproducer source: OrderByAliasRepro.java</summary>\n\n```java\nimport org.apache.calcite.runtime.CalciteContextException;\nimport org.apache.calcite.sql.validate.SqlValidatorException;\nimport org.apache.calcite.test.CalciteAssert;\n\nimport com.fasterxml.jackson.databind.ObjectMapper;\n\nimport java.math.BigDecimal;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\nimport java.sql.Connection;\nimport java.sql.PreparedStatement;\nimport java.sql.ResultSet;\nimport java.util.ArrayList;\nimport java.util.LinkedHashMap;\nimport java.util.List;\nimport java.util.Map;\n\npublic class OrderByAliasRepro {\n  record Scenario(String name, String sql, String kind) {}\n\n  public static void main(String[] args) throws Exception {\n    final List<Scenario> scenarios = List.of(\n        new Scenario(\"in\", \"select deptno in (select deptno from dept) as b from emp order by b\", \"true\"),\n        new Scenario(\"exists\", \"select exists (select 1 from dept d where d.deptno = e.deptno) as b from emp e order by b\", \"true\"),\n        new Scenario(\"all\", \"select sal > all (select sal from emp) as b from emp order by b\", \"false\"),\n        new Scenario(\"parameter\", \"select sal + ? as x from emp order by x + 1\", \"parameter\"),\n        new Scenario(\"current_date\", \"select current_date as d, empno from emp order by d\", \"date\"),\n        new Scenario(\"measure_expression\", \"select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3 + 1\", \"measure\"),\n        new Scenario(\"measure_root\", \"select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3\", \"measure\"),\n        new Scenario(\"scalar_control\", \"select (select min(deptno) from dept) as b from emp order by b\", \"scalar\"),\n        new Scenario(\"nonshadowed_aggregate\", \"select max(sal) as m, deptno, job from emp group by deptno, job order by max(sal)\", \"aggregate\"),\n        new Scenario(\"nested_alias\", \"select max(sal) as sal, deptno, job from emp\\ngroup by deptno, job order by max(sal)\", \"reject_alias\"),\n        new Scenario(\"nested_alias_desc\", \"select max(sal) as sal, deptno, job from emp\\ngroup by deptno, job order by max(sal) desc\", \"reject_alias\"),\n        new Scenario(\"nested_alias_expression\", \"select max(sal) as sal, deptno, job from emp\\ngroup by deptno, job order by sal + max(sal)\", \"reject_alias\"),\n        new Scenario(\"filter_alias\", \"select max(sal) as sal, deptno, job from emp\\ngroup by deptno, job order by count(*) filter (where sal > 1000)\", \"reject_filter\"));\n    final List<Map<String, Object>> outcomes = new ArrayList<>();\n    boolean allPassed = true;\n    for (Scenario scenario : scenarios) {\n      final Map<String, Object> outcome = new LinkedHashMap<>();\n      outcome.put(\"scenario\", scenario.name());\n      outcome.put(\"sql\", scenario.sql());\n      outcome.put(\"expected\", scenario.kind());\n      System.out.println(\"SCENARIO \" + scenario.name() + \"\\nSQL \" + scenario.sql());\n      if (scenario.kind().equals(\"measure\") || scenario.kind().startsWith(\"reject_\")) {\n        try {\n          CalciteAssert.that().with(CalciteAssert.Config.SCOTT).query(scenario.sql())\n              .convertMatches(rel -> {\n                String plan = org.apache.calcite.plan.RelOptUtil.toString(rel);\n                outcome.put(\"logical_plan\", plan);\n                System.out.println(\"LOGICAL_PLAN\\n\" + plan);\n              });\n          outcome.put(\"logical_conversion_passed\", true);\n        } catch (Throwable error) {\n          outcome.put(\"logical_conversion_passed\", false);\n          outcome.put(\"logical_conversion_error\", error.toString());\n          error.printStackTrace(System.out);\n        }\n      }\n      boolean passed = false;\n      try (Connection connection = CalciteAssert.that()\n          .with(CalciteAssert.Config.SCOTT).connect();\n          PreparedStatement statement = connection.prepareStatement(scenario.sql())) {\n        if (scenario.kind().equals(\"parameter\")) {\n          statement.setInt(1, 1);\n          outcome.put(\"bindings\", Map.of(\"1\", 1));\n        }\n        try (ResultSet resultSet = statement.executeQuery()) {\n          final List<List<String>> rows = new ArrayList<>();\n          final int columns = resultSet.getMetaData().getColumnCount();\n          while (resultSet.next()) {\n            final List<String> row = new ArrayList<>();\n            for (int i = 1; i <= columns; i++) {\n              final Object value = resultSet.getObject(i);\n              row.add(value instanceof BigDecimal\n                  ? ((BigDecimal) value).stripTrailingZeros().toPlainString()\n                  : String.valueOf(value));\n            }\n            rows.add(row);\n          }\n          outcome.put(\"rows\", rows);\n          outcome.put(\"row_count\", rows.size());\n          passed = check(scenario.kind(), rows);\n          System.out.println(\"ROWS \" + new ObjectMapper().writeValueAsString(rows));\n        }\n      } catch (Throwable error) {\n        outcome.put(\"exception\", error.toString());\n        final List<String> causes = new ArrayList<>();\n        boolean validatorError = false;\n        for (Throwable cause = error; cause != null; cause = cause.getCause()) {\n          causes.add(cause.toString());\n          validatorError |= cause instanceof SqlValidatorException;\n          if (cause instanceof CalciteContextException) {\n            CalciteContextException context = (CalciteContextException) cause;\n            outcome.put(\"position\", List.of(context.getPosLine(), context.getPosColumn(),\n                context.getEndPosLine(), context.getEndPosColumn()));\n          }\n        }\n        outcome.put(\"causes\", causes);\n        outcome.put(\"rejected_in_validator\", validatorError);\n        final String message = String.join(\"\\n\", causes);\n        passed = validatorError && (scenario.kind().equals(\"reject_alias\")\n            && message.contains(\"'SAL' is a SELECT-list alias for an aggregate expression\")\n            || scenario.kind().equals(\"reject_filter\")\n            && message.contains(\"FILTER must not contain aggregate expression\"));\n        error.printStackTrace(System.out);\n      }\n      outcome.put(\"passed\", passed);\n      allPassed &= passed;\n      outcomes.add(outcome);\n      System.out.println(\"OUTCOME \" + new ObjectMapper().writeValueAsString(outcome));\n    }\n    Files.writeString(Path.of(args[0]),\n        new ObjectMapper().writerWithDefaultPrettyPrinter().writeValueAsString(outcomes) + \"\\n\");\n    if (!allPassed) {\n      System.exit(1);\n    }\n  }\n\n  private static boolean check(String kind, List<List<String>> rows) {\n    if (kind.startsWith(\"reject_\")) {\n      return false;\n    }\n    if (kind.equals(\"aggregate\")) {\n      return rows.stream().map(row -> row.get(0)).toList().equals(\n          List.of(\"950\", \"1100\", \"1300\", \"1600\", \"2450\", \"2850\", \"2975\", \"3000\", \"5000\"));\n    }\n    if (rows.size() != 14) {\n      return false;\n    }\n    switch (kind) {\n    case \"true\":\n    case \"false\":\n      return rows.stream().allMatch(row -> row.equals(List.of(kind)));\n    case \"parameter\":\n      return rows.stream().map(row -> row.get(0)).toList().equals(\n          List.of(\"801\", \"951\", \"1101\", \"1251\", \"1251\", \"1301\", \"1501\",\n              \"1601\", \"2451\", \"2851\", \"2976\", \"3001\", \"3001\", \"5001\"));\n    case \"date\":\n      return rows.stream().allMatch(row -> row.size() == 2\n          && row.get(0).matches(\"\\\\d{4}-\\\\d{2}-\\\\d{2}\") && !row.get(1).equals(\"null\"));\n    case \"measure\":\n      final List<List<String>> expected = new ArrayList<>();\n      expected.addAll(java.util.Collections.nCopies(3, List.of(\"11\", \"13\")));\n      expected.addAll(java.util.Collections.nCopies(5, List.of(\"21\", \"23\")));\n      expected.addAll(java.util.Collections.nCopies(6, List.of(\"31\", \"33\")));\n      return rows.equals(expected);\n    case \"scalar\":\n      return rows.stream().allMatch(row -> row.equals(List.of(\"10\")));\n    default:\n      throw new AssertionError(kind);\n    }\n  }\n}\n```\n\n</details>\n",
+ "author": {
+  "login": "1fanwang"
+ },
+ "labels": {
+  "nodes": []
+ },
+ "comments": {
+  "totalCount": 11,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAYWzsNE="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-08-26T12:53:07Z",
+    "body": "SELECT max(sal) AS sal, deptno, job FROM emp GROUP BY deptno, job ORDER BY max(sal);\r\n\r\npostgresql can return result, instead of throw error"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-08-26T13:17:07Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5225) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5225&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5225&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5225&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [100.0% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5225&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5225&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5225)\n\n"
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "createdAt": "2026-08-27T19:38:15Z",
+    "body": "> SELECT max(sal) AS sal, deptno, job FROM emp GROUP BY deptno, job ORDER BY max(sal);\r\n> \r\n> postgresql can return result, instead of throw error\r\n\r\nThanks for raising this @iwanttobepowerful \r\n\r\nPostgreSQL and Calcite resolve this query differently.\r\n\r\nPostgreSQL only recognizes an output alias when it appears by itself in `ORDER BY`. In `ORDER BY max(sal)`, `sal` therefore refers to the input column, so the query succeeds.\r\n\r\nCalcite allows SELECT aliases inside `ORDER BY` expressions. Since the query defines `max(sal) AS sal`, Calcite expands the expression to `max(max(sal))`, which is invalid.\r\n\r\nRight now this PR proposes to keep Calcite's current resolution rules. It replaces the later planner failure with a clear validation error. \r\n\r\nI think matching PostgreSQL would require a separate conformance change that's beyond the scope of this ticket/PR"
+   },
+   {
+    "author": {
+     "login": "vlsi"
+    },
+    "createdAt": "2026-09-24T19:36:59Z",
+    "body": "Correction to my review: the `OVER ()` case is unrelated to this PR. The failure does not need an alias at all: `select deptno, max(sal) as m, max(max(sal)) over () as w from emp group by deptno` throws the same `AssertionError: type mismatch` on `main` from `SqlToRelConverter.createAggImpl`, with `ref: SMALLINT NOT NULL` and `input: TINYINT`. Please ignore that point and do not add it to CALCITE-7744.\n\nIt is now filed as [CALCITE-7822](https://issues.apache.org/jira/browse/CALCITE-7822): even `select deptno, count(*) over () from emp group by deptno` fails there, so it has nothing to do with nested aggregates either."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-23T18:02:12Z",
+    "body": "@1fanwang please re-request a review from @vlsi when you have addressed all the comments."
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "createdAt": "2026-10-23T18:44:15Z",
+    "body": "> @1fanwang please re-request a review from @vlsi when you have addressed all the comments.\n\n@mihaibudiu The eight code threads are resolved, and CI passed on https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0.\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-23T18:46:00Z",
+    "body": "I have approved, but we have to see whether @vlsi does too - he had the objections."
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "createdAt": "2026-10-23T18:48:46Z",
+    "body": "> I have approved, but we have to see whether @vlsi does too - he had the objections.\n\n@mihaibudiu The review request is pending.\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-10-29T17:04:39Z",
+    "body": "Since you have 2 accepts we can merge this as soon as the commits are squashed"
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-10-29T20:13:00Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5225) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [4 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5225&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5225&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5225&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [95.5% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5225&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5225&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5225)\n\n"
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "createdAt": "2026-10-31T02:58:50Z",
+    "body": "> Since you have 2 accepts we can merge this as soon as the commits are squashed\n\nDone in https://github.com/apache/calcite/commit/e59618b1c4c17e392974bfe40a97edaa2b876fc6.\n"
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 14,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpO0MjAyNi0xMC0yOVQxMjoxMjowM1q0MjAyNi0xMC0yOVQxMjoxMjowM1rPAAAAAVOYVzE="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "APPROVED",
+    "createdAt": "2026-09-12T18:26:16Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-24T17:24:55Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-24T17:28:06Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "vlsi"
+    },
+    "state": "CHANGES_REQUESTED",
+    "createdAt": "2026-09-24T19:31:42Z",
+    "body": "Requesting changes for the error position, where the check runs, and missing validator-level tests. Details are in the inline comments. Two points concern the issue rather than a line of the diff:\n\n- As @iwanttobepowerful noted, PostgreSQL runs this query: it resolves `sal` inside `max(...)` to the input column. This PR rejects the query instead, and `JdbcTest` makes the rejection the expected result, so a later change that adopts PostgreSQL's resolution would have to invert the test. Should `OrderExpressionExpander` fall back to the input column when an alias that stands for an aggregate appears inside an aggregate argument and a column with that name exists? If that is out of scope, please say so in CALCITE-7744 so the rejection is not taken as the intended semantics.\n- `select deptno, max(sal) as sal from emp group by deptno order by max(sal) over ()` has the same cause and still throws `AssertionError: type mismatch`, both before and after this change. A windowed aggregate over an aggregate is legal, so this query should run. Please record it in the JIRA, even if you fix it separately.\n\nThe description says the change validates \"before SQL-to-rel conversion\", but `SqlToRelConverter` calls `expandOrderExpr` too (see the inline comment on `SqlValidatorImpl`). Please update the description once the placement is settled."
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-30T00:33:23Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-30T00:33:27Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-09-30T00:33:29Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "vlsi"
+    },
+    "state": "CHANGES_REQUESTED",
+    "createdAt": "2026-10-22T12:54:28Z",
+    "body": "Requesting changes: the latest revision rejects valid queries. Each query below passes validation at f511791d1b and fails at 15732c801f, and no existing test covers any of them. The IN and EXISTS cases also fail end to end through JDBC, where f511791d1b returns rows. The cause of each is in the inline comments.\n\n| Query | Error at 15732c801f |\n| --- | --- |\n| `select deptno in (select deptno from dept) as b from emp order by b` | `UnsupportedOperationException: class org.apache.calcite.sql.SqlNodeList` |\n| `select exists (select 1 from dept d where d.deptno = e.deptno) as b from emp e order by b` | same |\n| `select sal > all (select sal from emp) as b from emp order by b` | same |\n| `select sal + ? as x from emp order by x + 1` | `Cannot apply '+' to arguments of type '<INTEGER> + <UNKNOWN>'` |\n| `select current_date as d, empno from emp order by d` | `No match found for function signature CURRENT_DATE()` |\n| `select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3 + 1` | `Column 'D1' not found in any table` |\n\nPlease add each of them to `SqlValidatorTest` as `.ok()`.\n\nThe error is still `Aggregate expressions cannot be nested`, as I noted in my previous review. The position now points at the ORDER BY item, but the ORDER BY item as written, `max(sal)`, contains no nested aggregate, so the message does not tell the user what to fix. Please add a message that says `SAL` resolved to the select-list alias of an aggregate.\n\nPostgreSQL's resolution of this query (`sal` inside `max(...)` is the input column) is tracked separately in [CALCITE-7875](https://issues.apache.org/jira/browse/CALCITE-7875), so this PR does not need to address it."
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-23T12:10:46Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-23T12:11:03Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-23T12:11:17Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-23T12:11:29Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "vlsi"
+    },
+    "state": "APPROVED",
+    "createdAt": "2026-10-23T20:20:13Z",
+    "body": ""
+   },
+   {
+    "author": {
+     "login": "1fanwang"
+    },
+    "state": "COMMENTED",
+    "createdAt": "2026-10-29T12:12:03Z",
+    "body": ""
+   }
+  ]
+ },
+ "reviewThreads": {
+  "totalCount": 9,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMC0yM1QyMDoyMDoxM1rOr8KxEw=="
+  },
+  "nodes": [
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "comments": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-12T18:26:16Z",
+       "body": "This error message is not very clear; I know you didn't create it. Does the error at least point to the offending aggregate?"
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-09-24T17:24:55Z",
+       "body": "Not precisely: the error spans columns 12 to 83, while the aggregate itself is at columns 76 to 83."
+      },
+      {
+       "author": {
+        "login": "mihaibudiu"
+       },
+       "createdAt": "2026-09-24T17:28:06Z",
+       "body": "at least it's on the same line.\r\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-09-24T19:31:42Z",
+       "body": "`expandOrderExpr` is not only a validator method. `SqlToRelConverter` calls it twice per ORDER BY item, from `convertOrderItem` and from the extra projections in `convertSelectList`, and `SqlAbstractGroupFunction.validateCall` calls it as well. With this line, every ORDER BY expression is validated again during SQL-to-rel conversion. The Javadoc of `SqlValidator#expandOrderExpr` describes an expansion only and does not mention that the method can throw a validation error. Could the check move to the validation phase, for example `validateOrderItem` or `OrderByScope.validateExpr`?\n\nWherever the check ends up, it needs a comment on two choices a reader cannot infer from the code: why it validates in `getSelectScope(select)` rather than the ORDER BY scope, and why it skips the measure branch. I checked the second one: with `validate` before the `isMeasure()` check, `select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3` fails with `Column 'D1' not found in any table`."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-09-30T00:33:23Z",
+       "body": "Moved the check to `validateOrderItem` so `expandOrderExpr` remains an AST expansion without re-validating during plan conversion. Added inline comments explaining the `getSelectScope(select)` validation context and why measure expressions are excluded.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-09-24T19:31:42Z",
+       "body": "This is the only negative test, and it runs end to end, but the fix is in the validator. Please add the rejection to `SqlValidatorTest` with a `^...^` position and `ERR_NESTED_AGG` (see my comment there). If this JDBC test stays, please give it the `/** Test case for <a href=\"https://issues.apache.org/jira/browse/CALCITE-7744\">[CALCITE-7744]</a> ... */` comment that the neighboring regression tests carry, and a name that states the outcome as well as the scenario."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-10-23T12:10:46Z",
+       "body": "Done in https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-09-24T19:31:42Z",
+       "body": "Following up on the position question: at the validator level the error is reported at `line 1 col 12 thru line 2 col 38`, which is `max(^sal) as sal, ... order by max(sal)^`. The span starts inside the SELECT-list aggregate and runs across FROM and GROUP BY. The ORDER BY item as written, `max(sal)`, contains no nested aggregate, so `Aggregate expressions cannot be nested` does not tell the user what to fix. Please point the error at the ORDER BY item and say that `SAL` resolved to the select-list alias of an aggregate. A new resource message would do it."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-09-30T00:33:27Z",
+       "body": "Updated `JdbcTest` with the Jira javadoc link and renamed to `testOrderByAggregateAliasShadowingFailsWithNestedAggError`. When expanding aliases in `OrderExpressionExpander`, we now reposition the cloned subtree to the order item position so the nested aggregate error points directly to `^max(sal)^`.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": false,
+    "path": "core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-09-24T19:31:43Z",
+       "body": "This line guards the measure exclusion in `expandOrderExpr`, but nothing marks it as a guard, and inside `testAsMeasure` it looks like one more measure example. Please add a comment that says what it guards, or move it to a test whose name says so.\n\nPlease also add validator-level tests for the rejection itself, with positions:\n\n- the query from the issue: `select max(sal) as sal, deptno, job from emp group by deptno, job order by ^max(sal)^`\n- `order by max(sal) desc`\n- `order by sal + max(sal)`\n- `order by count(*) filter (where sal > 1000)`, which now fails with `FILTER must not contain aggregate expression`\n\nOn `main`, the last two also fail in Enumerable code generation, so this change affects them too. Please also add a case that must still pass: the same aggregate in ORDER BY without the shadowing alias, for example `select max(sal) as m, deptno, job from emp group by deptno, job order by max(sal)`."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-09-30T00:33:29Z",
+       "body": "Added the comment clarifying the measure guard in `testAsMeasure`, and added `testOrderByAggregateAliasShadowing` with the requested negative and positive position tests (`order by ^max(sal)^`, `desc`, `sal + max(sal)`, `filter`, and the non-shadowed positive query).\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-10-22T12:54:29Z",
+       "body": "`call.clone(pos)` does not preserve a sub-query: for a `SqlSelect` it goes through `SqlSelectOperator.createCall` and returns a new `SqlSelect`, which has no entry in the identity-keyed `namespaces` map. The `SCALAR_QUERY` case works only because `SqlBasicCall.clone` keeps the original operand. The operand of IN, EXISTS and `> ALL` is a bare `SqlSelect`, which the shuttle reaches through the parent call and replaces.\n\n`select deptno in (select deptno from dept) as b from emp order by b` then fails in `OrderByScope.validateExpr` → `expandOrderExpr` → `deriveType` with `UnsupportedOperationException: class org.apache.calcite.sql.SqlNodeList`. That path is not the new check, so a bare `order by b` breaks too.\n\nThe copy `reposition` makes also gives `?` a fresh, untyped `SqlDynamicParam`: `select sal + ? as x from emp order by x + 1` fails with `Cannot apply '+' to arguments of type '<INTEGER> + <UNKNOWN>'`. With `reposition` replaced by the old `expr.clone(pos)`, both queries pass again.\n\nWith the new message from the review body, the error no longer depends on where the copied nodes point, so `reposition` is not needed: report the error at the ORDER BY item and keep the shallow `expr.clone(pos)`. If `reposition` stays, commit 15732c801f needs a test that fails without it, and the method needs a comment saying which nodes must keep their identity and why."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-10-23T12:11:03Z",
+       "body": "Done in https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-10-22T12:54:29Z",
+       "body": "Validating the expansion in the SELECT scope rejects two valid queries for reasons unrelated to `reposition`; both also fail with the shallow `expr.clone(pos)`:\n\n- `select current_date as d, empno from emp order by d` fails with `No match found for function signature CURRENT_DATE()`. The select item is the `ExpandedBasicCall` that `makeNullaryCall` creates. Its copy is a plain `SqlBasicCall` with `isExpanded() == false`, and `validateCall` rejects a zero-operand function call that is not expanded.\n- `select deptno + 1 as d1, d1 + 2 as measure d3 from emp order by d3 + 1` fails with `Column 'D1' not found in any table`. `type.isMeasure()` looks at the type of the whole ORDER BY item, so the measure guard works for `order by d3` and not when the measure is inside an expression.\n\nThe check only needs to find a nested aggregate, and an aggregate inside FILTER. Looking for those in the expansion, instead of validating it again in the SELECT scope, avoids both failures. `OrderByScope.validateExpr`, the other place my previous review suggested, already expands the item and passes it to the parent scope, so the check fits there and the second `expandOrderExpr` call here goes away."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-10-23T12:11:17Z",
+       "body": "Done in https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": true,
+    "isOutdated": true,
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-10-22T12:54:29Z",
+       "body": "Calcite's `Test case for [CALCITE-NNNN]` Javadoc quotes the JIRA summary. This one replaces \"produces an invalid plan containing an aggregate call in a Project\" with \"fails with nested aggregate error\", and the one on `SqlValidatorTest#testOrderByAggregateAliasShadowing` cuts the summary after \"produces an invalid plan\". Please use the full summary in both."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-10-23T12:11:29Z",
+       "body": "Done in https://github.com/apache/calcite/commit/e15fedacd779cf8d632b17dd66229b2173a766e0.\n"
+      }
+     ]
+    }
+   },
+   {
+    "isResolved": false,
+    "isOutdated": true,
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/OrderByScope.java",
+    "comments": {
+     "totalCount": 2,
+     "nodes": [
+      {
+       "author": {
+        "login": "vlsi"
+       },
+       "createdAt": "2026-10-23T20:20:13Z",
+       "body": "Removing the `WITHIN_GROUP` and `WITHIN_DISTINCT` cases leaves `SqlValidatorTest` and `JdbcTest` green, yet `select max(sal) as m, deptno from emp group by deptno order by sum(sal) within distinct (m)` then passes validation again. `WITHIN_GROUP` is already reported by `AggVisitor.visit` itself when `aggregate` is true, so that case changes nothing. Please drop `case WITHIN_GROUP` and add the `WITHIN DISTINCT` query above to `SqlValidatorTest` as a failing case."
+      },
+      {
+       "author": {
+        "login": "1fanwang"
+       },
+       "createdAt": "2026-10-29T12:12:03Z",
+       "body": "Done in https://github.com/apache/calcite/commit/c432381d7f1ec520ff8c9db7dfa127ecd2682144. The new test fails without the WITHIN_DISTINCT case.\n"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/runtime/CalciteResource.java",
+    "additions": 3,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/OrderByScope.java",
+    "additions": 23,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java",
+    "additions": 22,
+    "deletions": 6
+   },
+   {
+    "path": "core/src/main/resources/org/apache/calcite/runtime/CalciteResource.properties",
+    "additions": 1,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "additions": 61,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java",
+    "additions": 72,
+    "deletions": 0
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-10-29T17:40:20Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-7875": [
+   "body",
+   "jira"
+  ],
+  "CALCITE-7822": [
+   "jira"
+  ]
+ }
+}

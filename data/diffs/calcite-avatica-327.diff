@@ -1,0 +1,140 @@
+diff --git a/core/src/main/java/org/apache/calcite/avatica/util/DateTimeUtils.java b/core/src/main/java/org/apache/calcite/avatica/util/DateTimeUtils.java
+index 0c5854edf..75948c613 100644
+--- a/core/src/main/java/org/apache/calcite/avatica/util/DateTimeUtils.java
++++ b/core/src/main/java/org/apache/calcite/avatica/util/DateTimeUtils.java
+@@ -67,6 +67,11 @@ public class DateTimeUtils {
+   private static final Pattern LENIENT_DATE_PATTERN =
+       Pattern.compile("^\\s*(\\d{1,4})-(\\d{1,2})-(\\d{1,2})\\s*$");
+ 
++  /** Regex for lenient time patterns, H:M, H:M:S or H:M:S.F, where H, M and S
++   * have one or two digits. */
++  private static final Pattern LENIENT_TIME_PATTERN =
++      Pattern.compile("^(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d*))?)?$");
++
+   /** Regex for time, HH:MM:SS. */
+   private static final Pattern ISO_TIME_PATTERN =
+       Pattern.compile("^([0-2]\\d):[0-5]\\d:[0-5]\\d(\\.\\d*)*$");
+@@ -685,35 +690,18 @@ public class DateTimeUtils {
+   }
+ 
+   public static int timeStringToUnixDate(String v, int start) {
+-    final int colon1 = v.indexOf(':', start);
+-    int hour;
+-    int minute;
+-    int second;
+-    int milli;
+-    if (colon1 < 0) {
+-      hour = Integer.parseInt(v.trim());
+-      minute = 0;
+-      second = 0;
+-      milli = 0;
+-    } else {
+-      hour = Integer.parseInt(v.substring(start, colon1).trim());
+-      final int colon2 = v.indexOf(':', colon1 + 1);
+-      if (colon2 < 0) {
+-        minute = Integer.parseInt(v.substring(colon1 + 1).trim());
+-        second = 0;
+-        milli = 0;
+-      } else {
+-        minute = Integer.parseInt(v.substring(colon1 + 1, colon2).trim());
+-        int dot = v.indexOf('.', colon2);
+-        if (dot < 0) {
+-          second = Integer.parseInt(v.substring(colon2 + 1).trim());
+-          milli = 0;
+-        } else {
+-          second = Integer.parseInt(v.substring(colon2 + 1, dot).trim());
+-          milli = parseFraction(v.substring(dot + 1).trim(), 100);
+-        }
+-      }
++    final String s = v.substring(start).trim();
++    final Matcher matcher = LENIENT_TIME_PATTERN.matcher(s);
++    if (!matcher.matches()) {
++      throw invalidType("TIME", s);
+     }
++    final int hour = Integer.parseInt(matcher.group(1));
++    final int minute = Integer.parseInt(matcher.group(2));
++    final String seconds = matcher.group(3);
++    final int second = seconds == null ? 0 : Integer.parseInt(seconds);
++    final String fraction = matcher.group(4);
++    final int milli = fraction == null ? 0 : parseFraction(fraction, 100);
++    checkLegalTime(hour, minute, second, s);
+     return hour * (int) MILLIS_PER_HOUR
+         + minute * (int) MILLIS_PER_MINUTE
+         + second * (int) MILLIS_PER_SECOND
+@@ -744,6 +732,20 @@ public class DateTimeUtils {
+     return r;
+   }
+ 
++  /** Check that the combination hour, minute, second forms a legal time. */
++  private static void checkLegalTime(int hour, int minute, int second,
++      String full) {
++    if (hour > 23) {
++      throw fieldOutOfRange("HOUR", full);
++    }
++    if (minute > 59) {
++      throw fieldOutOfRange("MINUTE", full);
++    }
++    if (second > 59) {
++      throw fieldOutOfRange("SECOND", full);
++    }
++  }
++
+   /** Check that the combination year, month, date forms a legal date. */
+   static void checkLegalDate(int year, int month, int day, String full) {
+     if (day > daysInMonth(year, month)) {
+diff --git a/core/src/test/java/org/apache/calcite/avatica/util/DateTimeUtilsTest.java b/core/src/test/java/org/apache/calcite/avatica/util/DateTimeUtilsTest.java
+index d62dba14c..38f842848 100644
+--- a/core/src/test/java/org/apache/calcite/avatica/util/DateTimeUtilsTest.java
++++ b/core/src/test/java/org/apache/calcite/avatica/util/DateTimeUtilsTest.java
+@@ -245,7 +245,10 @@ public class DateTimeUtilsTest {
+   }
+ 
+   @Test public void testTimeToString() {
+-    checkTimeString("00", "00:00:00", 0, 0);
++    // No major SQL dialect accepts the following pattern for a date
++    assertThrows(() -> timeStringToUnixDate("00"),
++        IllegalArgumentException.class,
++        is("Invalid TIME value, '00'"));
+     checkTimeString("00:00", "00:00:00", 0, 0);
+     checkTimeString("00:00:00", 0, 0);
+     checkTimeString("23:59:59", 0, 86400000 - 1000);
+@@ -1783,6 +1786,39 @@ public class DateTimeUtilsTest {
+         IllegalArgumentException.class,
+         is("Value of HOUR field is out of range in '2023-02-28 24:00:00.123'"));
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-6092">[CALCITE-6092]
++   * Invalid test cases in CAST String to Time</a>. */
++  @Test public void testBrokenTime() {
++    // The hour 1241241 used to overflow the milliseconds in an int
++    assertThrows(() -> timeStringToUnixDate("1241241"),
++        IllegalArgumentException.class,
++        is("Invalid TIME value, '1241241'"));
++    assertThrows(() -> timeStringToUnixDate("24:00:00"),
++        IllegalArgumentException.class,
++        is("Value of HOUR field is out of range in '24:00:00'"));
++    assertThrows(() -> timeStringToUnixDate("12:60:00"),
++        IllegalArgumentException.class,
++        is("Value of MINUTE field is out of range in '12:60:00'"));
++    assertThrows(() -> timeStringToUnixDate("12:54:78"),
++        IllegalArgumentException.class,
++        is("Value of SECOND field is out of range in '12:54:78'"));
++
++    // Integer.parseInt accepts a sign and digits of any script, such as
++    // U+0661 (ARABIC-INDIC DIGIT ONE); String.trim accepts a space in a field
++    for (String s : new String[] {"10:+1:12", "١٠:11:12", "10 :11:12"}) {
++      assertThrows(() -> timeStringToUnixDate(s),
++          IllegalArgumentException.class,
++          is("Invalid TIME value, '" + s + "'"));
++    }
++
++    // Fields can have one digit, and the seconds are optional
++    assertThat(timeStringToUnixDate("1:2:3"), is(3723000));
++    assertThat(timeStringToUnixDate("1:2"), is(3720000));
++    // Characters up to U+0020 around the value are removed, as String.trim does
++    assertThat(timeStringToUnixDate("\t1:2:3\u001F"), is(3723000));
++  }
+ }
+ 
+ // End DateTimeUtilsTest.java

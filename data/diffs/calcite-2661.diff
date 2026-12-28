@@ -1,0 +1,652 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelDistribution.java b/core/src/main/java/org/apache/calcite/rel/RelDistribution.java
+index 2c9320ffc..a9e8e95a8 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelDistribution.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelDistribution.java
+@@ -19,6 +19,8 @@ package org.apache.calcite.rel;
+ import org.apache.calcite.plan.RelMultipleTrait;
+ import org.apache.calcite.util.mapping.Mappings;
+ 
++import org.checkerframework.checker.nullness.qual.Nullable;
++
+ import java.util.List;
+ 
+ /**
+@@ -47,6 +49,12 @@ public interface RelDistribution extends RelMultipleTrait {
+    */
+   List<Integer> getKeys();
+ 
++  /** Returns null for type which is not HASH_RANDOM while returns the number of possible instances
++   *  for a record with same keys could appear on for HASH_RANDOM type. */
++  default @Nullable Integer getHashRandomNumber() {
++    return null;
++  }
++
+   /**
+    * Applies mapping to this distribution trait.
+    *
+@@ -77,6 +85,20 @@ public interface RelDistribution extends RelMultipleTrait {
+      * disjoint; a given record appears on exactly one stream. */
+     HASH_DISTRIBUTED("hash"),
+ 
++    /** This distribution type could solve data skew problem exists in hash distribution.
++     *
++     * <p>For hash distribution, all record with same key always appear on the same stream.
++     *
++     * <p>For hash random distribution, records with same key could appear on one of the N streams,
++     * chosen at random.
++     *
++     * <p>For example, there are 128 instances of stream and the hash random number is 6. All
++     * records with the same key  would appear on 6 instances of 128 instances. And which a record
++     * would appear on is chosen at random.
++     * <p>In the example, the type is equivalent with hash distribution if N is 1 while the type
++     * is equivalent with random distribution if N is 128. */
++    HASH_RANDOM_DISTRIBUTED("hash_random"),
++
+     /** There are multiple instances of the stream, and each instance contains
+      * records whose keys fall into a particular range. Instances are disjoint;
+      * a given record appears on exactly one stream. */
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelDistributions.java b/core/src/main/java/org/apache/calcite/rel/RelDistributions.java
+index c3aa8f694..c58f6d5c2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelDistributions.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelDistributions.java
+@@ -32,6 +32,8 @@ import java.util.Collection;
+ import java.util.List;
+ import java.util.Objects;
+ 
++import static java.util.Objects.requireNonNull;
++
+ /**
+  * Utilities concerning {@link org.apache.calcite.rel.RelDistribution}.
+  */
+@@ -40,24 +42,22 @@ public class RelDistributions {
+ 
+   /** The singleton singleton distribution. */
+   public static final RelDistribution SINGLETON =
+-      new RelDistributionImpl(RelDistribution.Type.SINGLETON, EMPTY);
++      new RelDistributionImpl(RelDistribution.Type.SINGLETON, EMPTY, null);
+ 
+   /** The singleton random distribution. */
+   public static final RelDistribution RANDOM_DISTRIBUTED =
+-      new RelDistributionImpl(RelDistribution.Type.RANDOM_DISTRIBUTED, EMPTY);
++      new RelDistributionImpl(RelDistribution.Type.RANDOM_DISTRIBUTED, EMPTY, null);
+ 
+   /** The singleton round-robin distribution. */
+   public static final RelDistribution ROUND_ROBIN_DISTRIBUTED =
+-      new RelDistributionImpl(RelDistribution.Type.ROUND_ROBIN_DISTRIBUTED,
+-          EMPTY);
++      new RelDistributionImpl(RelDistribution.Type.ROUND_ROBIN_DISTRIBUTED, EMPTY, null);
+ 
+   /** The singleton broadcast distribution. */
+   public static final RelDistribution BROADCAST_DISTRIBUTED =
+-      new RelDistributionImpl(RelDistribution.Type.BROADCAST_DISTRIBUTED,
+-          EMPTY);
++      new RelDistributionImpl(RelDistribution.Type.BROADCAST_DISTRIBUTED, EMPTY, null);
+ 
+   public static final RelDistribution ANY =
+-      new RelDistributionImpl(RelDistribution.Type.ANY, EMPTY);
++      new RelDistributionImpl(RelDistribution.Type.ANY, EMPTY, null);
+ 
+   private RelDistributions() {}
+ 
+@@ -67,6 +67,14 @@ public class RelDistributions {
+     return of(RelDistribution.Type.HASH_DISTRIBUTED, list);
+   }
+ 
++  /** Creates a hash random distribution. */
++  public static RelDistribution hashRandom(
++      Collection<? extends Number> numbers,
++      @Nullable Integer hashRandomNumber) {
++    ImmutableIntList list = normalizeKeys(numbers);
++    return of(RelDistribution.Type.HASH_RANDOM_DISTRIBUTED, list, hashRandomNumber);
++  }
++
+   /** Creates a range distribution. */
+   public static RelDistribution range(Collection<? extends Number> numbers) {
+     ImmutableIntList list = ImmutableIntList.copyOf(numbers);
+@@ -74,7 +82,14 @@ public class RelDistributions {
+   }
+ 
+   public static RelDistribution of(RelDistribution.Type type, ImmutableIntList keys) {
+-    RelDistribution distribution = new RelDistributionImpl(type, keys);
++    return of(type, keys, null);
++  }
++
++  public static RelDistribution of(
++      RelDistribution.Type type,
++      ImmutableIntList keys,
++      @Nullable Integer hashRandomNumber) {
++    RelDistribution distribution = new RelDistributionImpl(type, keys, hashRandomNumber);
+     return RelDistributionTraitDef.INSTANCE.canonize(distribution);
+   }
+ 
+@@ -95,31 +110,57 @@ public class RelDistributions {
+     private final Type type;
+     private final ImmutableIntList keys;
+ 
+-    private RelDistributionImpl(Type type, ImmutableIntList keys) {
+-      this.type = Objects.requireNonNull(type, "type");
++    private final @Nullable Integer hashRandomNumber;
++
++    private RelDistributionImpl(
++        Type type,
++        ImmutableIntList keys,
++        @Nullable Integer hashRandomNumber) {
++      this.type = requireNonNull(type, "type");
+       this.keys = ImmutableIntList.copyOf(keys);
++      this.hashRandomNumber = hashRandomNumber;
+       assert type != Type.HASH_DISTRIBUTED
+           || keys.size() < 2
+           || Ordering.natural().isOrdered(keys)
+           : "key columns of hash distribution must be in order";
++      assert type != Type.HASH_RANDOM_DISTRIBUTED
++          || keys.size() < 2
++          || Ordering.natural().isOrdered(keys)
++          : "key columns of hash-random distribution must be in order";
++      assert type != Type.HASH_RANDOM_DISTRIBUTED
++          || (hashRandomNumber != null && hashRandomNumber > 1)
++          : "hash random number of hash-random distribution must be greater than 1";
++      assert type == Type.HASH_RANDOM_DISTRIBUTED
++          || hashRandomNumber == null
++          : "hash random number of non hash-random distribution must be null";
+       assert type == Type.HASH_DISTRIBUTED
++          || type == Type.HASH_RANDOM_DISTRIBUTED
+           || type == Type.RANDOM_DISTRIBUTED
+           || keys.isEmpty();
+     }
+ 
+     @Override public int hashCode() {
+-      return Objects.hash(type, keys);
++      return Objects.hash(type, keys, hashRandomNumber);
+     }
+ 
+     @Override public boolean equals(@Nullable Object obj) {
+       return this == obj
+           || obj instanceof RelDistributionImpl
+           && type == ((RelDistributionImpl) obj).type
+-          && keys.equals(((RelDistributionImpl) obj).keys);
++          && keys.equals(((RelDistributionImpl) obj).keys)
++          && Objects.equals(hashRandomNumber, ((RelDistributionImpl) obj).hashRandomNumber);
+     }
+ 
+     @Override public String toString() {
+-      if (keys.isEmpty()) {
++      if (type == Type.HASH_RANDOM_DISTRIBUTED) {
++        final StringBuilder b = new StringBuilder(type.shortName);
++        b.append("(");
++        if (!keys.isEmpty()) {
++          b.append("keys = ").append(keys).append(", ");
++        }
++        b.append("number = ").append(hashRandomNumber).append(")");
++        return b.toString();
++      } else if (keys.isEmpty()) {
+         return type.shortName;
+       } else {
+         return type.shortName + keys;
+@@ -149,7 +190,7 @@ public class RelDistributions {
+       }
+       List<Integer> mappedKeys0 = Mappings.apply2((Mapping) mapping, keys);
+       ImmutableIntList mappedKeys = normalizeKeys(mappedKeys0);
+-      return of(type, mappedKeys);
++      return of(type, mappedKeys, hashRandomNumber);
+     }
+ 
+     @Override public boolean satisfies(RelTrait trait) {
+@@ -164,6 +205,9 @@ public class RelDistributions {
+             // The "leading edge" property of Range does not apply to Hash.
+             // Only Hash[x, y] satisfies Hash[x, y].
+             return keys.equals(distribution.keys);
++          case HASH_RANDOM_DISTRIBUTED:
++            return keys.equals(distribution.keys)
++                && Objects.equals(hashRandomNumber, distribution.hashRandomNumber);
+           case RANGE_DISTRIBUTED:
+             // Range[x, y] satisfies Range[x, y, z] but not Range[x]
+             return Util.startsWith(distribution.keys, keys);
+@@ -173,9 +217,10 @@ public class RelDistributions {
+         }
+       }
+       if (trait == RANDOM_DISTRIBUTED) {
+-        // RANDOM is satisfied by HASH, ROUND-ROBIN, RANDOM, RANGE;
++        // RANDOM is satisfied by HASH, HASH-RANDOM, ROUND-ROBIN, RANDOM, RANGE;
+         // we've already checked RANDOM
+         return type == Type.HASH_DISTRIBUTED
++            || type == Type.HASH_RANDOM_DISTRIBUTED
+             || type == Type.ROUND_ROBIN_DISTRIBUTED
+             || type == Type.RANGE_DISTRIBUTED;
+       }
+@@ -191,13 +236,26 @@ public class RelDistributions {
+ 
+     @Override public int compareTo(RelMultipleTrait o) {
+       final RelDistribution distribution = (RelDistribution) o;
+-      if (type == distribution.getType()
+-          && (type == Type.HASH_DISTRIBUTED
+-              || type == Type.RANGE_DISTRIBUTED)) {
+-        return ORDERING.compare(getKeys(), distribution.getKeys());
++      if (type == distribution.getType()) {
++        if (type == Type.HASH_DISTRIBUTED || type == Type.RANGE_DISTRIBUTED) {
++          return ORDERING.compare(getKeys(), distribution.getKeys());
++        } else if (type == Type.HASH_RANDOM_DISTRIBUTED) {
++          int c = ORDERING.compare(getKeys(), distribution.getKeys());
++          if (c != 0) {
++            return c;
++          } else {
++            final Integer number = requireNonNull(getHashRandomNumber());
++            final Integer otherNumber = requireNonNull(distribution.getHashRandomNumber());
++            return number.compareTo(otherNumber);
++          }
++        }
+       }
+ 
+       return type.compareTo(distribution.getType());
+     }
++
++    @Override public @Nullable Integer getHashRandomNumber() {
++      return hashRandomNumber;
++    }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+index 320c44f8c..5eb5e74e6 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+@@ -227,7 +227,8 @@ public class RelJson {
+     if (keys != null) {
+       list = ImmutableIntList.copyOf(keys);
+     }
+-    return RelDistributions.of(type, list);
++    Integer hashRandomNumber = (Integer) map.get("number");
++    return RelDistributions.of(type, list, hashRandomNumber);
+   }
+ 
+   private Object toJson(RelDistribution relDistribution) {
+@@ -236,6 +237,9 @@ public class RelJson {
+     if (!relDistribution.getKeys().isEmpty()) {
+       map.put("keys", relDistribution.getKeys());
+     }
++    if (relDistribution.getHashRandomNumber() != null) {
++      map.put("number", relDistribution.getHashRandomNumber());
++    }
+     return map;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ExchangeRemoveConstantKeysRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ExchangeRemoveConstantKeysRule.java
+index 56dfe157e..e620685fb 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ExchangeRemoveConstantKeysRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ExchangeRemoveConstantKeysRule.java
+@@ -104,7 +104,11 @@ public class ExchangeRemoveConstantKeysRule
+           .push(exchange.getInput())
+           .exchange(distributionKeys.isEmpty()
+               ? RelDistributions.SINGLETON
+-              : RelDistributions.hash(distributionKeys))
++              : exchange.getDistribution().getType() == RelDistribution.Type.HASH_DISTRIBUTED
++                  ? RelDistributions.hash(distributionKeys)
++                  : RelDistributions.hashRandom(
++                      distributionKeys,
++                      exchange.getDistribution().getHashRandomNumber()))
+           .build());
+       call.getPlanner().prune(exchange);
+     }
+@@ -134,7 +138,9 @@ public class ExchangeRemoveConstantKeysRule
+     List<Integer> distributionKeys = new ArrayList<>();
+     boolean distributionSimplified = false;
+     boolean hashDistribution = sortExchange.getDistribution().getType()
+-        == RelDistribution.Type.HASH_DISTRIBUTED;
++        == RelDistribution.Type.HASH_DISTRIBUTED
++        || sortExchange.getDistribution().getType()
++        == RelDistribution.Type.HASH_RANDOM_DISTRIBUTED;
+     if (hashDistribution) {
+       distributionKeys = simplifyDistributionKeys(
+           sortExchange.getDistribution(), constants);
+@@ -156,7 +162,11 @@ public class ExchangeRemoveConstantKeysRule
+       RelDistribution distribution = distributionSimplified
+           ? (distributionKeys.isEmpty()
+           ? RelDistributions.SINGLETON
+-          : RelDistributions.hash(distributionKeys))
++          : sortExchange.getDistribution().getType() == RelDistribution.Type.HASH_DISTRIBUTED
++              ? RelDistributions.hash(distributionKeys)
++              : RelDistributions.hashRandom(
++                  distributionKeys,
++                  sortExchange.getDistribution().getHashRandomNumber()))
+           : sortExchange.getDistribution();
+       RelCollation collation = collationSimplified
+           ? RelCollations.of(fieldCollations)
+@@ -177,7 +187,9 @@ public class ExchangeRemoveConstantKeysRule
+         .of(ExchangeRemoveConstantKeysRule::matchExchange)
+         .withOperandFor(LogicalExchange.class,
+             exchange -> exchange.getDistribution().getType()
+-                == RelDistribution.Type.HASH_DISTRIBUTED);
++                == RelDistribution.Type.HASH_DISTRIBUTED
++                || exchange.getDistribution().getType()
++                == RelDistribution.Type.HASH_RANDOM_DISTRIBUTED);
+ 
+     Config SORT = ImmutableExchangeRemoveConstantKeysRule.Config
+         .of(ExchangeRemoveConstantKeysRule::matchSortExchange)
+@@ -186,6 +198,8 @@ public class ExchangeRemoveConstantKeysRule
+         .withOperandFor(LogicalSortExchange.class,
+             sortExchange -> sortExchange.getDistribution().getType()
+                 == RelDistribution.Type.HASH_DISTRIBUTED
++                || sortExchange.getDistribution().getType()
++                == RelDistribution.Type.HASH_RANDOM_DISTRIBUTED
+                 || !sortExchange.getCollation().getFieldCollations()
+                 .isEmpty());
+ 
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+index 103ef5525..d6e121838 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+@@ -397,6 +397,38 @@ class RelWriterTest {
+       + "  ]\n"
+       + "}";
+ 
++  public static final String XX3_HASH_RANDOM = "{\n"
++      + "  \"rels\": [\n"
++      + "    {\n"
++      + "      \"id\": \"0\",\n"
++      + "      \"relOp\": \"LogicalTableScan\",\n"
++      + "      \"table\": [\n"
++      + "        \"scott\",\n"
++      + "        \"EMP\"\n"
++      + "      ],\n"
++      + "      \"inputs\": []\n"
++      + "    },\n"
++      + "    {\n"
++      + "      \"id\": \"1\",\n"
++      + "      \"relOp\": \"LogicalSortExchange\",\n"
++      + "      \"distribution\": {\n"
++      + "        \"type\": \"HASH_RANDOM_DISTRIBUTED\",\n"
++      + "        \"keys\": [\n"
++      + "          0\n"
++      + "        ],\n"
++      + "        \"number\": 8\n"
++      + "      },\n"
++      + "      \"collation\": [\n"
++      + "        {\n"
++      + "          \"field\": 0,\n"
++      + "          \"direction\": \"ASCENDING\",\n"
++      + "          \"nulls\": \"LAST\"\n"
++      + "        }\n"
++      + "      ]\n"
++      + "    }\n"
++      + "  ]\n"
++      + "}";
++
+   public static final String HASH_DIST_WITHOUT_KEYS = "{\n"
+       + "  \"rels\": [\n"
+       + "    {\n"
+@@ -425,6 +457,35 @@ class RelWriterTest {
+       + "  ]\n"
+       + "}";
+ 
++  public static final String HASH_RANDOM_DIST_WITHOUT_KEYS = "{\n"
++      + "  \"rels\": [\n"
++      + "    {\n"
++      + "      \"id\": \"0\",\n"
++      + "      \"relOp\": \"LogicalTableScan\",\n"
++      + "      \"table\": [\n"
++      + "        \"scott\",\n"
++      + "        \"EMP\"\n"
++      + "      ],\n"
++      + "      \"inputs\": []\n"
++      + "    },\n"
++      + "    {\n"
++      + "      \"id\": \"1\",\n"
++      + "      \"relOp\": \"LogicalSortExchange\",\n"
++      + "      \"distribution\": {\n"
++      + "        \"type\": \"HASH_RANDOM_DISTRIBUTED\",\n"
++      + "        \"number\": 8\n"
++      + "      },\n"
++      + "      \"collation\": [\n"
++      + "        {\n"
++      + "          \"field\": 0,\n"
++      + "          \"direction\": \"ASCENDING\",\n"
++      + "          \"nulls\": \"LAST\"\n"
++      + "        }\n"
++      + "      ]\n"
++      + "    }\n"
++      + "  ]\n"
++      + "}";
++
+   static Stream<SqlExplainFormat> explainFormats() {
+     return Stream.of(SqlExplainFormat.TEXT, SqlExplainFormat.DOT);
+   }
+@@ -622,6 +683,43 @@ class RelWriterTest {
+     assertThat(plan, isLinux(expected));
+   }
+ 
++  @Test public void testHashRandomExchange() {
++    final FrameworkConfig config = RelBuilderTest.config().build();
++    final RelBuilder builder = RelBuilder.create(config);
++    final RelNode rel = builder
++        .scan("EMP")
++        .exchange(RelDistributions.hashRandom(ImmutableList.of(0, 1), 8))
++        .build();
++    final String relJson = RelOptUtil.dumpPlan("", rel,
++        SqlExplainFormat.JSON, SqlExplainLevel.EXPPLAN_ATTRIBUTES);
++    String s = deserializeAndDumpToTextFormat(getSchema(rel), relJson);
++    final String expected = ""
++        + "LogicalExchange(distribution=[hash_random(keys = [0, 1], number = 8)])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(s, isLinux(expected));
++  }
++
++  @Test public void testHashRandomExchangeWithDistributionTraitDef() {
++    final FrameworkConfig config = RelBuilderTest.config().build();
++    final RelBuilder builder = RelBuilder.create(config);
++    final RelNode rel = builder
++        .scan("EMP")
++        .exchange(RelDistributions.hashRandom(ImmutableList.of(0, 1), 8))
++        .build();
++    final String relJson = RelOptUtil.dumpPlan("", rel,
++        SqlExplainFormat.JSON, SqlExplainLevel.EXPPLAN_ATTRIBUTES);
++
++    VolcanoPlanner planner = new VolcanoPlanner();
++    planner.addRelTraitDef(RelDistributionTraitDef.INSTANCE);
++    RelOptCluster cluster = RelOptCluster.create(planner, builder.getRexBuilder());
++
++    String plan = deserializeAndDump(cluster, getSchema(rel), relJson, SqlExplainFormat.TEXT);
++    final String expected = ""
++        + "LogicalExchange(distribution=[hash_random(keys = [0, 1], number = 8)])\n"
++        + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(plan, isLinux(expected));
++  }
++
+   /**
+    * Unit test for {@link org.apache.calcite.rel.externalize.RelJsonReader}.
+    */
+@@ -1197,6 +1295,34 @@ class RelWriterTest {
+     assertThat(s, isLinux(expected));
+   }
+ 
++  @Test void testHashRandomDistributionWithoutKeys() {
++    final RelNode root = createSortPlan(RelDistributions.hashRandom(Collections.emptyList(), 8));
++    final RelJsonWriter writer = new RelJsonWriter();
++    root.explain(writer);
++    final String json = writer.asString();
++    assertThat(json, is(HASH_RANDOM_DIST_WITHOUT_KEYS));
++
++    final String s = deserializeAndDumpToTextFormat(getSchema(root), json);
++    final String expected =
++        "LogicalSortExchange(distribution=[hash_random(number = 8)], collation=[[0]])\n"
++            + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(s, isLinux(expected));
++  }
++
++  @Test void testWriteSortExchangeWithHashRandomDistribution() {
++    final RelNode root = createSortPlan(RelDistributions.hashRandom(Lists.newArrayList(0), 8));
++    final RelJsonWriter writer = new RelJsonWriter();
++    root.explain(writer);
++    final String json = writer.asString();
++    assertThat(json, is(XX3_HASH_RANDOM));
++
++    final String s = deserializeAndDumpToTextFormat(getSchema(root), json);
++    final String expected =
++        "LogicalSortExchange(distribution=[hash_random(keys = [0], number = 8)], collation=[[0]])\n"
++            + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(s, isLinux(expected));
++  }
++
+   @Test void testWriteSortExchangeWithRandomDistribution() {
+     final RelNode root = createSortPlan(RelDistributions.RANDOM_DISTRIBUTED);
+     final RelJsonWriter writer = new RelJsonWriter();
+diff --git a/core/src/test/java/org/apache/calcite/rel/RelDistributionTest.java b/core/src/test/java/org/apache/calcite/rel/RelDistributionTest.java
+index 264fd4348..8ad4f7cc7 100644
+--- a/core/src/test/java/org/apache/calcite/rel/RelDistributionTest.java
++++ b/core/src/test/java/org/apache/calcite/rel/RelDistributionTest.java
+@@ -54,6 +54,24 @@ class RelDistributionTest {
+     assertThat(distribution2.compareTo(distribution2), is(0));
+   }
+ 
++  @Test void testHashRandomDistributionSatisfy() {
++    RelDistribution distribution1 = RelDistributions.hashRandom(ImmutableList.of(0), 8);
++    RelDistribution distribution2 = RelDistributions.hashRandom(ImmutableList.of(1), 8);
++    RelDistribution distribution3 = RelDistributions.hashRandom(ImmutableList.of(0), 16);
++
++    assertThat(distribution1.satisfies(distribution2), is(false));
++    assertThat(distribution2.satisfies(distribution1), is(false));
++
++    assertThat(distribution1.satisfies(distribution3), is(false));
++    assertThat(distribution3.satisfies(distribution1), is(false));
++
++    assertThat(distribution1.compareTo(distribution2), is(-1));
++    assertThat(distribution2.compareTo(distribution1), is(1));
++    assertThat(distribution3.compareTo(distribution1), is(1));
++    //noinspection EqualsWithItself
++    assertThat(distribution2.compareTo(distribution2), is(0));
++  }
++
+   @Test void testRelDistributionMapping() {
+     final int n = 10; // Mapping source count.
+ 
+@@ -85,6 +103,16 @@ class RelDistributionTest {
+     assertThat(hash9.apply(mapping(n, 1)), is(ANY));
+     assertThat(hash9.apply(mapping(n, 2)), is(ANY));
+     assertThat(hash9.apply(mapping(n, n - 1)), is(hash(0)));
++
++    // hash_random[0,1]
++    RelDistribution hashRandom01 = RelDistributions.hashRandom(ImmutableIntList.of(0, 1), 8);
++    assertThat(hashRandom01.apply(mapping(n, 0)), is(ANY));
++    assertThat(hashRandom01.apply(mapping(n, 1)), is(ANY));
++    assertThat(hashRandom01.apply(mapping(n, 0, 1)), is(hashRandom01));
++    assertThat(hashRandom01.apply(mapping(n, 1, 2)), is(ANY));
++    assertThat(hashRandom01.apply(mapping(n, 1, 0)), is(hashRandom01));
++    assertThat(hashRandom01.apply(mapping(n, 2, 1, 0)),
++        is(RelDistributions.hashRandom(ImmutableIntList.of(2, 1), 8)));
+   }
+ 
+   private static Mapping mapping(int sourceCount, int... sources) {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index 9f08de97b..4a3d611c2 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -4144,6 +4144,17 @@ public class RelBuilderTest {
+     assertThat(root, hasTree(expected));
+   }
+ 
++  @Test void testExchangeWithHashRandom() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RelNode root = builder.scan("EMP")
++        .exchange(RelDistributions.hashRandom(Lists.newArrayList(0), 8))
++        .build();
++    final String expected =
++        "LogicalExchange(distribution=[hash_random(keys = [0], number = 8)])\n"
++            + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(root, hasTree(expected));
++  }
++
+   @Test void testSortExchange() {
+     final RelBuilder builder = RelBuilder.create(config().build());
+     final RelNode root =
+@@ -4157,6 +4168,19 @@ public class RelBuilderTest {
+     assertThat(root, hasTree(expected));
+   }
+ 
++  @Test void testSortExchangeWithHashRandom() {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final RelNode root =
++        builder.scan("EMP")
++            .sortExchange(RelDistributions.hashRandom(Lists.newArrayList(0), 8),
++                RelCollations.of(0))
++            .build();
++    final String expected =
++        "LogicalSortExchange(distribution=[hash_random(keys = [0], number = 8)], collation=[[0]])\n"
++            + "  LogicalTableScan(table=[[scott, EMP]])\n";
++    assertThat(root, hasTree(expected));
++  }
++
+   @Test void testCorrelate() {
+     final RelBuilder builder = RelBuilder.create(config().build());
+     final Holder<@Nullable RexCorrelVariable> v = Holder.empty();
+diff --git a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+index 864cb95c1..48c58888c 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelOptRulesTest.java
+@@ -6308,6 +6308,30 @@ class RelOptRulesTest extends RelOptTestBase {
+         .check();
+   }
+ 
++  @Test void testHashRandomExchangeRemoveConstantKeysRule() {
++    final Function<RelBuilder, RelNode> relFn = b -> b
++        .scan("EMP")
++        .filter(
++            b.call(
++                SqlStdOperatorTable.EQUALS,
++                b.field("EMPNO"),
++                b.literal(10)))
++        .exchange(RelDistributions.hash(ImmutableList.of(0)))
++        .project(
++            b.field(0),
++            b.field(1))
++        .sortExchange(
++            RelDistributions.hashRandom(ImmutableList.of(0, 1), 8),
++            RelCollations.of(new RelFieldCollation(0), new RelFieldCollation(1)))
++        .build();
++
++    relFn(relFn)
++        .withRule(
++            CoreRules.EXCHANGE_REMOVE_CONSTANT_KEYS,
++            CoreRules.SORT_EXCHANGE_REMOVE_CONSTANT_KEYS)
++        .check();
++  }
++
+   @Test void testReduceAverageWithNoReduceSum() {
+     final RelOptRule rule = AggregateReduceFunctionsRule.Config.DEFAULT
+         .withOperandFor(LogicalAggregate.class)
+diff --git a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+index b81a3be9d..031d625c6 100644
+--- a/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/RelOptRulesTest.xml
+@@ -1034,7 +1034,7 @@ LogicalProject(MGR=[$0], SUM_SAL=[$2])
+   <TestCase name="testAggregateUnionTransposeWithAllInputsUnique">
+     <Resource name="sql">
+       <![CDATA[select deptno, SUM(t) from (
+-select deptno, 1 as t from sales.emp e1
++select distinct deptno, 1 as t from sales.emp e1
+ union all
+ select distinct deptno, 2 as t from sales.emp e2)
+ group by deptno]]>
+@@ -4024,6 +4024,26 @@ LogicalProject(EXPR$0=[1])
+       LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+       LogicalFilter(condition=[>($5, 100)])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++    </Resource>
++  </TestCase>
++  <TestCase name="testHashRandomExchangeRemoveConstantKeysRule">
++    <Resource name="planBefore">
++      <![CDATA[
++LogicalSortExchange(distribution=[hash_random(keys = [0, 1], number = 8)], collation=[[0, 1]])
++  LogicalProject(EMPNO=[$0], ENAME=[$1])
++    LogicalExchange(distribution=[hash[0]])
++      LogicalFilter(condition=[=($0, 10)])
++        LogicalTableScan(table=[[scott, EMP]])
++]]>
++    </Resource>
++    <Resource name="planAfter">
++      <![CDATA[
++LogicalSortExchange(distribution=[hash_random(keys = [1], number = 8)], collation=[[1]])
++  LogicalProject(EMPNO=[$0], ENAME=[$1])
++    LogicalExchange(distribution=[single])
++      LogicalFilter(condition=[=($0, 10)])
++        LogicalTableScan(table=[[scott, EMP]])
+ ]]>
+     </Resource>
+   </TestCase>

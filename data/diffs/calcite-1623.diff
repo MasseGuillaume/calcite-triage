@@ -1,0 +1,432 @@
+diff --git a/core/src/main/java/org/apache/calcite/model/ModelHandler.java b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+index afd11f46e..5442b1b12 100644
+--- a/core/src/main/java/org/apache/calcite/model/ModelHandler.java
++++ b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+@@ -456,7 +456,7 @@ public class ModelHandler {
+           .add(jsonView.name).build();
+       schema.add(jsonView.name,
+           ViewTable.viewMacro(schema, jsonView.getSql(), path, viewPath,
+-              jsonView.modifiable));
++              jsonView.modifiable, connection.getProperties()));
+     } catch (Exception e) {
+       throw new RuntimeException("Error instantiating " + jsonView, e);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 898f95548..935ae1c92 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -190,7 +190,8 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+             context.getDefaultSchemaPath(),
+             typeFactory,
+             context.config());
+-    SqlParser parser = createParser(sql);
++    SqlParser parser = createParser(
++        sql, setUpParserConfig(createParserConfig(), context.config()));
+     SqlNode sqlNode;
+     try {
+       sqlNode = parser.parseStmt();
+@@ -207,6 +208,17 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+         validator.getValidatedNodeType(sqlNode1));
+   }
+ 
++  private static SqlParser.ConfigBuilder setUpParserConfig(
++      SqlParser.ConfigBuilder parserConfig, CalciteConnectionConfig connConfig) {
++    parserConfig
++        .setQuotedCasing(connConfig.quotedCasing())
++        .setUnquotedCasing(connConfig.unquotedCasing())
++        .setQuoting(connConfig.quoting())
++        .setConformance(connConfig.conformance())
++        .setCaseSensitive(connConfig.caseSensitive());
++    return parserConfig;
++  }
++
+   private ParseResult convert_(Context context, String sql, boolean analyze,
+       boolean fail, CalciteCatalogReader catalogReader, SqlValidator validator,
+       SqlNode sqlNode1) {
+@@ -596,12 +608,8 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+     final Meta.StatementType statementType;
+     if (query.sql != null) {
+       final CalciteConnectionConfig config = context.config();
+-      final SqlParser.ConfigBuilder parserConfig = createParserConfig()
+-          .setQuotedCasing(config.quotedCasing())
+-          .setUnquotedCasing(config.unquotedCasing())
+-          .setQuoting(config.quoting())
+-          .setConformance(config.conformance())
+-          .setCaseSensitive(config.caseSensitive());
++      final SqlParser.ConfigBuilder parserConfig =
++          setUpParserConfig(createParserConfig(), config);
+       final SqlParserImplFactory parserFactory =
+           config.parserFactory(SqlParserImplFactory.class, null);
+       if (parserFactory != null) {
+@@ -1041,7 +1049,8 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+         List<String> schemaPath, List<String> viewPath) {
+       expansionDepth++;
+ 
+-      SqlParser parser = prepare.createParser(queryString);
++      SqlParser parser = prepare.createParser(queryString,
++          setUpParserConfig(prepare.createParserConfig(), context.config()));
+       SqlNode sqlNode;
+       try {
+         sqlNode = parser.parseQuery();
+diff --git a/core/src/main/java/org/apache/calcite/schema/Schemas.java b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+index 17ee95cb8..17b0546a6 100644
+--- a/core/src/main/java/org/apache/calcite/schema/Schemas.java
++++ b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+@@ -55,6 +55,7 @@ import java.util.Iterator;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.Properties;
+ 
+ import static org.apache.calcite.jdbc.CalciteSchema.LatticeEntry;
+ 
+@@ -299,12 +300,14 @@ public final class Schemas {
+   public static CalcitePrepare.AnalyzeViewResult analyzeView(
+       final CalciteConnection connection, final CalciteSchema schema,
+       final List<String> schemaPath, final String viewSql,
+-      List<String> viewPath, boolean fail) {
++      List<String> viewPath, boolean fail, Properties parseProperties) {
+     final CalcitePrepare prepare = CalcitePrepare.DEFAULT_FACTORY.apply();
+-    final ImmutableMap<CalciteConnectionProperty, String> propValues =
+-        ImmutableMap.of();
++    CalciteConnectionConfig connConfig =
++        new CalciteConnectionConfigImpl(parseProperties);
+     final CalcitePrepare.Context context =
+-        makeContext(connection, schema, schemaPath, viewPath, propValues);
++        makeContext(connConfig, connection.getTypeFactory(),
++            createDataContext(connection, schema.root().plus()),
++            schema, schemaPath, viewPath);
+     CalcitePrepare.Dummy.push(context);
+     try {
+       return prepare.analyzeView(context, viewSql, fail);
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java b/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
+index 0c21e649d..2c0fc77f8 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
+@@ -37,6 +37,7 @@ import com.google.common.collect.ImmutableList;
+ 
+ import java.lang.reflect.Type;
+ import java.util.List;
++import java.util.Properties;
+ 
+ /**
+  * Table whose contents are defined using an SQL statement.
+@@ -85,6 +86,21 @@ public class ViewTable
+         viewPath, modifiable);
+   }
+ 
++  /** Table macro that returns a view.
++   *
++   * @param schema Schema the view will belong to
++   * @param viewSql SQL query
++   * @param schemaPath Path of schema
++   * @param modifiable Whether view is modifiable, or null to deduce it
++   * @param parseProperties Properties used to parse {@code viewSql}
++   */
++  public static ViewTableMacro viewMacro(
++      SchemaPlus schema, String viewSql, List<String> schemaPath,
++      List<String> viewPath, Boolean modifiable, Properties parseProperties) {
++    return new ViewTableMacro(CalciteSchema.from(schema), viewSql, schemaPath,
++        viewPath, modifiable, parseProperties);
++  }
++
+   /** Returns the view's SQL definition. */
+   public String getViewSql() {
+     return viewSql;
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java b/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
+index 5ded4c327..c31fc7d7e 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
+@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableList;
+ import java.lang.reflect.Type;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.Properties;
+ 
+ /** Table function that implements a view. It returns the operator
+  * tree of the view's SQL query. */
+@@ -42,6 +43,7 @@ public class ViewTableMacro implements TableMacro {
+    * context for validating {@code viewSql}. */
+   protected final List<String> schemaPath;
+   protected final List<String> viewPath;
++  protected final Properties parseProperties;
+ 
+   /**
+    * Creates a ViewTableMacro.
+@@ -55,12 +57,32 @@ public class ViewTableMacro implements TableMacro {
+    */
+   public ViewTableMacro(CalciteSchema schema, String viewSql,
+       List<String> schemaPath, List<String> viewPath, Boolean modifiable) {
++    this(schema, viewSql, schemaPath, viewPath, modifiable, new Properties());
++  }
++
++  /**
++   * Creates a ViewTableMacro.
++   *
++   * @param schema     Root schema
++   * @param viewSql    SQL defining the view
++   * @param schemaPath Schema path relative to the root schema
++   * @param viewPath   View path relative to the schema path
++   * @param modifiable Request that a view is modifiable (dependent on analysis
++   *                   of {@code viewSql})
++   * @param modifiable Request that a view is modifiable (dependent on analysis
++   *                   of {@code viewSql})
++   * @param parseProperties Properties used to parse the {@code viewSql}
++   */
++  public ViewTableMacro(
++      CalciteSchema schema, String viewSql, List<String> schemaPath,
++      List<String> viewPath, Boolean modifiable, Properties parseProperties) {
+     this.viewSql = viewSql;
+     this.schema = schema;
+     this.viewPath = viewPath == null ? null : ImmutableList.copyOf(viewPath);
+     this.modifiable = modifiable;
+     this.schemaPath =
+         schemaPath == null ? null : ImmutableList.copyOf(schemaPath);
++    this.parseProperties = parseProperties;
+   }
+ 
+   public List<FunctionParameter> getParameters() {
+@@ -72,7 +94,7 @@ public class ViewTableMacro implements TableMacro {
+         MaterializedViewTable.MATERIALIZATION_CONNECTION;
+     CalcitePrepare.AnalyzeViewResult parsed =
+         Schemas.analyzeView(connection, schema, schemaPath, viewSql, viewPath,
+-            modifiable != null && modifiable);
++            modifiable != null && modifiable, parseProperties);
+     final List<String> schemaPath1 =
+         schemaPath != null ? schemaPath : schema.path(null);
+     if ((modifiable == null || modifiable)
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 0be5e661f..e7e496761 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -5607,6 +5607,19 @@ public class JdbcTest {
+             + "whose definition is cyclic");
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-3549">[CALCITE-3549]
++   * Lex config for view expanding is not supported</a>. */
++  @Test public void testLexConfigForView() {
++    modelWithView("select * from EMPLOYEES where deptno = 10", null)
++        .with(Lex.JAVA)
++        .query("select * from adhoc.V order by name desc")
++        .returns(""
++            + "empid=110; deptno=10; name=Theodore; salary=11500.0; commission=250\n"
++            + "empid=150; deptno=10; name=Sebastian; salary=7000.0; commission=null\n"
++            + "empid=100; deptno=10; name=Bill; salary=10000.0; commission=1000\n");
++  }
++
+   /** Tests saving query results into temporary tables, per
+    * {@link org.apache.calcite.avatica.Handler.ResultSink}. */
+   @Test public void testAutomaticTemporaryTable() throws Exception {
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/AggregationTest.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/AggregationTest.java
+index f906482e2..c181e3e86 100644
+--- a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/AggregationTest.java
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/AggregationTest.java
+@@ -41,6 +41,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
++import java.util.Properties;
+ 
+ /**
+  * Testing Elasticsearch aggregation transformations.
+@@ -93,17 +94,20 @@ public class AggregationTest {
+ 
+         // add calcite view programmatically
+         final String viewSql = String.format(Locale.ROOT,
+-            "select _MAP['cat1'] AS \"cat1\", "
+-                + " _MAP['cat2']  AS \"cat2\", "
+-                +  " _MAP['cat3'] AS \"cat3\", "
+-                +  " _MAP['cat4'] AS \"cat4\", "
+-                +  " _MAP['cat5'] AS \"cat5\", "
+-                +  " _MAP['val1'] AS \"val1\", "
+-                +  " _MAP['val2'] AS \"val2\" "
+-                +  " from \"elastic\".\"%s\"", NAME);
+-
++            "select _MAP['cat1'] AS cat1, "
++                + " _MAP['cat2']  AS cat2, "
++                +  " _MAP['cat3'] AS cat3, "
++                +  " _MAP['cat4'] AS cat4, "
++                +  " _MAP['cat5'] AS cat5, "
++                +  " _MAP['val1'] AS val1, "
++                +  " _MAP['val2'] AS val2 "
++                +  " from elastic.%s", NAME);
++
++        Properties parseProperties = new Properties();
++        parseProperties.setProperty("lex", "JAVA");
+         ViewTableMacro macro = ViewTable.viewMacro(root, viewSql,
+-            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"), false);
++            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"),
++            false, parseProperties);
+         root.add("view", macro);
+         return connection;
+       }
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
+index 229a625db..88f999228 100644
+--- a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/ElasticSearchAdapterTest.java
+@@ -47,6 +47,7 @@ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.Properties;
+ import java.util.function.Consumer;
+ 
+ /**
+@@ -104,16 +105,19 @@ public class ElasticSearchAdapterTest {
+         root.add("elastic", new ElasticsearchSchema(NODE.restClient(), NODE.mapper(), ZIPS));
+ 
+         // add calcite view programmatically
+-        final String viewSql = "select cast(_MAP['city'] AS varchar(20)) AS \"city\", "
+-            + " cast(_MAP['loc'][0] AS float) AS \"longitude\",\n"
+-            + " cast(_MAP['loc'][1] AS float) AS \"latitude\",\n"
+-            + " cast(_MAP['pop'] AS integer) AS \"pop\", "
+-            +  " cast(_MAP['state'] AS varchar(2)) AS \"state\", "
+-            +  " cast(_MAP['id'] AS varchar(5)) AS \"id\" "
+-            +  "from \"elastic\".\"zips\"";
+-
++        final String viewSql = "select cast(_MAP['city'] AS varchar(20)) AS city, "
++            + " cast(_MAP['loc'][0] AS float) AS longitude,\n"
++            + " cast(_MAP['loc'][1] AS float) AS latitude,\n"
++            + " cast(_MAP['pop'] AS integer) AS pop, "
++            +  " cast(_MAP['state'] AS varchar(2)) AS state, "
++            +  " cast(_MAP['id'] AS varchar(5)) AS id "
++            +  "from elastic.zips";
++
++        Properties parseProperties = new Properties();
++        parseProperties.setProperty("lex", "JAVA");
+         ViewTableMacro macro = ViewTable.viewMacro(root, viewSql,
+-            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"), false);
++            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"),
++            false, parseProperties);
+         root.add("zips", macro);
+ 
+         return connection;
+diff --git a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/MatchTest.java b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/MatchTest.java
+index 6bbfb3aa5..e464a21eb 100644
+--- a/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/MatchTest.java
++++ b/elasticsearch/src/test/java/org/apache/calcite/adapter/elasticsearch/MatchTest.java
+@@ -59,6 +59,7 @@ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Properties;
+ 
+ import static org.apache.calcite.test.Matchers.hasTree;
+ 
+@@ -118,16 +119,19 @@ public class MatchTest {
+         root.add("elastic", new ElasticsearchSchema(NODE.restClient(), NODE.mapper(), ZIPS));
+ 
+         // add calcite view programmatically
+-        final String viewSql = "select cast(_MAP['city'] AS varchar(20)) AS \"city\", "
+-            + " cast(_MAP['loc'][0] AS float) AS \"longitude\",\n"
+-            + " cast(_MAP['loc'][1] AS float) AS \"latitude\",\n"
+-            + " cast(_MAP['pop'] AS integer) AS \"pop\", "
+-            +  " cast(_MAP['state'] AS varchar(2)) AS \"state\", "
+-            +  " cast(_MAP['id'] AS varchar(5)) AS \"id\" "
+-            +  "from \"elastic\".\"zips\"";
+-
++        final String viewSql = "select cast(_MAP['city'] AS varchar(20)) AS city, "
++            + " cast(_MAP['loc'][0] AS float) AS longitude,\n"
++            + " cast(_MAP['loc'][1] AS float) AS latitude,\n"
++            + " cast(_MAP['pop'] AS integer) AS pop, "
++            +  " cast(_MAP['state'] AS varchar(2)) AS state, "
++            +  " cast(_MAP['id'] AS varchar(5)) AS id "
++            +  "from elastic.zips";
++
++        Properties parseProperties = new Properties();
++        parseProperties.setProperty("lex", "JAVA");
+         ViewTableMacro macro = ViewTable.viewMacro(root, viewSql,
+-            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"), false);
++            Collections.singletonList("elastic"), Arrays.asList("elastic", "view"),
++            false, parseProperties);
+         root.add("zips", macro);
+ 
+         return connection;
+diff --git a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+index c9730190e..7821c4327 100644
+--- a/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
++++ b/geode/src/test/java/org/apache/calcite/adapter/geode/rel/GeodeZipsTest.java
+@@ -40,6 +40,7 @@ import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.LinkedHashSet;
+ import java.util.Locale;
++import java.util.Properties;
+ import java.util.Set;
+ import java.util.stream.Collectors;
+ 
+@@ -64,13 +65,15 @@ public class GeodeZipsTest extends AbstractGeodeTest {
+         root.add("geode", new GeodeSchema(POLICY.cache(), Collections.singleton("zips")));
+ 
+         // add calcite view programmatically
+-        final String viewSql =  "select \"_id\" AS \"id\", \"city\", \"loc\", "
+-            + "cast(\"pop\" AS integer) AS \"pop\", cast(\"state\" AS varchar(2)) AS \"state\" "
+-            + "from \"geode\".\"zips\"";
+-
++        final String viewSql =  "select _id AS id, city, loc, "
++            + "cast(pop AS integer) AS pop, cast(state AS varchar(2)) AS state "
++            + "from geode.zips";
+ 
++        Properties parseProperties = new Properties();
++        parseProperties.setProperty("lex", "JAVA");
+         ViewTableMacro macro = ViewTable.viewMacro(root, viewSql,
+-            Collections.singletonList("geode"), Arrays.asList("geode", "view"), false);
++            Collections.singletonList("geode"), Arrays.asList("geode", "view"),
++            false, parseProperties);
+         root.add("view", macro);
+ 
+         return connection;
+diff --git a/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java b/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
+index 2dd28afa7..d70f5d1f6 100644
+--- a/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
++++ b/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
+@@ -71,14 +71,14 @@ public class SqlShell {
+         .append("     {\n")
+         .append("       \"name\": \"os\",\n")
+         .append("       \"tables\": [ {\n");
+-    addView(b, "du", "select *, \"size_k\" * 1024 as \"size_b\"\n"
+-            + "from table(\"du\"(true))");
+-    addView(b, "files", "select * from table(\"files\"('.'))");
+-    addView(b, "git_commits", "select * from table(\"git_commits\"(true))");
+-    addView(b, "jps", "select * from table(\"jps\"(true))");
+-    addView(b, "ps", "select * from table(\"ps\"(true))");
+-    addView(b, "stdin", "select * from table(\"stdin\"(true))");
+-    addView(b, "vmstat", "select * from table(\"vmstat\"(true))");
++    addView(b, "du", "select *, size_k * 1024 as size_b \n"
++            + "from table(du(true))");
++    addView(b, "files", "select * from table(files('.'))");
++    addView(b, "git_commits", "select * from table(git_commits(true))");
++    addView(b, "jps", "select * from table(jps(true))");
++    addView(b, "ps", "select * from table(ps(true))");
++    addView(b, "stdin", "select * from table(stdin(true))");
++    addView(b, "vmstat", "select * from table(vmstat(true))");
+     b.append("       } ],\n")
+         .append("       functions: [ {\n");
+     addFunction(b, "du", DuTableFunction.class);
+diff --git a/plus/src/test/resources/sql/cross-join-lateral.iq b/plus/src/test/resources/sql/cross-join-lateral.iq
+index 98928e547..877607945 100644
+--- a/plus/src/test/resources/sql/cross-join-lateral.iq
++++ b/plus/src/test/resources/sql/cross-join-lateral.iq
+@@ -39,7 +39,7 @@ CROSS JOIN LATERAL TABLE(AUX.CODES(SC.email)) TF limit 6;
+ # Checks whether CROSS JOIN LATERAL WORK WITH VIEW EXPANSION
+ SELECT * FROM EXAMPLES.CODED_EMAILS;
+ +-----------------------+----------+------------------------------+
+-| EMAIL                 | TYPE     | CODEVALUE                    |
++| email                 | TYPE     | CODEVALUE                    |
+ +-----------------------+----------+------------------------------+
+ | ftremblay@gmail.com   | BASE64   | ZnRyZW1ibGF5QGdtYWlsLmNvbQ== |
+ | ftremblay@gmail.com   | HASHCODE | 1248316799                   |
+diff --git a/plus/src/test/resources/sql/functions.iq b/plus/src/test/resources/sql/functions.iq
+index 9d4376275..50f361442 100644
+--- a/plus/src/test/resources/sql/functions.iq
++++ b/plus/src/test/resources/sql/functions.iq
+@@ -32,7 +32,7 @@ SELECT email, ASCONCATOFPARAMS(firstname, lastname) AS joined FROM SIMPLE_CUSTOM
+ # Checks whether CHOOSENCUSTOMFUNCTION function is properly computed and not passed to subschema, like jdbc
+ SELECT * FROM SIMPLE_CUSTOMER WHERE email = CHOSENCUSTOMEREMAIL();
+ +-----------+----------+---------------------+
+-| FIRSTNAME | LASTNAME | EMAIL               |
++| firstname | lastname | email               |
+ +-----------+----------+---------------------+
+ | François  | Tremblay | ftremblay@gmail.com |
+ +-----------+----------+---------------------+

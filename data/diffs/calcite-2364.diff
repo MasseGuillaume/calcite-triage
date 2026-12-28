@@ -1,0 +1,467 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index d0beac9de..c08a5f9fa 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -1187,7 +1187,7 @@ public class SqlToRelConverter {
+       //
+       // In such case, when converting SqlUpdate#condition, bb.root is null
+       // and it makes no sense to do the sub-query substitution.
+-      if (bb.root == null) {
++      if (bb.root == null && bb.inputs == null) {
+         return;
+       }
+       final RelDataType targetRowType =
+@@ -3055,12 +3055,15 @@ public class SqlToRelConverter {
+ 
+     bb.setRoot(ImmutableList.of(leftRel, rightRel));
+     replaceSubQueries(bb, condition, RelOptUtil.Logic.UNKNOWN_AS_FALSE);
+-    final RelNode newRightRel = bb.root == null || bb.registered.size() == 0
+-        ? rightRel
+-        : bb.reRegister(rightRel);
+-    bb.setRoot(ImmutableList.of(leftRel, newRightRel));
++    final Pair<List<RexNode>, RelNode> newRightRel = bb.registered.isEmpty()
++        ? Pair.of(ImmutableList.of(), rightRel)
++        : bb.reRegister(join, leftRel, rightRel);
++    bb.setRoot(ImmutableList.of(leftRel, newRightRel.right));
+     RexNode conditionExp =  bb.convertExpression(condition);
+-    return Pair.of(conditionExp, newRightRel);
++    return Pair.of(
++        RelOptUtil.andJoinFilters(rexBuilder, conditionExp,
++            RexUtil.composeConjunction(rexBuilder, newRightRel.left)),
++        newRightRel.right);
+   }
+ 
+   /**
+@@ -4587,12 +4590,27 @@ public class SqlToRelConverter {
+       requireNonNull(joinType, "joinType");
+       registered.add(new RegisterArgs(rel, joinType, leftKeys));
+       if (root == null) {
+-        assert leftKeys == null : "leftKeys must be null";
+-        setRoot(rel, false);
+-        return rexBuilder.makeRangeReference(
+-            root().getRowType(),
+-            0,
+-            false);
++        if (inputs != null) {
++          int offset = inputs.stream()
++              .map(RelNode::getRowType)
++              .mapToInt(RelDataType::getFieldCount)
++              .sum();
++          inputs = ImmutableList.<RelNode>builder()
++              .addAll(requireNonNull(inputs, "inputs"))
++              .add(rel)
++              .build();
++          return rexBuilder.makeRangeReference(
++              rel.getRowType(),
++              offset,
++              false);
++        } else {
++          assert leftKeys == null : "leftKeys must be null";
++          setRoot(rel, false);
++          return rexBuilder.makeRangeReference(
++              root().getRowType(),
++              0,
++              false);
++        }
+       }
+ 
+       final RexNode joinCond;
+@@ -4629,10 +4647,7 @@ public class SqlToRelConverter {
+         setRoot(newLeftInput, false);
+ 
+         // right fields appear after the LHS fields.
+-        final int rightOffset = root().getRowType().getFieldCount()
+-            - newLeftInput.getRowType().getFieldCount();
+-        final List<Integer> rightKeys =
+-            Util.range(rightOffset, rightOffset + leftKeys.size());
++        final List<Integer> rightKeys = Util.range(0, leftKeys.size());
+ 
+         joinCond =
+             RelOptUtil.createEquiJoinCondition(newLeftInput, leftJoinKeys,
+@@ -4686,21 +4701,63 @@ public class SqlToRelConverter {
+     }
+ 
+     /**
+-     * Re-register the {@code registered} with given root node and
+-     * return the new root node.
+-     *
+-     * @param root The given root, never leaf
++     * Re-register the {@code registered} subquery for a join replaying the
++     * sub-queries on the left side.
+      *
+-     * @return new root after the registration
++     * @return Join condition and new right node after the registration
+      */
+-    public RelNode reRegister(RelNode root) {
+-      setRoot(root, false);
++    public Pair<List<RexNode>, RelNode> reRegister(SqlJoin sqlJoin,
++        RelNode left, RelNode right) {
+       List<RegisterArgs> registerCopy = registered;
+       registered = new ArrayList<>();
++      List<RexNode> joinCondition = new ArrayList<>();
++      RelNode rightRewritten = right;
++      JoinRelType joinType = convertJoinType(sqlJoin.getJoinType());
++      assert joinType == JoinRelType.INNER || joinType == JoinRelType.LEFT
++          : "Sub-queries in ON clauses are only supported for inner and left joins";
+       for (RegisterArgs reg: registerCopy) {
+-        register(reg.rel, reg.joinType, reg.leftKeys);
++        assert RelOptUtil.getVariablesUsed(reg.rel).isEmpty()
++            : "Correlated sub-queries in ON clauses are not supported";
++        Pair<List<RexNode>, RelNode> temp = reRegister(left, rightRewritten, reg);
++        rightRewritten = temp.right;
++        joinCondition.addAll(temp.left);
++      }
++      return Pair.of(joinCondition, rightRewritten);
++    }
++
++    private Pair<List<RexNode>, RelNode> reRegister(RelNode left,
++        RelNode right, RegisterArgs args) {
++
++      RelNode subQuery = args.rel;
++      JoinRelType joinType = args.joinType;
++      @Nullable List<RexNode> keys = args.leftKeys;
++      if (keys == null) {
++        return Pair.of(ImmutableList.of(),
++            createJoin(this, right, subQuery,
++                rexBuilder.makeLiteral(true),
++                joinType));
++      }
++      List<RexNode> joinCond = createSubQueryJoinKeys(
++          left.getRowType().getFieldCount() + right.getRowType().getFieldCount(),
++          keys, subQuery);
++      return Pair.of(
++          joinCond, createJoin(this, right, subQuery,
++              rexBuilder.makeLiteral(true),
++              joinType));
++    }
++
++    private List<RexNode> createSubQueryJoinKeys(final int leftCount,
++        final List<RexNode> leftNodeList, final RelNode subQuery) {
++      final List<RelDataTypeField> fieldList = subQuery.getRowType().getFieldList();
++      ImmutableList.Builder<RexNode> joinConditions = ImmutableList.builder();
++      for (int i = 0; i < leftNodeList.size(); i++) {
++        RexNode left = leftNodeList.get(i);
++        RexInputRef right =
++            rexBuilder.makeInputRef(fieldList.get(i).getType(), i + leftCount);
++        joinConditions.add(
++            rexBuilder.makeCall(SqlStdOperatorTable.EQUALS, left, right));
+       }
+-      return requireNonNull(this.root, "root");
++      return joinConditions.build();
+     }
+ 
+     /**
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index a6c2e6a02..4bd365159 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -57,6 +57,7 @@ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableSet;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
++import org.hamcrest.CoreMatchers;
+ import org.junit.jupiter.api.Disabled;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -4129,25 +4130,62 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+     sql(sql).trim(true).ok();
+   }
+ 
+-  @Test void testJoinExpandAndDecorrelation() {
+-    String sql = ""
+-        + "SELECT emp.deptno, emp.sal\n"
+-        + "FROM dept\n"
+-        + "JOIN emp ON emp.deptno = dept.deptno AND emp.sal < (\n"
+-        + "  SELECT AVG(emp.sal)\n"
+-        + "  FROM emp\n"
+-        + "  WHERE  emp.deptno = dept.deptno\n"
+-        + ")";
+-    sql(sql)
+-        .withConfig(configBuilder -> configBuilder
+-            .withExpand(true)
+-            .withDecorrelationEnabled(true))
+-        .convertsTo("${plan_extended}");
+-    sql(sql)
+-        .withConfig(configBuilder -> configBuilder
+-            .withExpand(false)
+-            .withDecorrelationEnabled(false))
+-        .convertsTo("${plan_not_extended}");
++  @Test void testJoinDecorrelationWithCorrelatedVariablesFromBothSideOfTheJoin() {
++    try {
++      String sql = "\n"
++          + "SELECT outerEmp.deptno, outerEmp.sal\n"
++          + "FROM dept\n"
++          + "LEFT JOIN emp outerEmp ON outerEmp.sal < (\n"
++          + "  SELECT AVG(avg_emp.sal)\n"
++          + "  FROM emp avg_emp\n"
++          + "  WHERE avg_emp.deptno = dept.deptno\n"
++          + "    AND avg_emp.deptno = outerEmp.deptno\n"
++          + ")\n";
++      sql(sql).convertsTo("${plan}");
++    } catch (AssertionError assertionError) {
++      assertThat(
++          assertionError.getMessage(),
++          CoreMatchers.containsString(
++              "Correlated sub-queries in ON clauses are not supported"));
++    }
++  }
++
++  @Test void testJoinDecorrelationWithCorrelatedVariablesFromTheRight() {
++    try {
++      String sql = "\n"
++          + "SELECT outerEmp.deptno, outerEmp.sal\n"
++          + "FROM dept\n"
++          + "LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND outerEmp.sal < (\n"
++          + "  SELECT AVG(avg_emp.sal)\n"
++          + "  FROM emp avg_emp\n"
++          + "  WHERE avg_emp.deptno = outerEmp.deptno\n"
++          + ")\n";
++      sql(sql).convertsTo("${plan}");
++    } catch (AssertionError exception) {
++      assertThat(
++          exception.getMessage(),
++          CoreMatchers.containsString(
++              "Correlated sub-queries in ON clauses are not supported"));
++    }
++  }
++
++  @Test void testJoinDecorrelationWithCorrelatedVariablesFromTheLeft() {
++    try {
++      String sql = "\n"
++          + "SELECT outerEmp.deptno, outerEmp.sal\n"
++          + "FROM dept\n"
++          + "LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND outerEmp.sal < (\n"
++          + "  SELECT AVG(avg_emp.sal)\n"
++          + "  FROM emp avg_emp\n"
++          + "  WHERE avg_emp.deptno = dept.deptno\n"
++          + ")\n";
++      sql(sql).convertsTo("${plan}");
++    } catch (AssertionError exception) {
++      assertThat(
++          exception.getMessage(),
++          CoreMatchers.containsString(
++              "Correlated sub-queries in ON clauses are not supported"));
++    }
+   }
+ 
+   @Test void testImplicitJoinExpandAndDecorrelation() {
+@@ -4159,16 +4197,44 @@ class SqlToRelConverterTest extends SqlToRelTestBase {
+         + "  FROM emp\n"
+         + "  WHERE  emp.deptno = dept.deptno\n"
+         + ")";
+-    sql(sql)
+-        .withConfig(configBuilder -> configBuilder
+-            .withDecorrelationEnabled(true)
+-            .withExpand(true))
+-        .convertsTo("${plan_extended}");
+-    sql(sql)
+-        .withConfig(configBuilder -> configBuilder
+-            .withDecorrelationEnabled(false)
+-            .withExpand(false))
+-        .convertsTo("${plan_not_extended}");
++    sql(sql).convertsTo("${plan}");
++  }
++
++  @Test void testJoinSubqueryWithKeyColumnOnTheRight() {
++    String sql = "\n"
++        + "SELECT outerEmp.deptno, outerEmp.sal\n"
++        + "FROM dept\n"
++        + "LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND outerEmp.sal IN (\n"
++        + "  SELECT emp_in.sal\n"
++        + "  FROM emp emp_in)\n";
++    sql(sql).convertsTo("${plan}");
++  }
++
++  @Test void testJoinSubqueryWithKeyColumnOnTheLeft() {
++    String sql = "\n"
++        + "SELECT outerEmp.deptno, outerEmp.sal\n"
++        + "FROM dept\n"
++        + "LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND dept.deptno IN (\n"
++        + "  SELECT emp_in.deptno\n"
++        + "  FROM emp emp_in)\n";
++    sql(sql).convertsTo("${plan}");
++  }
++
++  @Test void testJoinExpandNestedQuery() {
++    String sql = "\n"
++        + "SELECT emp.deptno, emp.sal\n"
++        + "FROM dept\n"
++        + "INNER JOIN emp ON emp.deptno = dept.deptno\n"
++        + "  AND emp.sal < (\n"
++        + "    SELECT AVG(avg_emp_sal.sal)\n"
++        + "    FROM emp avg_emp_sal)\n"
++        + "  AND emp.sal >= (\n"
++        + "    SELECT MIN(sal) * 2\n"
++        + "    FROM emp)\n"
++        + "  AND emp.sal > (\n"
++        + "    SELECT AVG(avg_emp_sal.sal) / 2\n"
++        + "    FROM emp avg_emp_sal)\n";
++    sql(sql).convertsTo("${plan}");
+   }
+ 
+   /**
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 6eed6e8fd..d030c97ab 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -7336,78 +7336,113 @@ LogicalProject(EMPNO=[$0])
+ ]]>
+         </Resource>
+     </TestCase>
+-    <TestCase name="testJoinExpandAndDecorrelation">
+-        <Resource name="plan_extended">
++    <TestCase name="testImplicitJoinExpandAndDecorrelation">
++        <Resource name="plan">
+             <![CDATA[
+ LogicalProject(DEPTNO=[$9], SAL=[$7])
+-  LogicalJoin(condition=[AND(=($9, $0), <($7, $0))], joinType=[inner])
+-    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-    LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8], EXPR$0=[$10])
+-      LogicalJoin(condition=[=($0, $9)], joinType=[left])
++  LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10], DEPTNO1=[CAST($11):INTEGER], EXPR$0=[CAST($12):INTEGER])
++    LogicalJoin(condition=[AND(=($0, $11), <($7, $12))], joinType=[inner])
++      LogicalJoin(condition=[=($9, $0)], joinType=[inner])
++        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+         LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-        LogicalAggregate(group=[{0}], EXPR$0=[AVG($1)])
+-          LogicalProject(DEPTNO=[$7], SAL=[$5])
+-            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-]]>
+-        </Resource>
+-        <Resource name="plan_not_extended">
+-            <![CDATA[
+-LogicalProject(DEPTNO=[$9], SAL=[$7])
+-  LogicalJoin(condition=[AND(=($9, $0), <($7, $SCALAR_QUERY({
+-LogicalAggregate(group=[{}], EXPR$0=[AVG($0)])
+-  LogicalProject(SAL=[$5])
+-    LogicalFilter(condition=[=($7, $cor0.DEPTNO)])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-})))], joinType=[inner])
+-    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{0}], EXPR$0=[AVG($1)])
++        LogicalProject(DEPTNO=[$7], SAL=[$5])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+         <Resource name="sql">
+             <![CDATA[SELECT emp.deptno, emp.sal
+-FROM dept
+-JOIN emp ON emp.deptno = dept.deptno AND emp.sal < (
++FROM dept, emp WHERE emp.deptno = dept.deptno AND emp.sal < (
+   SELECT AVG(emp.sal)
+   FROM emp
+   WHERE  emp.deptno = dept.deptno
+ )]]>
+         </Resource>
+     </TestCase>
+-    <TestCase name="testImplicitJoinExpandAndDecorrelation">
+-        <Resource name="plan_extended">
++    <TestCase name="testJoinExpandNestedQuery">
++        <Resource name="sql">
++            <![CDATA[
++SELECT emp.deptno, emp.sal
++FROM dept
++INNER JOIN emp ON emp.deptno = dept.deptno
++  AND emp.sal < (
++    SELECT AVG(avg_emp_sal.sal)
++    FROM emp avg_emp_sal)
++  AND emp.sal >= (
++    SELECT MIN(sal) * 2
++    FROM emp)
++  AND emp.sal > (
++    SELECT AVG(avg_emp_sal.sal) / 2
++    FROM emp avg_emp_sal)
++]]>
++        </Resource>
++        <Resource name="plan">
+             <![CDATA[
+ LogicalProject(DEPTNO=[$9], SAL=[$7])
+-  LogicalProject(DEPTNO=[$0], NAME=[$1], EMPNO=[$2], ENAME=[$3], JOB=[$4], MGR=[$5], HIREDATE=[$6], SAL=[$7], COMM=[$8], DEPTNO0=[$9], SLACKER=[$10], DEPTNO1=[CAST($11):INTEGER], EXPR$0=[CAST($12):INTEGER])
+-    LogicalJoin(condition=[AND(=($0, $11), <($7, $12))], joinType=[inner])
+-      LogicalJoin(condition=[=($9, $0)], joinType=[inner])
+-        LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+-        LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-      LogicalAggregate(group=[{0}], EXPR$0=[AVG($1)])
+-        LogicalProject(DEPTNO=[$7], SAL=[$5])
++  LogicalJoin(condition=[AND(=($9, $0), <($7, $11), >=($7, $12), >($7, $13))], joinType=[inner])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalJoin(condition=[true], joinType=[left])
++      LogicalJoin(condition=[true], joinType=[left])
++        LogicalJoin(condition=[true], joinType=[left])
+           LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++          LogicalAggregate(group=[{}], EXPR$0=[AVG($0)])
++            LogicalProject(SAL=[$5])
++              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++        LogicalProject(EXPR$0=[*($0, 2)])
++          LogicalAggregate(group=[{}], agg#0=[MIN($0)])
++            LogicalProject(SAL=[$5])
++              LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalProject(EXPR$0=[/($0, 2)])
++        LogicalAggregate(group=[{}], agg#0=[AVG($0)])
++          LogicalProject(SAL=[$5])
++            LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
++        </Resource>
++    </TestCase>
++    <TestCase name="testJoinSubqueryWithKeyColumnOnTheRight">
++        <Resource name="sql">
++            <![CDATA[
++SELECT outerEmp.deptno, outerEmp.sal
++FROM dept
++LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND outerEmp.sal IN (
++  SELECT emp_in.sal
++  FROM emp emp_in)
+ ]]>
+         </Resource>
+-        <Resource name="plan_not_extended">
++        <Resource name="plan">
+             <![CDATA[
+ LogicalProject(DEPTNO=[$9], SAL=[$7])
+-  LogicalFilter(condition=[AND(=($9, $0), <($7, $SCALAR_QUERY({
+-LogicalAggregate(group=[{}], EXPR$0=[AVG($0)])
+-  LogicalProject(SAL=[$5])
+-    LogicalFilter(condition=[=($7, $cor0.DEPTNO)])
+-      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+-})))], variablesSet=[[$cor0]])
++  LogicalJoin(condition=[AND(=($9, $0), =($7, $11))], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+     LogicalJoin(condition=[true], joinType=[inner])
+-      LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{0}])
++        LogicalProject(SAL=[$5])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
++    </TestCase>
++    <TestCase name="testJoinSubqueryWithKeyColumnOnTheLeft">
+         <Resource name="sql">
+-            <![CDATA[SELECT emp.deptno, emp.sal
+-FROM dept, emp WHERE emp.deptno = dept.deptno AND emp.sal < (
+-  SELECT AVG(emp.sal)
+-  FROM emp
+-  WHERE  emp.deptno = dept.deptno
+-)]]>
++            <![CDATA[
++SELECT outerEmp.deptno, outerEmp.sal
++FROM dept
++LEFT JOIN emp outerEmp ON outerEmp.deptno = dept.deptno AND dept.deptno IN (
++  SELECT emp_in.deptno
++  FROM emp emp_in)
++]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalProject(DEPTNO=[$9], SAL=[$7])
++  LogicalJoin(condition=[AND(=($9, $0), =($0, $11))], joinType=[left])
++    LogicalTableScan(table=[[CATALOG, SALES, DEPT]])
++    LogicalJoin(condition=[true], joinType=[inner])
++      LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++      LogicalAggregate(group=[{0}])
++        LogicalProject(DEPTNO=[$7])
++          LogicalTableScan(table=[[CATALOG, SALES, EMP]])
++]]>
+         </Resource>
+     </TestCase>
+     <TestCase name="testCompositeOfCountRange">

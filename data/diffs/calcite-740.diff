@@ -1,0 +1,1766 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptMaterialization.java b/core/src/main/java/org/apache/calcite/plan/RelOptMaterialization.java
+index 6e1af2466..1470c7ed8 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptMaterialization.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptMaterialization.java
+@@ -47,6 +47,8 @@ import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Lists;
+ 
++import java.util.ArrayDeque;
++import java.util.Deque;
+ import java.util.List;
+ 
+ /**
+@@ -91,112 +93,7 @@ public class RelOptMaterialization {
+       final RelOptTable starRelOptTable) {
+     final StarTable starTable = starRelOptTable.unwrap(StarTable.class);
+     assert starTable != null;
+-    RelNode rel2 = rel.accept(
+-        new RelShuttleImpl() {
+-          @Override public RelNode visit(TableScan scan) {
+-            RelOptTable relOptTable = scan.getTable();
+-            final Table table = relOptTable.unwrap(Table.class);
+-            if (table.equals(starTable.tables.get(0))) {
+-              Mappings.TargetMapping mapping =
+-                  Mappings.createShiftMapping(
+-                      starRelOptTable.getRowType().getFieldCount(),
+-                      0, 0, relOptTable.getRowType().getFieldCount());
+-
+-              final RelOptCluster cluster = scan.getCluster();
+-              final RelNode scan2 =
+-                  starRelOptTable.toRel(RelOptUtil.getContext(cluster));
+-              return RelOptUtil.createProject(scan2,
+-                  Mappings.asList(mapping.inverse()));
+-            }
+-            return scan;
+-          }
+-
+-          @Override public RelNode visit(LogicalJoin join) {
+-            for (;;) {
+-              RelNode rel = super.visit(join);
+-              if (rel == join || !(rel instanceof LogicalJoin)) {
+-                return rel;
+-              }
+-              join = (LogicalJoin) rel;
+-              final ProjectFilterTable left =
+-                  ProjectFilterTable.of(join.getLeft());
+-              if (left != null) {
+-                final ProjectFilterTable right =
+-                    ProjectFilterTable.of(join.getRight());
+-                if (right != null) {
+-                  try {
+-                    match(left, right, join.getCluster());
+-                  } catch (Util.FoundOne e) {
+-                    return (RelNode) e.getNode();
+-                  }
+-                }
+-              }
+-            }
+-          }
+-
+-          /** Throws a {@link org.apache.calcite.util.Util.FoundOne} containing
+-           * a {@link org.apache.calcite.rel.logical.LogicalTableScan} on
+-           * success.  (Yes, an exception for normal operation.) */
+-          private void match(ProjectFilterTable left, ProjectFilterTable right,
+-              RelOptCluster cluster) {
+-            final Mappings.TargetMapping leftMapping = left.mapping();
+-            final Mappings.TargetMapping rightMapping = right.mapping();
+-            final RelOptTable leftRelOptTable = left.getTable();
+-            final Table leftTable = leftRelOptTable.unwrap(Table.class);
+-            final int leftCount = leftRelOptTable.getRowType().getFieldCount();
+-            final RelOptTable rightRelOptTable = right.getTable();
+-            final Table rightTable = rightRelOptTable.unwrap(Table.class);
+-            if (leftTable instanceof StarTable
+-                && ((StarTable) leftTable).tables.contains(rightTable)) {
+-              final int offset =
+-                  ((StarTable) leftTable).columnOffset(rightTable);
+-              Mappings.TargetMapping mapping =
+-                  Mappings.merge(leftMapping,
+-                      Mappings.offsetTarget(
+-                          Mappings.offsetSource(rightMapping, offset),
+-                          leftMapping.getTargetCount()));
+-              final RelNode project = RelOptUtil.createProject(
+-                  LogicalTableScan.create(cluster, leftRelOptTable),
+-                  Mappings.asList(mapping.inverse()));
+-              final List<RexNode> conditions = Lists.newArrayList();
+-              if (left.condition != null) {
+-                conditions.add(left.condition);
+-              }
+-              if (right.condition != null) {
+-                conditions.add(
+-                    RexUtil.apply(mapping,
+-                        RexUtil.shift(right.condition, offset)));
+-              }
+-              final RelNode filter =
+-                  RelOptUtil.createFilter(project, conditions);
+-              throw new Util.FoundOne(filter);
+-            }
+-            if (rightTable instanceof StarTable
+-                && ((StarTable) rightTable).tables.contains(leftTable)) {
+-              final int offset =
+-                  ((StarTable) rightTable).columnOffset(leftTable);
+-              Mappings.TargetMapping mapping =
+-                  Mappings.merge(
+-                      Mappings.offsetSource(leftMapping, offset),
+-                      Mappings.offsetTarget(rightMapping, leftCount));
+-              final RelNode project = RelOptUtil.createProject(
+-                  LogicalTableScan.create(cluster, rightRelOptTable),
+-                  Mappings.asList(mapping.inverse()));
+-              final List<RexNode> conditions = Lists.newArrayList();
+-              if (left.condition != null) {
+-                conditions.add(
+-                    RexUtil.apply(mapping,
+-                        RexUtil.shift(left.condition, offset)));
+-              }
+-              if (right.condition != null) {
+-                conditions.add(RexUtil.apply(mapping, right.condition));
+-              }
+-              final RelNode filter =
+-                  RelOptUtil.createFilter(project, conditions);
+-              throw new Util.FoundOne(filter);
+-            }
+-          }
+-        });
++    RelNode rel2 = rel.accept(new TryUseStarShuttle(starTable, starRelOptTable, rel));
+     if (rel2 == rel) {
+       // No rewrite happened.
+       return null;
+@@ -294,6 +191,144 @@ public class RelOptMaterialization {
+     }
+     return rel2;
+   }
++
++  /**
++   * A RelShuttle implementation used in
++   * {@link org.apache.calcite.plan.RelOptMaterialization#tryUseStar(RelNode, RelOptTable)}.
++   */
++  private static class TryUseStarShuttle extends RelShuttleImpl {
++
++    private final StarTable starTable;
++    private final RelOptTable starRelOptTable;
++    private RelNode root;
++    private Deque<RelNode> results;
++
++    TryUseStarShuttle(final StarTable starTable, RelOptTable starRelOptTable, RelNode root) {
++      this.starTable = starTable;
++      this.starRelOptTable = starRelOptTable;
++      this.root = root;
++      results = new ArrayDeque<>();
++    }
++
++    @Override public boolean visitTableScan(TableScan scan) {
++      return false;
++    }
++
++    @Override public RelNode leaveTableScan(TableScan scan) {
++      RelOptTable relOptTable = scan.getTable();
++      final Table table = relOptTable.unwrap(Table.class);
++      if (table.equals(starTable.tables.get(0))) {
++        Mappings.TargetMapping mapping =
++            Mappings.createShiftMapping(
++                starRelOptTable.getRowType().getFieldCount(),
++                0, 0, relOptTable.getRowType().getFieldCount());
++
++        final RelOptCluster cluster = scan.getCluster();
++        final RelNode scan2 =
++            starRelOptTable.toRel(RelOptUtil.getContext(cluster));
++        return RelOptUtil.createProject(scan2,
++            Mappings.asList(mapping.inverse()));
++      }
++      return scan;
++    }
++
++    @Override public boolean visitLogicalJoin(LogicalJoin join) {
++      if (join == root) {
++        results.push(join);
++        return true;
++      }
++      for (;;) {
++        TryUseStarShuttle shuttle = new TryUseStarShuttle(starTable, starRelOptTable, join);
++        RelNode rel = join.accept(shuttle);
++        if (rel == join || !(rel instanceof LogicalJoin)) {
++          results.push(rel);
++          return false;
++        }
++        join = (LogicalJoin) rel;
++        final ProjectFilterTable left =
++            ProjectFilterTable.of(join.getLeft());
++        if (left != null) {
++          final ProjectFilterTable right =
++              ProjectFilterTable.of(join.getRight());
++          if (right != null) {
++            try {
++              match(left, right, join.getCluster());
++            } catch (Util.FoundOne e) {
++              results.push((RelNode) e.getNode());
++              return false;
++            }
++          }
++        }
++      }
++    }
++
++    @Override public RelNode leaveLogicalJoin(LogicalJoin join) {
++      return results.pop();
++    }
++
++    /** Throws a {@link Util.FoundOne} containing
++     * a {@link LogicalTableScan} on
++     * success.  (Yes, an exception for normal operation.) */
++    private void match(ProjectFilterTable left, ProjectFilterTable right,
++        RelOptCluster cluster) {
++      final Mappings.TargetMapping leftMapping = left.mapping();
++      final Mappings.TargetMapping rightMapping = right.mapping();
++      final RelOptTable leftRelOptTable = left.getTable();
++      final Table leftTable = leftRelOptTable.unwrap(Table.class);
++      final int leftCount = leftRelOptTable.getRowType().getFieldCount();
++      final RelOptTable rightRelOptTable = right.getTable();
++      final Table rightTable = rightRelOptTable.unwrap(Table.class);
++      if (leftTable instanceof StarTable
++          && ((StarTable) leftTable).tables.contains(rightTable)) {
++        final int offset =
++            ((StarTable) leftTable).columnOffset(rightTable);
++        Mappings.TargetMapping mapping =
++            Mappings.merge(leftMapping,
++                Mappings.offsetTarget(
++                    Mappings.offsetSource(rightMapping, offset),
++                    leftMapping.getTargetCount()));
++        final RelNode project = RelOptUtil.createProject(
++            LogicalTableScan.create(cluster, leftRelOptTable),
++            Mappings.asList(mapping.inverse()));
++        final List<RexNode> conditions = Lists.newArrayList();
++        if (left.condition != null) {
++          conditions.add(left.condition);
++        }
++        if (right.condition != null) {
++          conditions.add(
++              RexUtil.apply(mapping,
++                  RexUtil.shift(right.condition, offset)));
++        }
++        final RelNode filter =
++            RelOptUtil.createFilter(project, conditions);
++        throw new Util.FoundOne(filter);
++      }
++      if (rightTable instanceof StarTable
++          && ((StarTable) rightTable).tables.contains(leftTable)) {
++        final int offset =
++            ((StarTable) rightTable).columnOffset(leftTable);
++        Mappings.TargetMapping mapping =
++            Mappings.merge(
++                Mappings.offsetSource(leftMapping, offset),
++                Mappings.offsetTarget(rightMapping, leftCount));
++        final RelNode project = RelOptUtil.createProject(
++            LogicalTableScan.create(cluster, rightRelOptTable),
++            Mappings.asList(mapping.inverse()));
++        final List<RexNode> conditions = Lists.newArrayList();
++        if (left.condition != null) {
++          conditions.add(
++              RexUtil.apply(mapping,
++                  RexUtil.shift(left.condition, offset)));
++        }
++        if (right.condition != null) {
++          conditions.add(RexUtil.apply(mapping, right.condition));
++        }
++        final RelNode filter =
++            RelOptUtil.createFilter(project, conditions);
++        throw new Util.FoundOne(filter);
++      }
++    }
++  }
+ }
+ 
+ // End RelOptMaterialization.java
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+index b4d666b08..7f3bfe34f 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptUtil.java
+@@ -18,10 +18,10 @@ package org.apache.calcite.plan;
+ 
+ import org.apache.calcite.avatica.AvaticaConnection;
+ import org.apache.calcite.linq4j.Ord;
+-import org.apache.calcite.rel.RelHomogeneousShuttle;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelRoot;
+ import org.apache.calcite.rel.RelShuttle;
++import org.apache.calcite.rel.RelShuttleImpl;
+ import org.apache.calcite.rel.RelVisitor;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.core.AggregateCall;
+@@ -3761,17 +3761,20 @@ public abstract class RelOptUtil {
+   /** Shuttle that finds correlation variables inside a given relational
+    * expression, including those that are inside
+    * {@link RexSubQuery sub-queries}. */
+-  private static class CorrelationCollector extends RelHomogeneousShuttle {
++  private static class CorrelationCollector extends RelShuttleImpl {
+     private final VariableUsedVisitor vuv = new VariableUsedVisitor(this);
+ 
+-    @Override public RelNode visit(RelNode other) {
++    @Override public boolean doVisit(RelNode other) {
+       other.collectVariablesUsed(vuv.variables);
+       other.accept(vuv);
+-      RelNode result = super.visit(other);
++      return true;
++    }
++
++    @Override public RelNode doLeave(RelNode other) {
+       // Important! Remove stopped variables AFTER we visit
+       // children. (which what super.visit() does)
+       vuv.variables.removeAll(other.getVariablesSet());
+-      return result;
++      return super.doLeave(other);
+     }
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/plan/hep/HepRelVertex.java b/core/src/main/java/org/apache/calcite/plan/hep/HepRelVertex.java
+index 249d37dfc..92ef03d5c 100644
+--- a/core/src/main/java/org/apache/calcite/plan/hep/HepRelVertex.java
++++ b/core/src/main/java/org/apache/calcite/plan/hep/HepRelVertex.java
+@@ -21,6 +21,7 @@ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.AbstractRelNode;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
+@@ -94,6 +95,12 @@ public class HepRelVertex extends AbstractRelNode {
+   public RelNode getCurrentRel() {
+     return currentRel;
+   }
++
++  public RelNode accept(RelShuttle shuttle) {
++    // Call fall-back method. Specific logical types (such as LogicalProject
++    // and LogicalJoin) have their own RelShuttle.visit methods.
++    return currentRel.accept(shuttle);
++  }
+ }
+ 
+ // End HepRelVertex.java
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java b/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
+index 92cb104b8..2918e4c68 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
+@@ -26,20 +26,6 @@ import org.apache.calcite.plan.RelOptTable;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelShuttle;
+-import org.apache.calcite.rel.core.TableFunctionScan;
+-import org.apache.calcite.rel.core.TableScan;
+-import org.apache.calcite.rel.logical.LogicalAggregate;
+-import org.apache.calcite.rel.logical.LogicalCorrelate;
+-import org.apache.calcite.rel.logical.LogicalExchange;
+-import org.apache.calcite.rel.logical.LogicalFilter;
+-import org.apache.calcite.rel.logical.LogicalIntersect;
+-import org.apache.calcite.rel.logical.LogicalJoin;
+-import org.apache.calcite.rel.logical.LogicalMatch;
+-import org.apache.calcite.rel.logical.LogicalMinus;
+-import org.apache.calcite.rel.logical.LogicalProject;
+-import org.apache.calcite.rel.logical.LogicalSort;
+-import org.apache.calcite.rel.logical.LogicalUnion;
+-import org.apache.calcite.rel.logical.LogicalValues;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.impl.StarTable;
+@@ -147,49 +133,11 @@ class CalciteMaterializer extends CalcitePrepareImpl.CalcitePreparingStmt {
+   /** Implementation of {@link RelShuttle} that returns each relational
+    * expression unchanged. It does not visit inputs. */
+   static class RelNullShuttle implements RelShuttle {
+-    public RelNode visit(TableScan scan) {
+-      return scan;
++    public boolean visit(RelNode other) {
++      return false;
+     }
+-    public RelNode visit(TableFunctionScan scan) {
+-      return scan;
+-    }
+-    public RelNode visit(LogicalValues values) {
+-      return values;
+-    }
+-    public RelNode visit(LogicalFilter filter) {
+-      return filter;
+-    }
+-    public RelNode visit(LogicalProject project) {
+-      return project;
+-    }
+-    public RelNode visit(LogicalJoin join) {
+-      return join;
+-    }
+-    public RelNode visit(LogicalCorrelate correlate) {
+-      return correlate;
+-    }
+-    public RelNode visit(LogicalUnion union) {
+-      return union;
+-    }
+-    public RelNode visit(LogicalIntersect intersect) {
+-      return intersect;
+-    }
+-    public RelNode visit(LogicalMinus minus) {
+-      return minus;
+-    }
+-    public RelNode visit(LogicalAggregate aggregate) {
+-      return aggregate;
+-    }
+-    public RelNode visit(LogicalMatch match) {
+-      return match;
+-    }
+-    public RelNode visit(LogicalSort sort) {
+-      return sort;
+-    }
+-    public RelNode visit(LogicalExchange exchange) {
+-      return exchange;
+-    }
+-    public RelNode visit(RelNode other) {
++
++    @Override public RelNode leave(final RelNode other) {
+       return other;
+     }
+   }
+diff --git a/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java b/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
+index 65180670c..5371a1272 100644
+--- a/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
++++ b/core/src/main/java/org/apache/calcite/rel/AbstractRelNode.java
+@@ -274,7 +274,12 @@ public abstract class AbstractRelNode implements RelNode {
+   public RelNode accept(RelShuttle shuttle) {
+     // Call fall-back method. Specific logical types (such as LogicalProject
+     // and LogicalJoin) have their own RelShuttle.visit methods.
+-    return shuttle.visit(this);
++    if (shuttle.visit(this)) {
++      for (RelNode input : getInputs()) {
++        input.accept(shuttle);
++      }
++    }
++    return shuttle.leave(this);
+   }
+ 
+   public RelNode accept(RexShuttle shuttle) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/BiRel.java b/core/src/main/java/org/apache/calcite/rel/BiRel.java
+index 6e3a4f2fc..39264ab5e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/BiRel.java
++++ b/core/src/main/java/org/apache/calcite/rel/BiRel.java
+@@ -79,6 +79,14 @@ public abstract class BiRel extends AbstractRelNode {
+         .input("left", left)
+         .input("right", right);
+   }
++
++  @Override public RelNode accept(RelShuttle shuttle) {
++    if (shuttle.visit(this)) {
++      left.accept(shuttle);
++      right.accept(shuttle);
++    }
++    return shuttle.leave(this);
++  }
+ }
+ 
+ // End BiRel.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelHomogeneousShuttle.java b/core/src/main/java/org/apache/calcite/rel/RelHomogeneousShuttle.java
+deleted file mode 100644
+index cd7b85b0b..000000000
+--- a/core/src/main/java/org/apache/calcite/rel/RelHomogeneousShuttle.java
++++ /dev/null
+@@ -1,96 +0,0 @@
+-/*
+- * Licensed to the Apache Software Foundation (ASF) under one or more
+- * contributor license agreements.  See the NOTICE file distributed with
+- * this work for additional information regarding copyright ownership.
+- * The ASF licenses this file to you under the Apache License, Version 2.0
+- * (the "License"); you may not use this file except in compliance with
+- * the License.  You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-package org.apache.calcite.rel;
+-
+-import org.apache.calcite.rel.core.TableFunctionScan;
+-import org.apache.calcite.rel.core.TableScan;
+-import org.apache.calcite.rel.logical.LogicalAggregate;
+-import org.apache.calcite.rel.logical.LogicalCorrelate;
+-import org.apache.calcite.rel.logical.LogicalExchange;
+-import org.apache.calcite.rel.logical.LogicalFilter;
+-import org.apache.calcite.rel.logical.LogicalIntersect;
+-import org.apache.calcite.rel.logical.LogicalJoin;
+-import org.apache.calcite.rel.logical.LogicalMatch;
+-import org.apache.calcite.rel.logical.LogicalMinus;
+-import org.apache.calcite.rel.logical.LogicalProject;
+-import org.apache.calcite.rel.logical.LogicalSort;
+-import org.apache.calcite.rel.logical.LogicalUnion;
+-import org.apache.calcite.rel.logical.LogicalValues;
+-
+-/**
+- * Visits all the relations in a homogeneous way: always redirects calls to
+- * {@code accept(RelNode)}.
+- */
+-public class RelHomogeneousShuttle extends RelShuttleImpl {
+-  @Override public RelNode visit(LogicalAggregate aggregate) {
+-    return visit((RelNode) aggregate);
+-  }
+-
+-  @Override public RelNode visit(LogicalMatch match) {
+-    return visit((RelNode) match);
+-  }
+-
+-  @Override public RelNode visit(TableScan scan) {
+-    return visit((RelNode) scan);
+-  }
+-
+-  @Override public RelNode visit(TableFunctionScan scan) {
+-    return visit((RelNode) scan);
+-  }
+-
+-  @Override public RelNode visit(LogicalValues values) {
+-    return visit((RelNode) values);
+-  }
+-
+-  @Override public RelNode visit(LogicalFilter filter) {
+-    return visit((RelNode) filter);
+-  }
+-
+-  @Override public RelNode visit(LogicalProject project) {
+-    return visit((RelNode) project);
+-  }
+-
+-  @Override public RelNode visit(LogicalJoin join) {
+-    return visit((RelNode) join);
+-  }
+-
+-  @Override public RelNode visit(LogicalCorrelate correlate) {
+-    return visit((RelNode) correlate);
+-  }
+-
+-  @Override public RelNode visit(LogicalUnion union) {
+-    return visit((RelNode) union);
+-  }
+-
+-  @Override public RelNode visit(LogicalIntersect intersect) {
+-    return visit((RelNode) intersect);
+-  }
+-
+-  @Override public RelNode visit(LogicalMinus minus) {
+-    return visit((RelNode) minus);
+-  }
+-
+-  @Override public RelNode visit(LogicalSort sort) {
+-    return visit((RelNode) sort);
+-  }
+-
+-  @Override public RelNode visit(LogicalExchange exchange) {
+-    return visit((RelNode) exchange);
+-  }
+-}
+-
+-// End RelHomogeneousShuttle.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelShuttle.java b/core/src/main/java/org/apache/calcite/rel/RelShuttle.java
+index 9e25c7174..e2062cc9f 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelShuttle.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelShuttle.java
+@@ -16,54 +16,15 @@
+  */
+ package org.apache.calcite.rel;
+ 
+-import org.apache.calcite.rel.core.TableFunctionScan;
+-import org.apache.calcite.rel.core.TableScan;
+-import org.apache.calcite.rel.logical.LogicalAggregate;
+-import org.apache.calcite.rel.logical.LogicalCorrelate;
+-import org.apache.calcite.rel.logical.LogicalExchange;
+-import org.apache.calcite.rel.logical.LogicalFilter;
+-import org.apache.calcite.rel.logical.LogicalIntersect;
+-import org.apache.calcite.rel.logical.LogicalJoin;
+-import org.apache.calcite.rel.logical.LogicalMatch;
+-import org.apache.calcite.rel.logical.LogicalMinus;
+-import org.apache.calcite.rel.logical.LogicalProject;
+-import org.apache.calcite.rel.logical.LogicalSort;
+-import org.apache.calcite.rel.logical.LogicalUnion;
+-import org.apache.calcite.rel.logical.LogicalValues;
+-
+ /**
+  * Visitor that has methods for the common logical relational expressions.
+  */
+ public interface RelShuttle {
+-  RelNode visit(TableScan scan);
+-
+-  RelNode visit(TableFunctionScan scan);
+-
+-  RelNode visit(LogicalValues values);
+-
+-  RelNode visit(LogicalFilter filter);
+-
+-  RelNode visit(LogicalProject project);
+-
+-  RelNode visit(LogicalJoin join);
+-
+-  RelNode visit(LogicalCorrelate correlate);
+-
+-  RelNode visit(LogicalUnion union);
+-
+-  RelNode visit(LogicalIntersect intersect);
+-
+-  RelNode visit(LogicalMinus minus);
+-
+-  RelNode visit(LogicalAggregate aggregate);
+-
+-  RelNode visit(LogicalMatch match);
+ 
+-  RelNode visit(LogicalSort sort);
++  boolean visit(RelNode other);
+ 
+-  RelNode visit(LogicalExchange exchange);
++  RelNode leave(RelNode other);
+ 
+-  RelNode visit(RelNode other);
+ }
+ 
+ // End RelShuttle.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/RelShuttleImpl.java b/core/src/main/java/org/apache/calcite/rel/RelShuttleImpl.java
+index d822efb8d..e795dea2b 100644
+--- a/core/src/main/java/org/apache/calcite/rel/RelShuttleImpl.java
++++ b/core/src/main/java/org/apache/calcite/rel/RelShuttleImpl.java
+@@ -16,7 +16,6 @@
+  */
+ package org.apache.calcite.rel;
+ 
+-import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.rel.core.TableFunctionScan;
+ import org.apache.calcite.rel.core.TableScan;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+@@ -44,92 +43,248 @@ import java.util.List;
+  * any children change.
+  */
+ public class RelShuttleImpl implements RelShuttle {
+-  protected final Deque<RelNode> stack = new ArrayDeque<>();
+ 
+-  /**
+-   * Visits a particular child of a parent.
+-   */
+-  protected RelNode visitChild(RelNode parent, int i, RelNode child) {
+-    stack.push(parent);
+-    try {
+-      RelNode child2 = child.accept(this);
+-      if (child2 != child) {
+-        final List<RelNode> newInputs = new ArrayList<>(parent.getInputs());
+-        newInputs.set(i, child2);
+-        return parent.copy(parent.getTraitSet(), newInputs);
+-      }
+-      return parent;
+-    } finally {
+-      stack.pop();
++  protected final Deque<Boolean> childrenChangedFlagStack = new ArrayDeque<>();
++
++  protected final Deque<List<RelNode>> childrenStack = new ArrayDeque<>();
++
++  @Override public boolean visit(RelNode node) {
++    boolean proceed = doVisit(node);
++    childrenChangedFlagStack.push(false);
++    childrenStack.push(new ArrayList<>());
++    return proceed;
++  }
++
++  public boolean doVisit(RelNode node) {
++    if (node instanceof LogicalAggregate) {
++      return visitLogicalAggregate((LogicalAggregate) node);
++    }
++    if (node instanceof LogicalMatch) {
++      return visitLogicalMatch((LogicalMatch) node);
++    }
++    if (node instanceof TableScan) {
++      return visitTableScan((TableScan) node);
++    }
++    if (node instanceof TableFunctionScan) {
++      return visitTableFunctionScan((TableFunctionScan) node);
++    }
++    if (node instanceof LogicalValues) {
++      return visitLogicalValues((LogicalValues) node);
++    }
++    if (node instanceof LogicalFilter) {
++      return visitLogicalFilter((LogicalFilter) node);
++    }
++    if (node instanceof LogicalProject) {
++      return visitLogicalProject((LogicalProject) node);
++    }
++    if (node instanceof LogicalJoin) {
++      return visitLogicalJoin((LogicalJoin) node);
++    }
++    if (node instanceof LogicalCorrelate) {
++      return visitLogicalCorrelate((LogicalCorrelate) node);
++    }
++    if (node instanceof LogicalUnion) {
++      return visitLogicalUnion((LogicalUnion) node);
++    }
++    if (node instanceof LogicalIntersect) {
++      return visitLogicalIntersect((LogicalIntersect) node);
++    }
++    if (node instanceof LogicalMinus) {
++      return visitLogicalMinus((LogicalMinus) node);
++    }
++    if (node instanceof LogicalSort) {
++      return visitLogicalSort((LogicalSort) node);
++    }
++    if (node instanceof LogicalExchange) {
++      return visitLogicalExchange((LogicalExchange) node);
+     }
++    // TODO support unsupported node types
++    return visitRelNode(node);
+   }
+ 
+-  protected RelNode visitChildren(RelNode rel) {
+-    for (Ord<RelNode> input : Ord.zip(rel.getInputs())) {
+-      rel = visitChild(rel, input.i, input.e);
++  public boolean visitLogicalAggregate(LogicalAggregate aggregate) {
++    return true;
++  }
++
++  public boolean visitLogicalMatch(LogicalMatch match) {
++    return true;
++  }
++
++  public boolean visitTableScan(TableScan scan) {
++    return true;
++  }
++
++  public boolean visitTableFunctionScan(TableFunctionScan scan) {
++    return true;
++  }
++
++  public boolean visitLogicalValues(LogicalValues values) {
++    return true;
++  }
++
++  public boolean visitLogicalFilter(LogicalFilter filter) {
++    return true;
++  }
++
++  public boolean visitLogicalProject(LogicalProject project) {
++    return true;
++  }
++
++  public boolean visitLogicalJoin(LogicalJoin join) {
++    return true;
++  }
++
++  public boolean visitLogicalCorrelate(LogicalCorrelate correlate) {
++    return true;
++  }
++
++  public boolean visitLogicalUnion(LogicalUnion union) {
++    return true;
++  }
++
++  public boolean visitLogicalIntersect(LogicalIntersect intersect) {
++    return true;
++  }
++
++  public boolean visitLogicalMinus(LogicalMinus minus) {
++    return true;
++  }
++
++  public boolean visitLogicalSort(LogicalSort sort) {
++    return true;
++  }
++
++  public boolean visitLogicalExchange(LogicalExchange exchange) {
++    return true;
++  }
++
++  public boolean visitRelNode(RelNode node) {
++    return true;
++  }
++
++  @Override public RelNode leave(RelNode node) {
++    RelNode next = doLeave(node);
++    if (childrenChangedFlagStack.peek()) {
++      next = next.copy(next.getTraitSet(), childrenStack.peek());
+     }
+-    return rel;
++    childrenChangedFlagStack.pop();
++    childrenStack.pop();
++    if (!childrenStack.isEmpty()) {
++      childrenStack.peek().add(next);
++      boolean isChanged = childrenChangedFlagStack.pop();
++      childrenChangedFlagStack.push(isChanged || node != next);
++    }
++    return next;
+   }
+ 
+-  public RelNode visit(LogicalAggregate aggregate) {
+-    return visitChild(aggregate, 0, aggregate.getInput());
++  public RelNode doLeave(RelNode node) {
++    if (node instanceof LogicalAggregate) {
++      return leaveLogicalAggregate((LogicalAggregate) node);
++    }
++    if (node instanceof LogicalMatch) {
++      return leaveLogicalMatch((LogicalMatch) node);
++    }
++    if (node instanceof TableScan) {
++      return leaveTableScan((TableScan) node);
++    }
++    if (node instanceof TableFunctionScan) {
++      return leaveTableFunctionScan((TableFunctionScan) node);
++    }
++    if (node instanceof LogicalValues) {
++      return leaveLogicalValues((LogicalValues) node);
++    }
++    if (node instanceof LogicalFilter) {
++      return leaveLogicalFilter((LogicalFilter) node);
++    }
++    if (node instanceof LogicalProject) {
++      return leaveLogicalProject((LogicalProject) node);
++    }
++    if (node instanceof LogicalJoin) {
++      return leaveLogicalJoin((LogicalJoin) node);
++    }
++    if (node instanceof LogicalCorrelate) {
++      return leaveLogicalCorrelate((LogicalCorrelate) node);
++    }
++    if (node instanceof LogicalUnion) {
++      return leaveLogicalUnion((LogicalUnion) node);
++    }
++    if (node instanceof LogicalIntersect) {
++      return leaveLogicalIntersect((LogicalIntersect) node);
++    }
++    if (node instanceof LogicalMinus) {
++      return leaveLogicalMinus((LogicalMinus) node);
++    }
++    if (node instanceof LogicalSort) {
++      return leaveLogicalSort((LogicalSort) node);
++    }
++    if (node instanceof LogicalExchange) {
++      return leaveLogicalExchange((LogicalExchange) node);
++    }
++    // TODO support unsupported node types
++    return leaveRelNode(node);
++
+   }
+ 
+-  public RelNode visit(LogicalMatch match) {
+-    return visitChild(match, 0, match.getInput());
++  public RelNode leaveLogicalAggregate(LogicalAggregate aggregate) {
++    return aggregate;
+   }
+ 
+-  public RelNode visit(TableScan scan) {
++  public RelNode leaveLogicalMatch(LogicalMatch match) {
++    return match;
++  }
++
++  public RelNode leaveTableScan(TableScan scan) {
+     return scan;
+   }
+ 
+-  public RelNode visit(TableFunctionScan scan) {
+-    return visitChildren(scan);
++  public RelNode leaveTableFunctionScan(TableFunctionScan scan) {
++    return scan;
+   }
+ 
+-  public RelNode visit(LogicalValues values) {
++  public RelNode leaveLogicalValues(LogicalValues values) {
+     return values;
+   }
+ 
+-  public RelNode visit(LogicalFilter filter) {
+-    return visitChild(filter, 0, filter.getInput());
++  public RelNode leaveLogicalFilter(LogicalFilter filter) {
++    return filter;
+   }
+ 
+-  public RelNode visit(LogicalProject project) {
+-    return visitChild(project, 0, project.getInput());
++  public RelNode leaveLogicalProject(LogicalProject project) {
++    return project;
+   }
+ 
+-  public RelNode visit(LogicalJoin join) {
+-    return visitChildren(join);
++  public RelNode leaveLogicalJoin(LogicalJoin join) {
++    return join;
+   }
+ 
+-  public RelNode visit(LogicalCorrelate correlate) {
+-    return visitChildren(correlate);
++  public RelNode leaveLogicalCorrelate(LogicalCorrelate correlate) {
++    return correlate;
+   }
+ 
+-  public RelNode visit(LogicalUnion union) {
+-    return visitChildren(union);
++  public RelNode leaveLogicalUnion(LogicalUnion union) {
++    return union;
+   }
+ 
+-  public RelNode visit(LogicalIntersect intersect) {
+-    return visitChildren(intersect);
++  public RelNode leaveLogicalIntersect(LogicalIntersect intersect) {
++    return intersect;
+   }
+ 
+-  public RelNode visit(LogicalMinus minus) {
+-    return visitChildren(minus);
++  public RelNode leaveLogicalMinus(LogicalMinus minus) {
++    return minus;
+   }
+ 
+-  public RelNode visit(LogicalSort sort) {
+-    return visitChildren(sort);
++  public RelNode leaveLogicalSort(LogicalSort sort) {
++    return sort;
+   }
+ 
+-  public RelNode visit(LogicalExchange exchange) {
+-    return visitChildren(exchange);
++  public RelNode leaveLogicalExchange(LogicalExchange exchange) {
++    return exchange;
+   }
+ 
+-  public RelNode visit(RelNode other) {
+-    return visitChildren(other);
++  public RelNode leaveRelNode(RelNode node) {
++    return node;
+   }
++
+ }
+ 
+ // End RelShuttleImpl.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/SingleRel.java b/core/src/main/java/org/apache/calcite/rel/SingleRel.java
+index 186db3653..6846b81e5 100644
+--- a/core/src/main/java/org/apache/calcite/rel/SingleRel.java
++++ b/core/src/main/java/org/apache/calcite/rel/SingleRel.java
+@@ -87,6 +87,13 @@ public abstract class SingleRel extends AbstractRelNode {
+   protected RelDataType deriveRowType() {
+     return input.getRowType();
+   }
++
++  @Override public RelNode accept(RelShuttle shuttle) {
++    if (shuttle.visit(this)) {
++      input.accept(shuttle);
++    }
++    return shuttle.leave(this);
++  }
+ }
+ 
+ // End SingleRel.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/SetOp.java b/core/src/main/java/org/apache/calcite/rel/core/SetOp.java
+index 930f23f06..c962b82ca 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/SetOp.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/SetOp.java
+@@ -23,6 +23,7 @@ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.AbstractRelNode;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.sql.SqlKind;
+@@ -137,6 +138,15 @@ public abstract class SetOp extends AbstractRelNode {
+     }
+     return true;
+   }
++
++  @Override public RelNode accept(RelShuttle shuttle) {
++    if (shuttle.visit(this)) {
++      for (RelNode child : inputs) {
++        child.accept(shuttle);
++      }
++    }
++    return shuttle.leave(this);
++  }
+ }
+ 
+ // End SetOp.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/TableScan.java b/core/src/main/java/org/apache/calcite/rel/core/TableScan.java
+index d87715be5..36dbc10dc 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/TableScan.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/TableScan.java
+@@ -164,7 +164,8 @@ public abstract class TableScan extends AbstractRelNode {
+   }
+ 
+   @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
++    shuttle.visit(this);
++    return shuttle.leave(this);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalAggregate.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalAggregate.java
+index 720491dc5..4bc46e549 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalAggregate.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalAggregate.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Aggregate;
+ import org.apache.calcite.rel.core.AggregateCall;
+ import org.apache.calcite.util.ImmutableBitSet;
+@@ -121,9 +120,6 @@ public final class LogicalAggregate extends Aggregate {
+         groupSet, groupSets, aggCalls);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalAggregate.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalCorrelate.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalCorrelate.java
+index 1c856725a..ba37c3bf1 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalCorrelate.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalCorrelate.java
+@@ -22,7 +22,6 @@ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.prepare.CalcitePrepareImpl;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Correlate;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.sql.SemiJoinType;
+@@ -113,9 +112,6 @@ public final class LogicalCorrelate extends Correlate {
+         correlationId, requiredColumns, joinType);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalCorrelate.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalExchange.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalExchange.java
+index 4abcd69cb..81213b9e2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalExchange.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalExchange.java
+@@ -23,7 +23,6 @@ import org.apache.calcite.rel.RelDistribution;
+ import org.apache.calcite.rel.RelDistributionTraitDef;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Exchange;
+ 
+ /**
+@@ -67,9 +66,6 @@ public final class LogicalExchange extends Exchange {
+         newDistribution);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalExchange.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalFilter.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalFilter.java
+index fce913623..25d099bbf 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalFilter.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalFilter.java
+@@ -25,7 +25,6 @@ import org.apache.calcite.rel.RelDistribution;
+ import org.apache.calcite.rel.RelDistributionTraitDef;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.Filter;
+@@ -137,10 +136,6 @@ public final class LogicalFilter extends Filter {
+         variablesSet);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+-
+   @Override public RelWriter explainTerms(RelWriter pw) {
+     return super.explainTerms(pw)
+         .itemIf("variablesSet", variablesSet, !variablesSet.isEmpty());
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalIntersect.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalIntersect.java
+index 2c7f07f25..7c62daeec 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalIntersect.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalIntersect.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Intersect;
+ 
+ import java.util.List;
+@@ -72,9 +71,6 @@ public final class LogicalIntersect extends Intersect {
+     return new LogicalIntersect(getCluster(), traitSet, inputs, all);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalIntersect.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalJoin.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalJoin.java
+index aacd72a9f..b42af8417 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalJoin.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalJoin.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.RelWriter;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rel.core.Join;
+@@ -181,10 +180,6 @@ public final class LogicalJoin extends Join {
+         variablesSet, joinType, semiJoinDone, systemFieldList);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+-
+   public RelWriter explainTerms(RelWriter pw) {
+     // Don't ever print semiJoinDone=false. This way, we
+     // don't clutter things up in optimizers that don't use semi-joins.
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalMatch.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalMatch.java
+index 1a840f59e..2133c8128 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalMatch.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalMatch.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Match;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rex.RexNode;
+@@ -99,9 +98,6 @@ public class LogicalMatch extends Match {
+         interval);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalMatch.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalMinus.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalMinus.java
+index b8e8057cf..f042efed9 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalMinus.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalMinus.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Minus;
+ 
+ import java.util.List;
+@@ -72,9 +71,6 @@ public final class LogicalMinus extends Minus {
+     return new LogicalMinus(getCluster(), traitSet, inputs, all);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalMinus.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
+index 9eec20b64..03b58838e 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalProject.java
+@@ -24,7 +24,6 @@ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelCollations;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.metadata.RelMdCollation;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+@@ -125,9 +124,6 @@ public final class LogicalProject extends Project {
+     return new LogicalProject(getCluster(), traitSet, input, projects, rowType);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalProject.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
+index 2d61cc4eb..95d12f3d2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalSort.java
+@@ -23,7 +23,6 @@ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelCollationTraitDef;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Sort;
+ import org.apache.calcite.rex.RexNode;
+ 
+@@ -70,10 +69,6 @@ public final class LogicalSort extends Sort {
+     return new LogicalSort(getCluster(), traitSet, newInput, newCollation,
+         offset, fetch);
+   }
+-
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalSort.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalUnion.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalUnion.java
+index ab7f3bf70..a6d93b0a2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalUnion.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalUnion.java
+@@ -21,7 +21,6 @@ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.rel.RelInput;
+ import org.apache.calcite.rel.RelNode;
+-import org.apache.calcite.rel.RelShuttle;
+ import org.apache.calcite.rel.core.Union;
+ 
+ import java.util.List;
+@@ -73,9 +72,6 @@ public final class LogicalUnion extends Union {
+     return new LogicalUnion(getCluster(), traitSet, inputs, all);
+   }
+ 
+-  @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
+-  }
+ }
+ 
+ // End LogicalUnion.java
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalValues.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalValues.java
+index b2934f567..b3dbd1802 100644
+--- a/core/src/main/java/org/apache/calcite/rel/logical/LogicalValues.java
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalValues.java
+@@ -121,7 +121,8 @@ public class LogicalValues extends Values {
+   }
+ 
+   @Override public RelNode accept(RelShuttle shuttle) {
+-    return shuttle.visit(this);
++    shuttle.visit(this);
++    return shuttle.leave(this);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/ProjectCorrelateTransposeRule.java b/core/src/main/java/org/apache/calcite/rel/rules/ProjectCorrelateTransposeRule.java
+index 67d940259..e71f8201d 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/ProjectCorrelateTransposeRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/ProjectCorrelateTransposeRule.java
+@@ -18,7 +18,6 @@ package org.apache.calcite.rel.rules;
+ 
+ import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptRuleCall;
+-import org.apache.calcite.plan.hep.HepRelVertex;
+ import org.apache.calcite.plan.volcano.RelSubset;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelShuttleImpl;
+@@ -197,14 +196,12 @@ public class ProjectCorrelateTransposeRule  extends RelOptRule {
+       this.rexVisitor = rexVisitor;
+     }
+ 
+-    @Override protected RelNode visitChild(RelNode parent, int i, RelNode child) {
+-      if (child instanceof HepRelVertex) {
+-        child = ((HepRelVertex) child).getCurrentRel();
+-      } else if (child instanceof RelSubset) {
+-        RelSubset subset = (RelSubset) child;
+-        child = Util.first(subset.getBest(), subset.getOriginal());
++    @Override public RelNode doLeave(RelNode node) {
++      if (node instanceof RelSubset) {
++        RelSubset subset = (RelSubset) node;
++        node = Util.first(subset.getBest(), subset.getOriginal());
+       }
+-      return super.visitChild(parent, i, child).accept(rexVisitor);
++      return node.accept(rexVisitor);
+     }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/CorrelationReferenceFinder.java b/core/src/main/java/org/apache/calcite/sql2rel/CorrelationReferenceFinder.java
+index db84b4a1c..78ec53840 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/CorrelationReferenceFinder.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/CorrelationReferenceFinder.java
+@@ -16,8 +16,8 @@
+  */
+ package org.apache.calcite.sql2rel;
+ 
+-import org.apache.calcite.rel.RelHomogeneousShuttle;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelShuttleImpl;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexFieldAccess;
+@@ -25,43 +25,44 @@ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexShuttle;
+ import org.apache.calcite.rex.RexSubQuery;
+ 
++import java.util.function.Function;
++
+ /**
+  * Shuttle that finds references to a given {@link CorrelationId} within a tree
+  * of {@link RelNode}s.
+  */
+-public abstract class CorrelationReferenceFinder extends RelHomogeneousShuttle {
++public class CorrelationReferenceFinder extends RelShuttleImpl {
+   private final MyRexVisitor rexVisitor;
+ 
+   /** Creates CorrelationReferenceFinder. */
+-  protected CorrelationReferenceFinder() {
+-    rexVisitor = new MyRexVisitor(this);
++  public CorrelationReferenceFinder(Function<RexFieldAccess, RexNode> handler) {
++    rexVisitor = new MyRexVisitor(handler);
+   }
+ 
+-  protected abstract RexNode handle(RexFieldAccess fieldAccess);
+ 
+-  @Override public RelNode visit(RelNode other) {
+-    RelNode next = super.visit(other);
+-    return next.accept(rexVisitor);
++  @Override public RelNode doLeave(RelNode other) {
++    return other.accept(rexVisitor);
+   }
+ 
+   /**
+    * Replaces alternative names of correlation variable to its canonical name.
+    */
+   private static class MyRexVisitor extends RexShuttle {
+-    private final CorrelationReferenceFinder finder;
++    private final Function<RexFieldAccess, RexNode> handler;
+ 
+-    private MyRexVisitor(CorrelationReferenceFinder finder) {
+-      this.finder = finder;
++    private MyRexVisitor(Function<RexFieldAccess, RexNode> handler) {
++      this.handler = handler;
+     }
+ 
+     @Override public RexNode visitFieldAccess(RexFieldAccess fieldAccess) {
+       if (fieldAccess.getReferenceExpr() instanceof RexCorrelVariable) {
+-        return finder.handle(fieldAccess);
++        return handler.apply(fieldAccess);
+       }
+       return super.visitFieldAccess(fieldAccess);
+     }
+ 
+     @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
++      CorrelationReferenceFinder finder = new CorrelationReferenceFinder(handler);
+       final RelNode r = subQuery.rel.accept(finder); // look inside sub-queries
+       if (r != subQuery.rel) {
+         subQuery = subQuery.clone(r);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/DeduplicateCorrelateVariables.java b/core/src/main/java/org/apache/calcite/sql2rel/DeduplicateCorrelateVariables.java
+index 43661efbb..70d6eefbe 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/DeduplicateCorrelateVariables.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/DeduplicateCorrelateVariables.java
+@@ -16,8 +16,8 @@
+  */
+ package org.apache.calcite.sql2rel;
+ 
+-import org.apache.calcite.rel.RelHomogeneousShuttle;
+ import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.RelShuttleImpl;
+ import org.apache.calcite.rel.core.CorrelationId;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCorrelVariable;
+@@ -31,14 +31,13 @@ import com.google.common.collect.ImmutableSet;
+  * Rewrites relations to ensure the same correlation is referenced by the same
+  * correlation variable.
+  */
+-public class DeduplicateCorrelateVariables extends RelHomogeneousShuttle {
++public class DeduplicateCorrelateVariables extends RelShuttleImpl {
+   private final RexShuttle dedupRex;
+ 
+   /** Creates a DeduplicateCorrelateVariables. */
+   private DeduplicateCorrelateVariables(RexBuilder builder,
+       CorrelationId canonicalId, ImmutableSet<CorrelationId> alternateIds) {
+-    dedupRex = new DeduplicateCorrelateVariablesShuttle(builder,
+-        canonicalId, alternateIds, this);
++    dedupRex = new DeduplicateCorrelateVariablesShuttle(builder, canonicalId, alternateIds, true);
+   }
+ 
+   /**
+@@ -52,9 +51,8 @@ public class DeduplicateCorrelateVariables extends RelHomogeneousShuttle {
+             ImmutableSet.copyOf(alternateIds)));
+   }
+ 
+-  @Override public RelNode visit(RelNode other) {
+-    RelNode next = super.visit(other);
+-    return next.accept(dedupRex);
++  @Override public RelNode doLeave(RelNode other) {
++    return super.doLeave(other.accept(dedupRex));
+   }
+ 
+   /**
+@@ -64,15 +62,15 @@ public class DeduplicateCorrelateVariables extends RelHomogeneousShuttle {
+     private final RexBuilder builder;
+     private final CorrelationId canonicalId;
+     private final ImmutableSet<CorrelationId> alternateIds;
+-    private final DeduplicateCorrelateVariables shuttle;
++    private final boolean lookInside;
+ 
+     private DeduplicateCorrelateVariablesShuttle(RexBuilder builder,
+         CorrelationId canonicalId, ImmutableSet<CorrelationId> alternateIds,
+-        DeduplicateCorrelateVariables shuttle) {
++        boolean lookInside) {
+       this.builder = builder;
+       this.canonicalId = canonicalId;
+       this.alternateIds = alternateIds;
+-      this.shuttle = shuttle;
++      this.lookInside = lookInside;
+     }
+ 
+     @Override public RexNode visitCorrelVariable(RexCorrelVariable variable) {
+@@ -84,7 +82,9 @@ public class DeduplicateCorrelateVariables extends RelHomogeneousShuttle {
+     }
+ 
+     @Override public RexNode visitSubQuery(RexSubQuery subQuery) {
+-      if (shuttle != null) {
++      if (lookInside) {
++        DeduplicateCorrelateVariables shuttle
++            = new DeduplicateCorrelateVariables(builder, canonicalId, alternateIds);
+         RelNode r = subQuery.rel.accept(shuttle); // look inside sub-queries
+         if (r != subQuery.rel) {
+           subQuery = subQuery.clone(r);
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 7d9bf1e0a..a0bb5035c 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -27,7 +27,6 @@ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.hep.HepPlanner;
+ import org.apache.calcite.plan.hep.HepProgram;
+ import org.apache.calcite.plan.hep.HepRelVertex;
+-import org.apache.calcite.rel.BiRel;
+ import org.apache.calcite.rel.RelCollation;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.RelShuttleImpl;
+@@ -77,7 +76,6 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+ import org.apache.calcite.tools.RelBuilder;
+ import org.apache.calcite.tools.RelBuilderFactory;
+ import org.apache.calcite.util.Bug;
+-import org.apache.calcite.util.Holder;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Litmus;
+ import org.apache.calcite.util.Pair;
+@@ -105,11 +103,9 @@ import com.google.common.collect.SortedSetMultimap;
+ import org.slf4j.Logger;
+ 
+ import java.math.BigDecimal;
+-import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.Collections;
+-import java.util.Deque;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+@@ -120,8 +116,10 @@ import java.util.Set;
+ import java.util.SortedMap;
+ import java.util.TreeMap;
+ import java.util.TreeSet;
++
+ import javax.annotation.Nonnull;
+ 
++
+ /**
+  * RelDecorrelator replaces all correlated expressions (corExp) in a relational
+  * expression (RelNode) tree with non-correlated expressions that are produced
+@@ -2380,12 +2378,12 @@ public class RelDecorrelator implements ReflectiveVisitor {
+       super(
+           flavor
+               ? operand(LogicalCorrelate.class,
+-                  operand(RelNode.class, any()),
+-                      operand(LogicalProject.class,
+-                          operand(LogicalAggregate.class, any())))
++              operand(RelNode.class, any()),
++              operand(LogicalProject.class,
++                  operand(LogicalAggregate.class, any())))
+               : operand(LogicalCorrelate.class,
+                   operand(RelNode.class, any()),
+-                      operand(LogicalAggregate.class, any())),
++                  operand(LogicalAggregate.class, any())),
+           relBuilderFactory, null);
+       this.flavor = flavor;
+     }
+@@ -2614,8 +2612,21 @@ public class RelDecorrelator implements ReflectiveVisitor {
+     private final Multimap<RelNode, CorRef> mapRefRelToCorRef;
+     private final SortedMap<CorrelationId, RelNode> mapCorToCorRel;
+     private final Map<RexFieldAccess, CorRef> mapFieldAccessToCorRef;
++    int corrIdGenerator = 0;
++
++    private CorelMap() {
++      mapRefRelToCorRef = Multimaps.newSortedSetMultimap(
++          new HashMap<RelNode, Collection<CorRef>>(),
++          new Supplier<TreeSet<CorRef>>() {
++            public TreeSet<CorRef> get() {
++              Bug.upgrade("use MultimapBuilder when we're on Guava-16");
++              return Sets.newTreeSet();
++            }
++          });
++      mapCorToCorRel = new TreeMap<>();
++      mapFieldAccessToCorRef = new HashMap<>();
++    }
+ 
+-    // TODO: create immutable copies of all maps
+     private CorelMap(Multimap<RelNode, CorRef> mapRefRelToCorRef,
+         SortedMap<CorrelationId, RelNode> mapCorToCorRel,
+         Map<RexFieldAccess, CorRef> mapFieldAccessToCorRef) {
+@@ -2637,7 +2648,7 @@ public class RelDecorrelator implements ReflectiveVisitor {
+           && mapRefRelToCorRef.equals(((CorelMap) obj).mapRefRelToCorRef)
+           && mapCorToCorRel.equals(((CorelMap) obj).mapCorToCorRel)
+           && mapFieldAccessToCorRef.equals(
+-              ((CorelMap) obj).mapFieldAccessToCorRef);
++          ((CorelMap) obj).mapFieldAccessToCorRef);
+     }
+ 
+     @Override public int hashCode() {
+@@ -2666,84 +2677,45 @@ public class RelDecorrelator implements ReflectiveVisitor {
+ 
+   /** Builds a {@link org.apache.calcite.sql2rel.RelDecorrelator.CorelMap}. */
+   private static class CorelMapBuilder extends RelShuttleImpl {
+-    final SortedMap<CorrelationId, RelNode> mapCorToCorRel =
+-        new TreeMap<>();
+-
+-    final SortedSetMultimap<RelNode, CorRef> mapRefRelToCorRef =
+-        Multimaps.newSortedSetMultimap(
+-            new HashMap<RelNode, Collection<CorRef>>(),
+-            new Supplier<TreeSet<CorRef>>() {
+-              public TreeSet<CorRef> get() {
+-                Bug.upgrade("use MultimapBuilder when we're on Guava-16");
+-                return Sets.newTreeSet();
+-              }
+-            });
+-
+-    final Map<RexFieldAccess, CorRef> mapFieldAccessToCorVar = new HashMap<>();
+-
+-    final Holder<Integer> offset = Holder.of(0);
+-    int corrIdGenerator = 0;
+ 
+-    final Deque<RelNode> stack = new ArrayDeque<>();
++    private CorelMap map;
++
++    CorelMapBuilder() {
++      map = new CorelMap();
++    }
++
++    CorelMapBuilder(CorelMap map) {
++      this.map = map;
++    }
+ 
+     /** Creates a CorelMap by iterating over a {@link RelNode} tree. */
+     CorelMap build(RelNode... rels) {
+       for (RelNode rel : rels) {
+         stripHep(rel).accept(this);
+       }
+-      return new CorelMap(mapRefRelToCorRef, mapCorToCorRel,
+-          mapFieldAccessToCorVar);
++      return map;
+     }
+ 
+-    @Override public RelNode visit(LogicalJoin join) {
+-      try {
+-        stack.push(join);
+-        join.getCondition().accept(rexVisitor(join));
+-      } finally {
+-        stack.pop();
+-      }
+-      return visitJoin(join);
++    @Override public boolean visitLogicalJoin(LogicalJoin join) {
++      join.getCondition().accept(rexVisitor(join));
++      return true;
+     }
+ 
+-    @Override protected RelNode visitChild(RelNode parent, int i,
+-        RelNode input) {
+-      return super.visitChild(parent, i, stripHep(input));
++    @Override public boolean visitLogicalCorrelate(LogicalCorrelate correlate) {
++      map.mapCorToCorRel.put(correlate.getCorrelationId(), correlate);
++      return true;
+     }
+ 
+-    @Override public RelNode visit(LogicalCorrelate correlate) {
+-      mapCorToCorRel.put(correlate.getCorrelationId(), correlate);
+-      return visitJoin(correlate);
++    @Override public boolean visitLogicalFilter(LogicalFilter filter) {
++      filter.getCondition().accept(rexVisitor(filter));
++      return true;
+     }
+ 
+-    private RelNode visitJoin(BiRel join) {
+-      final int x = offset.get();
+-      visitChild(join, 0, join.getLeft());
+-      offset.set(x + join.getLeft().getRowType().getFieldCount());
+-      visitChild(join, 1, join.getRight());
+-      offset.set(x);
+-      return join;
+-    }
+-
+-    @Override public RelNode visit(final LogicalFilter filter) {
+-      try {
+-        stack.push(filter);
+-        filter.getCondition().accept(rexVisitor(filter));
+-      } finally {
+-        stack.pop();
+-      }
+-      return super.visit(filter);
+-    }
+-
+-    @Override public RelNode visit(LogicalProject project) {
+-      try {
+-        stack.push(project);
+-        for (RexNode node : project.getProjects()) {
+-          node.accept(rexVisitor(project));
+-        }
+-      } finally {
+-        stack.pop();
++    @Override public boolean visitLogicalProject(LogicalProject project) {
++      for (RexNode node : project.getProjects()) {
++        node.accept(rexVisitor(project));
+       }
+-      return super.visit(project);
++      return true;
+     }
+ 
+     private RexVisitorImpl<Void> rexVisitor(final RelNode rel) {
+@@ -2752,26 +2724,26 @@ public class RelDecorrelator implements ReflectiveVisitor {
+           final RexNode ref = fieldAccess.getReferenceExpr();
+           if (ref instanceof RexCorrelVariable) {
+             final RexCorrelVariable var = (RexCorrelVariable) ref;
+-            if (mapFieldAccessToCorVar.containsKey(fieldAccess)) {
++            if (map.mapFieldAccessToCorRef.containsKey(fieldAccess)) {
+               // for cases where different Rel nodes are referring to
+               // same correlation var (e.g. in case of NOT IN)
+               // avoid generating another correlation var
+               // and record the 'rel' is using the same correlation
+-              mapRefRelToCorRef.put(rel,
+-                  mapFieldAccessToCorVar.get(fieldAccess));
++              map.mapRefRelToCorRef.put(rel,
++                  map.mapFieldAccessToCorRef.get(fieldAccess));
+             } else {
+               final CorRef correlation =
+                   new CorRef(var.id, fieldAccess.getField().getIndex(),
+-                      corrIdGenerator++);
+-              mapFieldAccessToCorVar.put(fieldAccess, correlation);
+-              mapRefRelToCorRef.put(rel, correlation);
++                      map.corrIdGenerator++);
++              map.mapFieldAccessToCorRef.put(fieldAccess, correlation);
++              map.mapRefRelToCorRef.put(rel, correlation);
+             }
+           }
+           return super.visitFieldAccess(fieldAccess);
+         }
+ 
+         @Override public Void visitSubQuery(RexSubQuery subQuery) {
+-          subQuery.rel.accept(CorelMapBuilder.this);
++          subQuery.rel.accept(new CorelMapBuilder(map));
+           return super.visitSubQuery(subQuery);
+         }
+       };
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java b/core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java
+index db6588ffc..cd7951273 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelFieldTrimmer.java
+@@ -44,7 +44,6 @@ import org.apache.calcite.rel.type.RelDataTypeImpl;
+ import org.apache.calcite.rex.RexBuilder;
+ import org.apache.calcite.rex.RexCorrelVariable;
+ import org.apache.calcite.rex.RexDynamicParam;
+-import org.apache.calcite.rex.RexFieldAccess;
+ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexPermuteInputsShuttle;
+@@ -140,7 +139,7 @@ public class RelFieldTrimmer implements ReflectiveVisitor {
+     this(validator,
+         RelBuilder.proto(projectFactory, filterFactory, joinFactory,
+             semiJoinFactory, sortFactory, aggregateFactory, setOpFactory)
+-        .create(cluster, null));
++            .create(cluster, null));
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -200,16 +199,15 @@ public class RelFieldTrimmer implements ReflectiveVisitor {
+     // fields.
+     for (final CorrelationId correlation : rel.getVariablesSet()) {
+       rel.accept(
+-          new CorrelationReferenceFinder() {
+-            protected RexNode handle(RexFieldAccess fieldAccess) {
+-              final RexCorrelVariable v =
+-                  (RexCorrelVariable) fieldAccess.getReferenceExpr();
+-              if (v.id.equals(correlation)) {
+-                fieldsUsedBuilder.set(fieldAccess.getField().getIndex());
+-              }
+-              return fieldAccess;
++          new CorrelationReferenceFinder((fieldAccess) -> {
++            final RexCorrelVariable v =
++                (RexCorrelVariable) fieldAccess.getReferenceExpr();
++            if (v.id.equals(correlation)) {
++              fieldsUsedBuilder.set(fieldAccess.getField().getIndex());
+             }
+-          });
++            return fieldAccess;
++          })
++      );
+     }
+ 
+     return dispatchTrimFields(input, fieldsUsedBuilder.build(), extraFields);
+@@ -295,29 +293,28 @@ public class RelFieldTrimmer implements ReflectiveVisitor {
+     final RexBuilder rexBuilder = relBuilder.getRexBuilder();
+     for (final CorrelationId correlation : r.getVariablesSet()) {
+       r = r.accept(
+-          new CorrelationReferenceFinder() {
+-            protected RexNode handle(RexFieldAccess fieldAccess) {
+-              final RexCorrelVariable v =
+-                  (RexCorrelVariable) fieldAccess.getReferenceExpr();
+-              if (v.id.equals(correlation)
+-                  && v.getType().getFieldCount() == mapping.getSourceCount()) {
+-                final int old = fieldAccess.getField().getIndex();
+-                final int new_ = mapping.getTarget(old);
+-                final RelDataTypeFactory.Builder typeBuilder =
+-                    relBuilder.getTypeFactory().builder();
+-                for (int target : Util.range(mapping.getTargetCount())) {
+-                  typeBuilder.add(
+-                      v.getType().getFieldList().get(mapping.getSource(target)));
+-                }
+-                final RexNode newV =
+-                    rexBuilder.makeCorrel(typeBuilder.build(), v.id);
+-                if (old != new_) {
+-                  return rexBuilder.makeFieldAccess(newV, new_);
+-                }
++          new CorrelationReferenceFinder((fieldAccess) -> {
++            final RexCorrelVariable v =
++                (RexCorrelVariable) fieldAccess.getReferenceExpr();
++            if (v.id.equals(correlation)
++                && v.getType().getFieldCount() == mapping.getSourceCount()) {
++              final int old = fieldAccess.getField().getIndex();
++              final int new_ = mapping.getTarget(old);
++              final RelDataTypeFactory.Builder typeBuilder =
++                  relBuilder.getTypeFactory().builder();
++              for (int target : Util.range(mapping.getTargetCount())) {
++                typeBuilder.add(
++                    v.getType().getFieldList().get(mapping.getSource(target)));
++              }
++              final RexNode newV =
++                  rexBuilder.makeCorrel(typeBuilder.build(), v.id);
++              if (old != new_) {
++                return rexBuilder.makeFieldAccess(newV, new_);
+               }
+-              return fieldAccess;
+             }
+-          });
++            return fieldAccess;
++          })
++      );
+     }
+     return new TrimResult(r, mapping);
+   }
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterExtendedTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterExtendedTest.java
+index 2deab9db8..ba5bfb6c8 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterExtendedTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterExtendedTest.java
+@@ -66,9 +66,9 @@ public class SqlToRelConverterExtendedTest extends SqlToRelConverterTest {
+     // Find the schema. If there are no tables in the plan, we won't need one.
+     final RelOptSchema[] schemas = {null};
+     rel.accept(new RelShuttleImpl() {
+-      @Override public RelNode visit(TableScan scan) {
++      @Override public boolean visitTableScan(TableScan scan) {
+         schemas[0] = scan.getTable().getRelOptSchema();
+-        return super.visit(scan);
++        return false;
+       }
+     });
+ 

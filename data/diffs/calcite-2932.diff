@@ -1,0 +1,234 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+index f3460b4c5..532da8e95 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJson.java
+@@ -45,6 +45,7 @@ import org.apache.calcite.rex.RexLiteral;
+ import org.apache.calcite.rex.RexNode;
+ import org.apache.calcite.rex.RexOver;
+ import org.apache.calcite.rex.RexSlot;
++import org.apache.calcite.rex.RexSubQuery;
+ import org.apache.calcite.rex.RexWindow;
+ import org.apache.calcite.rex.RexWindowBound;
+ import org.apache.calcite.rex.RexWindowBounds;
+@@ -66,6 +67,8 @@ import org.apache.calcite.util.Util;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
++import org.checkerframework.checker.initialization.qual.NotOnlyInitialized;
++import org.checkerframework.checker.initialization.qual.UnknownInitialization;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.checkerframework.checker.nullness.qual.PolyNull;
+ 
+@@ -93,6 +96,8 @@ public class RelJson {
+   private final Map<String, Constructor> constructorMap = new HashMap<>();
+   private final @Nullable JsonBuilder jsonBuilder;
+   private final InputTranslator inputTranslator;
++  private @NotOnlyInitialized @Nullable RelJsonWriter relJsonWriter;
++  private @NotOnlyInitialized @Nullable RelJsonReader relJsonReader;
+ 
+   public static final List<String> PACKAGES =
+       ImmutableList.of(
+@@ -122,10 +127,32 @@ public class RelJson {
+     return new RelJson(jsonBuilder, inputTranslator);
+   }
+ 
++  /** Returns a RelJson with a given RelJsonReader. */
++  @SuppressWarnings("initialization.invalid.field.write.initialized")
++  public RelJson withRelJsonReader(@UnknownInitialization RelJsonReader relJsonReader) {
++    this.relJsonReader = relJsonReader;
++    return this;
++  }
++
++  /** Returns a RelJson with a given RelJsonWriter. */
++  @SuppressWarnings("initialization.invalid.field.write.initialized")
++  public RelJson withRelJsonWriter(@UnknownInitialization RelJsonWriter relJsonWriter) {
++    this.relJsonWriter = relJsonWriter;
++    return this;
++  }
++
+   private JsonBuilder jsonBuilder() {
+     return requireNonNull(jsonBuilder, "jsonBuilder");
+   }
+ 
++  private RelJsonWriter relJsonWriter() {
++    return requireNonNull(relJsonWriter, "relJsonWriter");
++  }
++
++  private RelJsonReader relJsonReader() {
++    return requireNonNull(relJsonReader, "relJsonReader");
++  }
++
+   @SuppressWarnings("unchecked")
+   private static <T extends Object> T get(Map<String, ? extends @Nullable Object> map,
+       String key) {
+@@ -540,6 +567,14 @@ public class RelJson {
+           map.put("type", toJson(node.getType()));
+           map.put("window", toJson(over.getWindow()));
+         }
++        if (call instanceof RexSubQuery) {
++          RexSubQuery subQuery = (RexSubQuery) node;
++          List<@Nullable Object> inputs = relJsonWriter()
++              .explainRelNodes(ImmutableList.of(subQuery.rel));
++          assert inputs.size() == 1;
++          map.put("rel", inputs.get(0));
++          map.put("type", toJson(node.getType()));
++        }
+         return map;
+       }
+       throw new UnsupportedOperationException("unknown rex " + node);
+@@ -660,6 +695,11 @@ public class RelJson {
+           } else {
+             type = rexBuilder.deriveReturnType(operator, rexOperands);
+           }
++
++          if (map.get("rel") != null) {
++            final RelNode rel = relJsonReader().readRel((String) requireNonNull(map.get("rel")));
++            return new RexSubQuery(type, operator, ImmutableList.copyOf(rexOperands), rel);
++          }
+           return rexBuilder.makeCall(type, operator, rexOperands);
+         }
+       }
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
+index 165a29fe9..b84ff6f37 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonReader.java
+@@ -68,7 +68,7 @@ public class RelJsonReader {
+ 
+   private final RelOptCluster cluster;
+   private final RelOptSchema relOptSchema;
+-  private final RelJson relJson = new RelJson(null);
++  private final RelJson relJson;
+   private final Map<String, RelNode> relMap = new LinkedHashMap<>();
+   private @Nullable RelNode lastRel;
+ 
+@@ -76,6 +76,8 @@ public class RelJsonReader {
+       Schema schema) {
+     this.cluster = cluster;
+     this.relOptSchema = relOptSchema;
++    this.relJson = new RelJson(null)
++        .withRelJsonReader(this);
+     Util.discard(schema);
+   }
+ 
+@@ -108,10 +110,21 @@ public class RelJsonReader {
+     }
+   }
+ 
++  /**
++   * Read a RelNode with a given rel id.
++   */
++  public RelNode readRel(String id) {
++    return lookupInput(id);
++  }
++
+   private void readRel(final Map<String, Object> jsonRel) {
+     String id = (String) requireNonNull(jsonRel.get("id"), "jsonRel.id");
+     String type = (String) requireNonNull(jsonRel.get("relOp"), "jsonRel.relOp");
+     Constructor constructor = relJson.getConstructor(type);
++
++    // Copy a local reference, because the lastRel will change
++    // when we encounter a RexSubQuery
++    final RelNode localLastNode = lastRel;
+     RelInput input = new RelInput() {
+       @Override public RelOptCluster getCluster() {
+         return cluster;
+@@ -139,7 +152,7 @@ public class RelJsonReader {
+       @Override public List<RelNode> getInputs() {
+         final List<String> jsonInputs = getStringList("inputs");
+         if (jsonInputs == null) {
+-          return ImmutableList.of(requireNonNull(lastRel, "lastRel"));
++          return ImmutableList.of(requireNonNull(localLastNode, "localLastNode"));
+         }
+         final ImmutableList.Builder<RelNode> inputs = new ImmutableList.Builder<>();
+         for (String jsonInput : jsonInputs) {
+diff --git a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonWriter.java b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonWriter.java
+index 964a94552..2ee90f012 100644
+--- a/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonWriter.java
++++ b/core/src/main/java/org/apache/calcite/rel/externalize/RelJsonWriter.java
+@@ -56,7 +56,8 @@ public class RelJsonWriter implements RelWriter {
+   public RelJsonWriter(JsonBuilder jsonBuilder) {
+     this.jsonBuilder = jsonBuilder;
+     relList = this.jsonBuilder.list();
+-    relJson = new RelJson(this.jsonBuilder);
++    relJson = new RelJson(this.jsonBuilder)
++        .withRelJsonWriter(this);
+   }
+ 
+   //~ Methods ------------------------------------------------------------------
+@@ -90,6 +91,13 @@ public class RelJsonWriter implements RelWriter {
+     map.put(name, relJson.toJson(value));
+   }
+ 
++  /**
++   * Explain a list of RelNode to JSON, and returns the id for each RelNode.
++   */
++  public List<@Nullable Object> explainRelNodes(List<RelNode> rels) {
++    return explainInputs(rels);
++  }
++
+   private List<@Nullable Object> explainInputs(List<RelNode> inputs) {
+     final List<@Nullable Object> list = jsonBuilder.list();
+     for (RelNode input : inputs) {
+diff --git a/core/src/main/java/org/apache/calcite/rex/RexSubQuery.java b/core/src/main/java/org/apache/calcite/rex/RexSubQuery.java
+index 3bb6f2892..155ac8989 100644
+--- a/core/src/main/java/org/apache/calcite/rex/RexSubQuery.java
++++ b/core/src/main/java/org/apache/calcite/rex/RexSubQuery.java
+@@ -37,12 +37,20 @@ import java.util.List;
+ import java.util.Objects;
+ 
+ /**
+- * Scalar expression that represents an IN, EXISTS or scalar sub-query.
++ * Scalar expression that represents a sub-query such as IN, EXISTS or scalar sub-query.
+  */
+ public class RexSubQuery extends RexCall {
+   public final RelNode rel;
+ 
+-  private RexSubQuery(RelDataType type, SqlOperator op,
++  /**
++   * The constructor is mainly used when the RexNode is deserialized from JSON
++   * in {@link org.apache.calcite.rel.externalize.RelJsonReader}.
++   *
++   * <p> For other purposes, you should use the static methods, e.g.
++   * {@link RexSubQuery#in(RelNode, ImmutableList)}, {@link RexSubQuery#exists(RelNode)},
++   * {@link RexSubQuery#scalar(RelNode)}.
++   */
++  public RexSubQuery(RelDataType type, SqlOperator op,
+       ImmutableList<RexNode> operands, RelNode rel) {
+     super(type, op, operands);
+     this.rel = rel;
+diff --git a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+index 798be9dad..39a6f9a56 100644
+--- a/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
++++ b/core/src/test/java/org/apache/calcite/plan/RelWriterTest.java
+@@ -1000,15 +1000,28 @@ class RelWriterTest {
+   }
+ 
+   @Test void testProjectionWithCorrelationVariables() {
++    // Equivalent SQL:
++    // SELECT ename, (SELECT ename) FROM emp
++    final Holder<RexCorrelVariable> v = Holder.empty();
+     final Function<RelBuilder, RelNode> relFn = b -> b.scan("EMP")
++        .variable(v)
+         .project(
+-            ImmutableList.of(b.field("ENAME")),
++            ImmutableList.of(
++                b.field("ENAME"), b.scalarQuery(b1 ->
++                b1.values(new String[]{"col"}, 1)
++                    .project(b.field(v.get(), "ENAME"))
++                    .build()
++            )),
+             ImmutableList.of("ename"),
+             true,
+-            ImmutableSet.of(b.getCluster().createCorrel()))
++            ImmutableSet.of(v.get().id))
+         .build();
+ 
+-    final String expected = "LogicalProject(variablesSet=[[$cor0]], ename=[$1])\n"
++    final String expected = "LogicalProject(variablesSet=[[$cor0]], "
++        + "ename=[$1], $f1=[$SCALAR_QUERY({\n"
++        + "LogicalProject($f0=[$cor0.ENAME])\n"
++        + "  LogicalValues(tuples=[[{ 1 }]])\n"
++        + "})])\n"
+         + "  LogicalTableScan(table=[[scott, EMP]])\n";
+     relFn(relFn)
+         .assertThatPlan(isLinux(expected));

@@ -1,0 +1,176 @@
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
+index 2165f7292..807466e02 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewAggregateRule.java
+@@ -445,7 +445,9 @@ public abstract class MaterializedViewAggregateRule<C extends MaterializedViewAg
+         viewAggregate.getRowType().getFieldCount() - viewInputFieldCount;
+     int viewAggregateTotalFieldCount =
+         viewAggregate.getRowType().getFieldCount() + rollupNodes.size();
+-    boolean forceRollup = false;
++    // A compensation filter can remove the only row of a global aggregate
++    // view. Aggregate again to produce one row even when the input is empty.
++    boolean forceRollup = queryAggregate.hasEmptyGroup() && input instanceof Filter;
+     Mapping aggregateMapping =
+         Mappings.create(MappingType.FUNCTION,
+             queryAggregate.getRowType().getFieldCount(),
+diff --git a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+index 28da23359..519e83abb 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
++++ b/core/src/main/java/org/apache/calcite/rel/rules/materialize/MaterializedViewRule.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.rel.core.Join;
+ import org.apache.calcite.rel.core.JoinRelType;
+ import org.apache.calcite.rel.core.Project;
+ import org.apache.calcite.rel.core.TableScan;
++import org.apache.calcite.rel.core.Values;
+ import org.apache.calcite.rel.metadata.RelMetadataQuery;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+@@ -470,6 +471,17 @@ public abstract class MaterializedViewRule<C extends MaterializedViewRule.Config
+               RexNode newPred =
+                   simplify.simplifyUnknownAsFalse(viewCompensationPred);
+               viewWithFilter = builder.push(view).filter(newPred).build();
++              if (viewWithFilter instanceof Values) {
++                // An always-false predicate becomes an empty Values. It cannot
++                // replace a global aggregate, which must return one row when
++                // its input is empty. Otherwise the query returns no rows.
++                if (node instanceof Aggregate && ((Aggregate) node).hasEmptyGroup()) {
++                  continue;
++                }
++                final RelNode replaced = topProject != null ? topProject : node;
++                call.transformTo(builder.values(replaced.getRowType()).build());
++                return;
++              }
+               // No need to do anything if it's a leaf node.
+               if (viewWithFilter.getInputs().isEmpty()) {
+                 call.transformTo(viewWithFilter);
+diff --git a/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java b/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
+index 644444634..404461afe 100644
+--- a/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
++++ b/core/src/test/java/org/apache/calcite/test/MaterializedViewRelOptRulesTest.java
+@@ -19,6 +19,7 @@ package org.apache.calcite.test;
+ import org.apache.calcite.adapter.enumerable.EnumerableConvention;
+ import org.apache.calcite.plan.RelOptMaterialization;
+ import org.apache.calcite.plan.RelOptPlanner;
++import org.apache.calcite.plan.RelOptRule;
+ import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitSet;
+ import org.apache.calcite.plan.hep.HepPlanner;
+@@ -1384,6 +1385,118 @@ class MaterializedViewRelOptRulesTest {
+         .ok();
+   }
+ 
++  /** Applies the given materialized-view rules, before other rules can reduce
++   * the compensating predicate or remove the aggregate. The aggregate rule is
++   * used when no rule is given. */
++  private static MaterializedViewFixture aggregateSql(String view, String query,
++      RelOptRule... rules) {
++    final RelOptRule[] viewRules = rules.length == 0
++        ? new RelOptRule[] {MaterializedViewRules.AGGREGATE}
++        : rules;
++    final MaterializedViewTester tester = new MaterializedViewTester() {
++      @Override protected List<RelNode> optimize(RelNode queryRel,
++          List<RelOptMaterialization> materializationList) {
++        final HepProgramBuilder program = new HepProgramBuilder();
++        for (RelOptRule rule : viewRules) {
++          program.addRuleInstance(rule);
++        }
++        final HepPlanner planner = new HepPlanner(program.build());
++        materializationList.forEach(planner::addMaterialization);
++        planner.setRoot(queryRel);
++        return ImmutableList.of(planner.findBestExp());
++      }
++    };
++    return MaterializedViewFixture.create(query, tester)
++        .withMaterializations(ImmutableList.of(Pair.of(view, "MV0")));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8024">[CALCITE-8024]
++   * MaterializedViewAggregateRule may return no rows for a global aggregate
++   * with a compensation filter</a>.
++   *
++   * <p>Even if the compensation filter removes the only row of the view,
++   * the query must return one row with count zero and sum null. */
++  @Test void testGlobalAggregateWithCompensation() {
++    final String view = "select count(*) as c, sum(\"empid\") as s from \"emps\"";
++    aggregateSql(view, view + " where abs(-1) = 2")
++        .checkingThatResultContains(
++            "LogicalAggregate(group=[{}], C=[$SUM0($0)], S=[SUM($1)])",
++            "LogicalFilter", "EnumerableTableScan(table=[[hr, MV0]])")
++        .ok();
++  }
++
++  /** A filter simplified to empty values must not replace a global aggregate. */
++  @Test void testGlobalAggregateWithFalseCompensation() {
++    final String view = "select count(*) as c from \"emps\"";
++    aggregateSql(view, view + " where false").noMat();
++  }
++
++  /** An always-true predicate needs no compensation, so the view answers
++   * the global aggregate directly. */
++  @Test void testGlobalAggregateWithTrueCompensation() {
++    final String view = "select count(*) as c from \"emps\"";
++    aggregateSql(view, view + " where 1 = 1").ok();
++  }
++
++  /** An empty compensation result replaces a grouped aggregate with empty
++   * values of the query's row type, not the view's. */
++  @Test void testGroupedAggregateWithFalseCompensation() {
++    final String view = "select \"deptno\", count(*) as c, sum(\"empid\") as s"
++        + " from \"emps\" group by \"deptno\"";
++    aggregateSql(view,
++        "select \"deptno\", count(*) from \"emps\" where false group by \"deptno\"")
++        .checkingThatResultContains("LogicalValues(tuples=[[]])")
++        .ok();
++    aggregateSql(view,
++        "select \"deptno\", count(*) + 1 from \"emps\" where false group by \"deptno\"",
++        MaterializedViewRules.PROJECT_AGGREGATE)
++        .checkingThatResultContains("LogicalValues(tuples=[[]])")
++        .ok();
++  }
++
++  /** AVG cannot be rolled up, so a compensation filter makes the view unusable.
++   * The same view still answers the query when no filter has to be added. */
++  @Test void testGlobalAvgWithCompensation() {
++    final String view = "select avg(\"empid\") as a from \"emps\"";
++    aggregateSql(view, view).ok();
++    aggregateSql(view, view + " where abs(-1) = 2").noMat();
++  }
++
++  /** A distinct count can be reused directly, but cannot be rolled up. */
++  @Test void testGlobalDistinctCountWithCompensation() {
++    final String view = "select count(distinct \"deptno\") as c from \"emps\"";
++    aggregateSql(view, view).ok();
++    aggregateSql(view, view + " where abs(-1) = 2").noMat();
++  }
++
++  /** The same compensation applies when the global aggregate reads an
++   * inner join. */
++  @Test void testGlobalAggregateOnInnerJoinWithCompensation() {
++    final String view = "select count(*) as c from \"emps\""
++        + " join \"depts\" using (\"deptno\")";
++    aggregateSql(view, view + " where abs(-1) = 2")
++        .checkingThatResultContains(
++            "LogicalAggregate(group=[{}], C=[$SUM0($0)])",
++            "LogicalFilter", "EnumerableTableScan(table=[[hr, MV0]])")
++        .ok();
++    aggregateSql(view, view + " where false").noMat();
++  }
++
++  /** A project above the aggregate still passes that aggregate to the rule,
++   * so the empty compensation result is rejected and a retained filter is
++   * rolled up. */
++  @Test void testProjectOnGlobalAggregateWithCompensation() {
++    final String view = "select count(*) as c from \"emps\"";
++    aggregateSql(view, "select count(*) + 1 as n from \"emps\" where abs(-1) = 2",
++        MaterializedViewRules.PROJECT_AGGREGATE)
++        .checkingThatResultContains("$SUM0", "EnumerableTableScan(table=[[hr, MV0]])")
++        .ok();
++    aggregateSql(view, "select count(*) + 1 as n from \"emps\" where false",
++        MaterializedViewRules.PROJECT_AGGREGATE)
++        .noMat();
++  }
++
+   @Test public void testNpeInSplitFilterOfSubstitutionVisitor() {
+     sql("select \"col1\", \"col2\""
+             + " from \"nullables\""

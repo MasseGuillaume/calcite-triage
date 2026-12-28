@@ -1,0 +1,697 @@
+diff --git a/core/src/main/codegen/templates/Parser.jj b/core/src/main/codegen/templates/Parser.jj
+index be05d9c2e..5f6ebdd91 100644
+--- a/core/src/main/codegen/templates/Parser.jj
++++ b/core/src/main/codegen/templates/Parser.jj
+@@ -83,6 +83,7 @@ import org.apache.calcite.sql.SqlTimeLiteral;
+ import org.apache.calcite.sql.SqlTimestampLiteral;
+ import org.apache.calcite.sql.SqlUnnestOperator;
+ import org.apache.calcite.sql.SqlUpdate;
++import org.apache.calcite.sql.SqlUpdatability;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.SqlWindow;
+ import org.apache.calcite.sql.SqlWith;
+@@ -1017,6 +1018,7 @@ SqlSelect SqlSelect() :
+     final SqlNode having;
+     final SqlNodeList windowDecls;
+     final Span s;
++    final SqlNode updatability;
+ }
+ {
+     <SELECT>
+@@ -1047,6 +1049,7 @@ SqlSelect SqlSelect() :
+         groupBy = GroupByOpt()
+         having = HavingOpt()
+         windowDecls = WindowOpt()
++        updatability = UpdatabilityOpt()
+     |
+         E() {
+             fromClause = null;
+@@ -1054,12 +1057,13 @@ SqlSelect SqlSelect() :
+             groupBy = null;
+             having = null;
+             windowDecls = null;
++            updatability = null;
+         }
+     )
+     {
+         return new SqlSelect(s.end(this), keywordList,
+             new SqlNodeList(selectList, Span.of(selectList).pos()),
+-            fromClause, where, groupBy, having, windowDecls, null, null, null);
++            fromClause, where, groupBy, having, windowDecls, null, null, null, updatability);
+     }
+ }
+ 
+@@ -1789,6 +1793,32 @@ SqlNode FromClause() :
+     }
+ }
+ 
++/**
++ * Parses the optional updatability clause.
++ *
++ * <p>SELECT ... FOR UPDATE OF table [, table].
++ */
++SqlNode UpdatabilityOpt() :
++{
++    SqlNodeList list = null;
++}
++{    
++    (
++        <FOR> <UPDATE> 
++        [
++            <OF>
++            list = NonParenthesizedSimpleExpressionList(ExprContext.ACCEPT_NON_QUERY)
++        ]
++    )
++    {
++        return new SqlUpdatability(list, getPos());
++    }
++|
++    {
++        return null;
++    }
++}
++
+ /**
+  * Parses a table reference in a FROM clause, not lateral unless LATERAL
+  * is explicitly specified.
+@@ -4230,6 +4260,22 @@ void SimpleIdentifierCommaList(List<SqlNode> list) :
+     )*
+ }
+ 
++/**
++ * Parses a comma-separated list of expressions.
++ */
++void SimpleExpressionCommaList(List<SqlNode> list, ExprContext exprContext) :
++{
++    SqlNode expr;
++}
++{
++    expr = Expression(exprContext) {list.add(expr);}
++    (
++        <COMMA> expr = Expression(exprContext) {
++            list.add(expr);
++        }
++    )*
++}
++
+ /**
+   * List of simple identifiers in parentheses. The position extends from the
+   * open parenthesis to the close parenthesis.
+@@ -4247,6 +4293,22 @@ SqlNodeList ParenthesizedSimpleIdentifierList() :
+     }
+ }
+ 
++/**
++  * List of expressions without parentheses.
++  */
++SqlNodeList NonParenthesizedSimpleExpressionList(ExprContext exprContext) :
++{
++    final Span s;
++    final List<SqlNode> list = new ArrayList<SqlNode>();
++}
++{
++    { s = span(); }
++    SimpleExpressionCommaList(list, exprContext)
++    {
++        return new SqlNodeList(list, s.end(this));
++    }
++}
++
+ <#if parser.includeCompoundIdentifier >
+ /**
+  * Parses a compound identifier.
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
+index 7a356facf..7fa6283a0 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcTable.java
+@@ -136,7 +136,7 @@ public class JdbcTable extends AbstractQueryableTable
+             SqlParserPos.ZERO);
+     SqlSelect node =
+         new SqlSelect(SqlParserPos.ZERO, SqlNodeList.EMPTY, selectList,
+-            tableName(), null, null, null, null, null, null, null);
++            tableName(), null, null, null, null, null, null, null, null);
+     final SqlPrettyWriter writer = new SqlPrettyWriter(jdbcSchema.dialect);
+     node.unparse(writer, 0, 0);
+     return writer.toSqlString();
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/TableModify.java b/core/src/main/java/org/apache/calcite/rel/core/TableModify.java
+index 1fc56e6a2..f9408aa82 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/TableModify.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/TableModify.java
+@@ -58,7 +58,7 @@ public abstract class TableModify extends SingleRel {
+    * Enumeration of supported modification operations.
+    */
+   public enum Operation {
+-    INSERT, UPDATE, DELETE, MERGE
++    INSERT, UPDATE, DELETE, MERGE, LOCK
+   }
+ 
+   //~ Instance fields --------------------------------------------------------
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+index 4ee45fdac..6b8c64274 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/RelToSqlConverter.java
+@@ -304,7 +304,7 @@ public class RelToSqlConverter extends SqlImplementor
+             new SqlSelect(POS, null,
+                 new SqlNodeList(values2, POS),
+                 new SqlIdentifier("DUAL", POS), null, null,
+-                null, null, null, null, null));
++                null, null, null, null, null, null));
+       }
+       if (list.size() == 1) {
+         query = list.get(0);
+diff --git a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+index 65085253e..fd6c7db34 100644
+--- a/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
++++ b/core/src/main/java/org/apache/calcite/rel/rel2sql/SqlImplementor.java
+@@ -402,7 +402,7 @@ public abstract class SqlImplementor {
+                 || ((SqlCall) node).getOperator() == SqlStdOperatorTable.VALUES)
+         : node;
+     return new SqlSelect(POS, SqlNodeList.EMPTY, null, node, null, null, null,
+-        SqlNodeList.EMPTY, null, null, null);
++        SqlNodeList.EMPTY, null, null, null, null);
+   }
+ 
+   /** Context for translating a {@link RexNode} expression (within a
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlKind.java b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+index 54b390bd4..4dbeb00f2 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlKind.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlKind.java
+@@ -231,6 +231,12 @@ public enum SqlKind {
+    * MATCH_RECOGNIZE clause
+    */
+   MATCH_RECOGNIZE,
++
++  /**
++   * UPDATABILITY  clause
++   */
++  UPDATABILITY,
++
+   // binary operators
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlProcedureCallOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlProcedureCallOperator.java
+index ef0291425..e3537b45d 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlProcedureCallOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlProcedureCallOperator.java
+@@ -56,6 +56,7 @@ public class SqlProcedureCallOperator extends SqlPrefixOperator {
+         null,
+         null,
+         null,
++        null,
+         null);
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlSelect.java b/core/src/main/java/org/apache/calcite/sql/SqlSelect.java
+index 2c237747d..39fdff1fc 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlSelect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlSelect.java
+@@ -48,6 +48,7 @@ public class SqlSelect extends SqlCall {
+   SqlNodeList orderBy;
+   SqlNode offset;
+   SqlNode fetch;
++  SqlNode updatability;
+   SqlMatchRecognize matchRecognize;
+ 
+   //~ Constructors -----------------------------------------------------------
+@@ -62,7 +63,8 @@ public class SqlSelect extends SqlCall {
+       SqlNodeList windowDecls,
+       SqlNodeList orderBy,
+       SqlNode offset,
+-      SqlNode fetch) {
++      SqlNode fetch,
++      SqlNode updatability) {
+     super(pos);
+     this.keywordList = Objects.requireNonNull(keywordList != null
+         ? keywordList : new SqlNodeList(pos));
+@@ -76,6 +78,7 @@ public class SqlSelect extends SqlCall {
+     this.orderBy = orderBy;
+     this.offset = offset;
+     this.fetch = fetch;
++    this.updatability = updatability;
+   }
+ 
+   //~ Methods ----------------------------------------------------------------
+@@ -90,7 +93,7 @@ public class SqlSelect extends SqlCall {
+ 
+   @Override public List<SqlNode> getOperandList() {
+     return ImmutableNullableList.of(keywordList, selectList, from, where,
+-        groupBy, having, windowDecls, orderBy, offset, fetch);
++        groupBy, having, windowDecls, orderBy, offset, fetch, updatability);
+   }
+ 
+   @Override public void setOperand(int i, SqlNode operand) {
+@@ -125,6 +128,9 @@ public class SqlSelect extends SqlCall {
+     case 9:
+       fetch = operand;
+       break;
++    case 10:
++      updatability = operand;
++      break;
+     default:
+       throw new AssertionError(i);
+     }
+@@ -169,6 +175,14 @@ public class SqlSelect extends SqlCall {
+     this.having = having;
+   }
+ 
++  public SqlNode getUpdatability() {
++    return updatability;
++  }
++
++  public void setUpdatability(SqlNode updatability) {
++    this.updatability = updatability;
++  }
++
+   public final SqlNodeList getSelectList() {
+     return selectList;
+   }
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlSelectOperator.java b/core/src/main/java/org/apache/calcite/sql/SqlSelectOperator.java
+index b5b4a0b15..f711f11bb 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlSelectOperator.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlSelectOperator.java
+@@ -71,7 +71,8 @@ public class SqlSelectOperator extends SqlOperator {
+         (SqlNodeList) operands[6],
+         (SqlNodeList) operands[7],
+         operands[8],
+-        operands[9]);
++        operands[9],
++        operands[10]);
+   }
+ 
+   /**
+@@ -104,6 +105,7 @@ public class SqlSelectOperator extends SqlOperator {
+       SqlNodeList orderBy,
+       SqlNode offset,
+       SqlNode fetch,
++      SqlNode updatability,
+       SqlParserPos pos) {
+     return new SqlSelect(
+         pos,
+@@ -116,7 +118,8 @@ public class SqlSelectOperator extends SqlOperator {
+         windowDecls,
+         orderBy,
+         offset,
+-        fetch);
++        fetch,
++        updatability);
+   }
+ 
+   public <R> void acceptCall(
+@@ -240,6 +243,9 @@ public class SqlSelectOperator extends SqlOperator {
+       writer.endList(orderFrame);
+     }
+     writer.fetchOffset(select.fetch, select.offset);
++    if (select.updatability != null) {
++      select.updatability.unparse(writer, leftPrec, rightPrec);
++    }
+     writer.endList(selectFrame);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlUpdatability.java b/core/src/main/java/org/apache/calcite/sql/SqlUpdatability.java
+new file mode 100644
+index 000000000..7dfe95d16
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/sql/SqlUpdatability.java
+@@ -0,0 +1,77 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.sql;
++
++import org.apache.calcite.sql.parser.SqlParserPos;
++import org.apache.calcite.util.ImmutableNullableList;
++
++import java.util.List;
++import java.util.Objects;
++
++/**
++ * Represents the updatability clause.
++ * SELECT .. FROM ... FOR UPDATE [OF table,table...]
++ */
++public class SqlUpdatability extends SqlCall {
++
++  public static final SqlSpecialOperator OPERATOR =
++      new SqlSpecialOperator("UPDATABILITY", SqlKind.UPDATABILITY) {
++      @Override public SqlCall createCall(SqlLiteral functionQualifier,
++            SqlParserPos pos, SqlNode... operands) {
++          return new SqlUpdatability((SqlNodeList) operands[0], pos);
++        }
++  };
++
++  final SqlNodeList columnNames;
++
++  public SqlUpdatability(SqlNodeList tables, SqlParserPos pos) {
++    super(pos);
++    this.columnNames = Objects.requireNonNull(tables != null
++              ? tables : new SqlNodeList(pos));
++  }
++
++  public SqlNodeList getColumnNames() {
++    return columnNames;
++  }
++
++  @Override public void unparse(SqlWriter writer, int leftPrec, int rightPrec) {
++    writer.keyword("FOR");
++    writer.keyword("UPDATE");
++    if (this.columnNames.size() > 0) {
++      writer.keyword("OF");
++      final SqlWriter.Frame tablesFrame =
++          writer.startList(SqlWriter.FrameTypeEnum.SELECT_LIST);
++      columnNames.commaList(writer);
++      writer.endList(tablesFrame);
++    }
++  }
++
++  @Override public SqlOperator getOperator() {
++    return OPERATOR;
++  }
++
++  @Override public SqlKind getKind() {
++    return SqlKind.UPDATABILITY;
++  }
++
++  @Override public List<SqlNode> getOperandList() {
++    return ImmutableNullableList.of(columnNames);
++  }
++
++}
++
++// End SqlUpdatability.java
+diff --git a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+index e4f6b7fa0..619304f4f 100644
+--- a/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/dialect/MysqlSqlDialect.java
+@@ -115,7 +115,8 @@ public class MysqlSqlDialect extends SqlDialect {
+     final SqlNode operand = ((SqlBasicCall) aggCall).operand(0);
+     final SqlLiteral nullLiteral = SqlLiteral.createNull(SqlParserPos.ZERO);
+     final SqlNode unionOperand = new SqlSelect(SqlParserPos.ZERO, SqlNodeList.EMPTY,
+-        SqlNodeList.of(nullLiteral), null, null, null, null, SqlNodeList.EMPTY, null, null, null);
++        SqlNodeList.of(nullLiteral), null, null, null, null, SqlNodeList.EMPTY, null,
++        null, null, null);
+     // For MySQL, generate
+     //   CASE COUNT(*)
+     //   WHEN 0 THEN NULL
+diff --git a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+index 2d14bd588..7fdda72d1 100644
+--- a/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
++++ b/core/src/main/java/org/apache/calcite/sql/validate/SqlValidatorImpl.java
+@@ -73,6 +73,7 @@ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlSelectKeyword;
+ import org.apache.calcite.sql.SqlSyntax;
+ import org.apache.calcite.sql.SqlUnresolvedFunction;
++import org.apache.calcite.sql.SqlUpdatability;
+ import org.apache.calcite.sql.SqlUpdate;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.SqlWindow;
+@@ -1187,7 +1188,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+             new SqlNodeList(SqlParserPos.ZERO);
+         selectList.add(SqlIdentifier.star(SqlParserPos.ZERO));
+         return new SqlSelect(node.getParserPosition(), null, selectList, node,
+-            null, null, null, null, null, null, null);
++            null, null, null, null, null, null, null, null);
+       }
+ 
+     case ORDER_BY: {
+@@ -1244,7 +1245,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       }
+       return new SqlSelect(SqlParserPos.ZERO, null, selectList, orderBy.query,
+           null, null, null, null, orderList, orderBy.offset,
+-          orderBy.fetch);
++          orderBy.fetch, null);
+     }
+ 
+     case EXPLICIT_TABLE: {
+@@ -1253,7 +1254,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       final SqlNodeList selectList = new SqlNodeList(SqlParserPos.ZERO);
+       selectList.add(SqlIdentifier.star(SqlParserPos.ZERO));
+       return new SqlSelect(SqlParserPos.ZERO, null, selectList, call.operand(0),
+-          null, null, null, null, null, null, null);
++          null, null, null, null, null, null, null, null);
+     }
+ 
+     case DELETE: {
+@@ -1347,7 +1348,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+             call.getCondition());
+     SqlSelect select =
+         new SqlSelect(SqlParserPos.ZERO, null, selectList, outerJoin, null,
+-            null, null, null, null, null, null);
++            null, null, null, null, null, null, null);
+     call.setSourceSelect(select);
+ 
+     // Source for the insert call is a select of the source table
+@@ -1365,7 +1366,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+       final SqlNode insertSource = SqlNode.clone(sourceTableRef);
+       select =
+           new SqlSelect(SqlParserPos.ZERO, null, selectList, insertSource, null,
+-              null, null, null, null, null, null);
++              null, null, null, null, null, null, null);
+       insertCall.setSource(select);
+     }
+   }
+@@ -1430,7 +1431,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+     source =
+         new SqlSelect(SqlParserPos.ZERO, null, selectList, source, null, null,
+-            null, null, null, null, null);
++            null, null, null, null, null, null);
+     source = SqlValidatorUtil.addAlias(source, UPDATE_SRC_ALIAS);
+     SqlMerge mergeCall =
+         new SqlMerge(updateCall.getParserPosition(), target, condition, source,
+@@ -1485,7 +1486,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+               call.getAlias().getSimple());
+     }
+     return new SqlSelect(SqlParserPos.ZERO, null, selectList, sourceTable,
+-        call.getCondition(), null, null, null, null, null, null);
++        call.getCondition(), null, null, null, null, null, null, null);
+   }
+ 
+   /**
+@@ -1506,7 +1507,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+               call.getAlias().getSimple());
+     }
+     return new SqlSelect(SqlParserPos.ZERO, null, selectList, sourceTable,
+-        call.getCondition(), null, null, null, null, null, null);
++        call.getCondition(), null, null, null, null, null, null, null);
+   }
+ 
+   /**
+@@ -3277,6 +3278,7 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     validateGroupClause(select);
+     validateHavingClause(select);
+     validateWindowClause(select);
++    validateUpdatabilityClause(select);
+     handleOffsetFetch(select.getOffset(), select.getFetch());
+ 
+     // Validate the SELECT clause late, because a select item might
+@@ -3662,6 +3664,16 @@ public class SqlValidatorImpl implements SqlValidatorWithHints {
+     }
+   }
+ 
++  protected void validateUpdatabilityClause(SqlSelect select) {
++    final SqlUpdatability updatability = (SqlUpdatability) select.getUpdatability();
++    if (updatability == null || updatability.getColumnNames().getList().isEmpty()) {
++      return;
++    }
++    SqlValidatorScope selectScope = getSelectScope(select);
++    for (SqlNode node : updatability.getColumnNames().getList()) {
++      node.validateExpr(this, selectScope);
++    }
++  }
+   protected void validateWindowClause(SqlSelect select) {
+     final SqlNodeList windowList = select.getWindowList();
+     @SuppressWarnings("unchecked") final List<SqlWindow> windows =
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+index 0d61247d3..9a187d729 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/SqlToRelConverter.java
+@@ -197,6 +197,8 @@ import java.util.Objects;
+ import java.util.Set;
+ import java.util.TreeSet;
+ import java.util.function.Supplier;
++import org.apache.calcite.rel.core.TableModify;
++import org.apache.calcite.sql.SqlUpdatability;
+ 
+ import static org.apache.calcite.sql.SqlUtil.stripAs;
+ 
+@@ -619,7 +621,11 @@ public class SqlToRelConverter {
+     final SqlValidatorScope selectScope = validator.getWhereScope(select);
+     final Blackboard bb = createBlackboard(selectScope, null, top);
+     convertSelectImpl(bb, select);
+-    return bb.root;
++    if (select.getUpdatability() == null) { 
++        return bb.root;
++    }
++    // wrap this SELECT with a TableModify of type 'LOCK'
++    return convertToLockTable(bb, select);
+   }
+ 
+   /**
+@@ -675,6 +681,14 @@ public class SqlToRelConverter {
+         select.getFetch());
+     bb.setRoot(bb.root, true);
+   }
++  
++  private RelNode convertToLockTable(Blackboard bb, SqlSelect select) {
++      SqlValidatorScope whereScope = validator.getWhereScope(select);      
++      RelOptTable targetTable = getTargetTable(select);
++      return LogicalTableModify.create(targetTable,
++              catalogReader, bb.root, TableModify.Operation.LOCK,
++              Collections.emptyList(), Collections.emptyList(), true);
++  }
+ 
+   /**
+    * Having translated 'SELECT ... FROM ... [GROUP BY ...] [HAVING ...]', adds
+diff --git a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+index c3459f059..e1580f514 100644
+--- a/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/parser/SqlParserTest.java
+@@ -702,6 +702,30 @@ public class SqlParserTest {
+             + "FROM `EMP`");
+   }
+ 
++  @Test public void testUpdatabilityWithoutTables() {
++    check("select * from emp as e (empno, gender) where true"
++            + " for update",
++        "SELECT *\n"
++            + "FROM `EMP` AS `E` (`EMPNO`, `GENDER`)\n"
++            + "WHERE TRUE FOR UPDATE");
++  }
++
++  @Test public void testUpdatabilityWithTables() {
++    check("select * from emp as e (empno, gender) where true"
++            + " for update of emp",
++        "SELECT *\n"
++            + "FROM `EMP` AS `E` (`EMPNO`, `GENDER`)\n"
++            + "WHERE TRUE FOR UPDATE OF `EMP`");
++  }
++
++  @Test public void testUpdatabilityWithColumNames() {
++    check("select * from emp as e (empno, gender) where true"
++            + " for update of emp.empno, emp.gender",
++        "SELECT *\n"
++            + "FROM `EMP` AS `E` (`EMPNO`, `GENDER`)\n"
++            + "WHERE TRUE FOR UPDATE OF `EMP`.`EMPNO`, `EMP`.`GENDER`");
++  }
++
+   @Test public void testDerivedColumnList() {
+     check("select * from emp as e (empno, gender) where true",
+         "SELECT *\n"
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+index c8476be57..5adf5c572 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlAdvisorTest.java
+@@ -293,6 +293,7 @@ public class SqlAdvisorTest extends SqlValidatorTestCase {
+           "KEYWORD(EXCEPT)",
+           "KEYWORD(MINUS)",
+           "KEYWORD(FETCH)",
++          "KEYWORD(FOR)",
+           "KEYWORD(OFFSET)",
+           "KEYWORD(LIMIT)",
+           "KEYWORD(GROUP)",
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+index 2fd4dbec8..a80c1a951 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelConverterTest.java
+@@ -2799,6 +2799,13 @@ public class SqlToRelConverterTest extends SqlToRelTestBase {
+         + ") AS T";
+     sql(sql).ok();
+   }
++  
++  @Test public void testUpdatability() {
++    final String sql = "SELECT *\n"
++        + "FROM emp\n"
++        + "FOR UPDATE";
++    sql(sql).ok();
++  }
+ 
+   /** Test case for
+    * <a href="https://issues.apache.org/jira/browse/CALCITE-2323">[CALCITE-2323]
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+index 6f422bd38..b6ea4949a 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlValidatorTest.java
+@@ -10667,6 +10667,33 @@ public class SqlValidatorTest extends SqlValidatorTestCase {
+     sql("select * from emp_r join dept_r on (^emp_r.slackingmin^ = dept_r.slackingmin)")
+             .fails(onError);
+   }
++
++  @Test public void testSelectForUpdate() {
++    sql("select empno from emp\n"
++        + "for update")
++        .ok();
++
++    sql("select empno from emp\n"
++        + "for update of ^badref^")
++        .fails("Column 'BADREF' not found in any table");
++
++    sql("select empno from emp\n"
++        + "for update of emp.empno")
++        .ok();
++
++    sql("select empno from emp\n"
++        + "for update of empno")
++        .ok();
++
++    sql("select empno from emp\n"
++        + "for update of emp.^badref^")
++        .fails("Column 'BADREF' not found in table 'EMP'");
++
++//    sql("select empno from emp\n"
++//        + "for update of emp")
++//        .ok();
++
++  }
+ }
+ 
+ // End SqlValidatorTest.java
+diff --git a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+index 51d6855af..b9323325a 100644
+--- a/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
++++ b/core/src/test/resources/org/apache/calcite/test/SqlToRelConverterTest.xml
+@@ -5204,6 +5204,20 @@ LogicalProject(EMPNO=[$0])
+       LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+     LogicalAggregate(group=[{0}])
+       LogicalValues(tuples=[[{ 130 }, { 131 }, { 132 }, { 133 }, { 134 }]])
++]]>
++        </Resource>
++    </TestCase>
++<TestCase name="testUUpdatability">
++        <Resource name="sql">
++            <![CDATA[SELECT *
++FROM emp
++FOR UPDATE]]>
++        </Resource>
++        <Resource name="plan">
++            <![CDATA[
++LogicalTableModify(table=[[CATALOG, SALES, EMP]], operation=[LOCK], flattened=[true])
++  LogicalProject(EMPNO=[$0], ENAME=[$1], JOB=[$2], MGR=[$3], HIREDATE=[$4], SAL=[$5], COMM=[$6], DEPTNO=[$7], SLACKER=[$8])
++    LogicalTableScan(table=[[CATALOG, SALES, EMP]])
+ ]]>
+         </Resource>
+     </TestCase>
+diff --git a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+index d35e7cc10..0c8d4b3f0 100644
+--- a/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
++++ b/server/src/main/java/org/apache/calcite/sql/ddl/SqlDdlNodes.java
+@@ -200,7 +200,7 @@ public class SqlDdlNodes {
+                 .addAll(columnList)
+                 .build());
+     return new SqlSelect(p, null, selectList, from, null, null, null, null,
+-        null, null, null);
++        null, null, null, null);
+   }
+ 
+   /** Populates the table called {@code name} by executing {@code query}. */

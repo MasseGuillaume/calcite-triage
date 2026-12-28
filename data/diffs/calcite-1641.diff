@@ -1,0 +1,1153 @@
+diff --git a/core/src/main/java/org/apache/calcite/materialize/Lattice.java b/core/src/main/java/org/apache/calcite/materialize/Lattice.java
+index b1af5f35a..5713f7ecf 100644
+--- a/core/src/main/java/org/apache/calcite/materialize/Lattice.java
++++ b/core/src/main/java/org/apache/calcite/materialize/Lattice.java
+@@ -45,6 +45,7 @@ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlSelect;
+ import org.apache.calcite.sql.SqlUtil;
+ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.validate.SqlValidatorUtil;
+ import org.apache.calcite.statistic.MapSqlStatisticProvider;
+ import org.apache.calcite.util.ImmutableBitSet;
+@@ -137,6 +138,12 @@ public class Lattice {
+     return builder(schema, sql).auto(auto).build();
+   }
+ 
++  /** Creates a Lattice. */
++  public static Lattice create(CalciteSchema schema, String sql,
++      SqlParser.Config parserConfig, boolean auto) {
++    return builder(schema, sql, parserConfig).auto(auto).build();
++  }
++
+   private boolean isValid(Litmus litmus) {
+     if (!rootNode.isValid(litmus)) {
+       return false;
+@@ -267,7 +274,7 @@ public class Lattice {
+       usedNodes.addAll(rootNode.descendants);
+     }
+ 
+-    final SqlDialect dialect = SqlDialect.DatabaseProduct.CALCITE.getDialect();
++    final SqlDialect dialect = dialectUsedToGenerateSqlWhenPopulateTile();
+     final StringBuilder buf = new StringBuilder("SELECT ");
+     final StringBuilder groupBuf = new StringBuilder("\nGROUP BY ");
+     int k = 0;
+@@ -382,12 +389,18 @@ public class Lattice {
+ 
+   public static Builder builder(CalciteSchema calciteSchema, String sql) {
+     return builder(new LatticeSpace(MapSqlStatisticProvider.INSTANCE),
+-        calciteSchema, sql);
++        calciteSchema, sql, SqlParser.configBuilder().build());
++  }
++
++  public static Builder builder(CalciteSchema calciteSchema, String sql,
++      SqlParser.Config parserConfig) {
++    return builder(new LatticeSpace(MapSqlStatisticProvider.INSTANCE),
++        calciteSchema, sql, parserConfig);
+   }
+ 
+   static Builder builder(LatticeSpace space, CalciteSchema calciteSchema,
+-      String sql) {
+-    return new Builder(space, calciteSchema, sql);
++      String sql, SqlParser.Config parserConfig) {
++    return new Builder(space, calciteSchema, sql, parserConfig);
+   }
+ 
+   public List<Measure> toMeasures(List<AggregateCall> aggCallList) {
+@@ -501,6 +514,11 @@ public class Lattice {
+     return !columnUses.get(column.ordinal).contains(false);
+   }
+ 
++  /** Specifies the dialect used to generate SQL query when populate tile. */
++  public static SqlDialect dialectUsedToGenerateSqlWhenPopulateTile() {
++    return SqlDialect.DatabaseProduct.CALCITE.getDialect();
++  }
++
+   /** Edge in the temporary graph. */
+   private static class Edge extends DefaultEdge {
+     public static final DirectedGraph.EdgeFactory<Vertex, Edge> FACTORY =
+@@ -785,11 +803,16 @@ public class Lattice {
+         new LinkedHashMap<>();
+ 
+     public Builder(LatticeSpace space, CalciteSchema schema, String sql) {
++      this(space, schema, sql, SqlParser.configBuilder().build());
++    }
++
++    public Builder(LatticeSpace space, CalciteSchema schema, String sql,
++        SqlParser.Config parserConfig) {
+       this.rootSchema = Objects.requireNonNull(schema.root());
+       Preconditions.checkArgument(rootSchema.isRoot(), "must be root schema");
+       CalcitePrepare.ConvertResult parsed =
+           Schemas.convert(MaterializedViewTable.MATERIALIZATION_CONNECTION,
+-              schema, schema.path(null), sql);
++              schema, schema.path(null), sql, Schemas.propsFromParserConfig(parserConfig));
+ 
+       // Walk the join tree.
+       List<RelNode> relNodes = new ArrayList<>();
+diff --git a/core/src/main/java/org/apache/calcite/materialize/MaterializationActor.java b/core/src/main/java/org/apache/calcite/materialize/MaterializationActor.java
+index f01b9af64..0af78bb1b 100644
+--- a/core/src/main/java/org/apache/calcite/materialize/MaterializationActor.java
++++ b/core/src/main/java/org/apache/calcite/materialize/MaterializationActor.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.materialize;
+ 
+ import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.parser.SqlParser;
+ 
+ import com.google.common.base.Preconditions;
+ import com.google.common.collect.HashMultimap;
+@@ -54,6 +55,7 @@ class MaterializationActor {
+     final CalciteSchema rootSchema;
+     CalciteSchema.TableEntry materializedTable;
+     final String sql;
++    final SqlParser.Config parserConfig;
+     final RelDataType rowType;
+     final List<String> viewSchemaPath;
+ 
+@@ -66,12 +68,14 @@ class MaterializationActor {
+      *                          May be null when the materialization is created;
+      *                          materialization service will change the value as
+      * @param sql  Query that is materialized
++     * @param parserConfig  Config used to parse {@code sql}
+      * @param rowType Row type
+      */
+     Materialization(MaterializationKey key,
+         CalciteSchema rootSchema,
+         CalciteSchema.TableEntry materializedTable,
+         String sql,
++        SqlParser.Config parserConfig,
+         RelDataType rowType,
+         List<String> viewSchemaPath) {
+       this.key = key;
+@@ -79,6 +83,7 @@ class MaterializationActor {
+       Preconditions.checkArgument(rootSchema.isRoot(), "must be root schema");
+       this.materializedTable = materializedTable; // may be null
+       this.sql = sql;
++      this.parserConfig = parserConfig;
+       this.rowType = rowType;
+       this.viewSchemaPath = viewSchemaPath;
+     }
+diff --git a/core/src/main/java/org/apache/calcite/materialize/MaterializationService.java b/core/src/main/java/org/apache/calcite/materialize/MaterializationService.java
+index e013d0860..0b01a1e93 100644
+--- a/core/src/main/java/org/apache/calcite/materialize/MaterializationService.java
++++ b/core/src/main/java/org/apache/calcite/materialize/MaterializationService.java
+@@ -33,6 +33,8 @@ import org.apache.calcite.rel.type.RelDataTypeImpl;
+ import org.apache.calcite.runtime.Hook;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.Table;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.util.ImmutableBitSet;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+@@ -87,15 +89,17 @@ public class MaterializationService {
+   public MaterializationKey defineMaterialization(final CalciteSchema schema,
+       TileKey tileKey, String viewSql, List<String> viewSchemaPath,
+       final String suggestedTableName, boolean create, boolean existing) {
+-    return defineMaterialization(schema, tileKey, viewSql, viewSchemaPath,
+-        suggestedTableName, tableFactory, create, existing);
++    return defineMaterialization(schema, tileKey, viewSql,
++        SqlParser.configBuilder().build(), viewSchemaPath, suggestedTableName,
++        tableFactory, create, existing);
+   }
+ 
+   /** Defines a new materialization. Returns its key. */
+-  public MaterializationKey defineMaterialization(final CalciteSchema schema,
+-      TileKey tileKey, String viewSql, List<String> viewSchemaPath,
+-      String suggestedTableName, TableFactory tableFactory, boolean create,
+-      boolean existing) {
++  public MaterializationKey defineMaterialization(
++      final CalciteSchema schema, TileKey tileKey, String viewSql,
++      SqlParser.Config parserConfig, List<String> viewSchemaPath,
++      String suggestedTableName, TableFactory tableFactory,
++      boolean create, boolean existing) {
+     final MaterializationActor.QueryKey queryKey =
+         new MaterializationActor.QueryKey(viewSql, schema, viewSchemaPath);
+     final MaterializationKey existingKey = actor.keyBySql.get(queryKey);
+@@ -112,9 +116,10 @@ public class MaterializationService {
+     // If the user says the materialization exists, first try to find a table
+     // with the name and if none can be found, lookup a view in the schema
+     if (existing) {
+-      tableEntry = schema.getTable(suggestedTableName, true);
++      tableEntry = schema.getTable(suggestedTableName, parserConfig.caseSensitive());
+       if (tableEntry == null) {
+-        tableEntry = schema.getTableBasedOnNullaryFunction(suggestedTableName, true);
++        tableEntry = schema.getTableBasedOnNullaryFunction(
++            suggestedTableName, parserConfig.caseSensitive());
+       }
+     } else {
+       tableEntry = null;
+@@ -125,7 +130,7 @@ public class MaterializationService {
+ 
+     RelDataType rowType = null;
+     if (tableEntry == null) {
+-      Table table = tableFactory.createTable(schema, viewSql, viewSchemaPath);
++      Table table = tableFactory.createTable(schema, viewSql, parserConfig, viewSchemaPath);
+       final String tableName = Schemas.uniqueTableName(schema,
+           Util.first(suggestedTableName, "m"));
+       tableEntry = schema.add(tableName, table, ImmutableList.of(viewSql));
+@@ -136,13 +141,14 @@ public class MaterializationService {
+     if (rowType == null) {
+       // If we didn't validate the SQL by populating a table, validate it now.
+       final CalcitePrepare.ParseResult parse =
+-          Schemas.parse(connection, schema, viewSchemaPath, viewSql);
++          Schemas.parse(connection, schema, viewSchemaPath, viewSql,
++              Schemas.propsFromParserConfig(parserConfig));
+       rowType = parse.rowType;
+     }
+     final MaterializationKey key = new MaterializationKey();
+     final MaterializationActor.Materialization materialization =
+         new MaterializationActor.Materialization(key, schema.root(),
+-            tableEntry, viewSql, rowType, viewSchemaPath);
++            tableEntry, viewSql, parserConfig, rowType, viewSchemaPath);
+     actor.keyMap.put(materialization.key, materialization);
+     actor.keyBySql.put(queryKey, materialization.key);
+     if (tileKey != null) {
+@@ -269,8 +275,16 @@ public class MaterializationService {
+         new TileKey(lattice, groupSet, ImmutableList.copyOf(measureSet));
+ 
+     final String sql = lattice.sql(groupSet, newTileKey.measures);
++    SqlDialect dialect = lattice.dialectUsedToGenerateSqlWhenPopulateTile();
++    SqlParser.Config parserConfig = SqlParser.configBuilder()
++        .setCaseSensitive(dialect.isCaseSensitive())
++        .setQuotedCasing(dialect.getQuotedCasing())
++        .setUnquotedCasing(dialect.getUnquotedCasing())
++        .setQuoting(dialect.getQuoting())
++        .setConformance(dialect.getConformance())
++        .build();
+     materializationKey =
+-        defineMaterialization(schema, newTileKey, sql, schema.path(null),
++        defineMaterialization(schema, newTileKey, sql, parserConfig, schema.path(null),
+             suggestedTableName, tableFactory, true, false);
+     if (materializationKey != null) {
+       final CalciteSchema.TableEntry tableEntry =
+@@ -315,7 +329,8 @@ public class MaterializationService {
+           && materialization.materializedTable != null) {
+         list.add(
+             new Prepare.Materialization(materialization.materializedTable,
+-                materialization.sql, materialization.viewSchemaPath));
++                materialization.sql, materialization.parserConfig,
++                materialization.viewSchemaPath));
+       }
+     }
+     return list;
+@@ -351,7 +366,7 @@ public class MaterializationService {
+    */
+   public interface TableFactory {
+     Table createTable(CalciteSchema schema, String viewSql,
+-        List<String> viewSchemaPath);
++        SqlParser.Config parserConfig, List<String> viewSchemaPath);
+   }
+ 
+   /**
+@@ -360,12 +375,14 @@ public class MaterializationService {
+    */
+   public static class DefaultTableFactory implements TableFactory {
+     public Table createTable(CalciteSchema schema, String viewSql,
+-        List<String> viewSchemaPath) {
++        SqlParser.Config parserConfig, List<String> viewSchemaPath) {
+       final CalciteConnection connection =
+           CalciteMetaImpl.connect(schema.root(), null);
+       final ImmutableMap<CalciteConnectionProperty, String> map =
+-          ImmutableMap.of(CalciteConnectionProperty.CREATE_MATERIALIZATIONS,
+-              "false");
++          ImmutableMap.<CalciteConnectionProperty, String>builder()
++              .put(CalciteConnectionProperty.CREATE_MATERIALIZATIONS, "false")
++              .putAll(Schemas.propsFromParserConfig(parserConfig))
++              .build();
+       final CalcitePrepare.CalciteSignature<Object> calciteSignature =
+           Schemas.prepare(connection, schema, viewSchemaPath, viewSql, map);
+       return CloneSchema.createCloneTable(connection.getTypeFactory(),
+diff --git a/core/src/main/java/org/apache/calcite/materialize/ProfilerLatticeStatisticProvider.java b/core/src/main/java/org/apache/calcite/materialize/ProfilerLatticeStatisticProvider.java
+index 3653b46cf..9c96fee76 100644
+--- a/core/src/main/java/org/apache/calcite/materialize/ProfilerLatticeStatisticProvider.java
++++ b/core/src/main/java/org/apache/calcite/materialize/ProfilerLatticeStatisticProvider.java
+@@ -22,6 +22,8 @@ import org.apache.calcite.profile.ProfilerImpl;
+ import org.apache.calcite.rel.metadata.NullSentinel;
+ import org.apache.calcite.schema.ScannableTable;
+ import org.apache.calcite.schema.Table;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.util.ImmutableBitSet;
+ 
+ import com.google.common.base.Suppliers;
+@@ -58,9 +60,17 @@ class ProfilerLatticeStatisticProvider implements LatticeStatisticProvider {
+       final String sql =
+           lattice.sql(ImmutableBitSet.range(lattice.columns.size()),
+               false, ImmutableList.of());
++      SqlDialect dialect = lattice.dialectUsedToGenerateSqlWhenPopulateTile();
++      SqlParser.Config parserConfig = SqlParser.configBuilder()
++          .setQuotedCasing(dialect.getQuotedCasing())
++          .setUnquotedCasing(dialect.getUnquotedCasing())
++          .setQuoting(dialect.getQuoting())
++          .setCaseSensitive(dialect.isCaseSensitive())
++          .setConformance(dialect.getConformance())
++          .build();
+       final Table table =
+           new MaterializationService.DefaultTableFactory()
+-              .createTable(lattice.rootSchema, sql, ImmutableList.of());
++              .createTable(lattice.rootSchema, sql, parserConfig, ImmutableList.of());
+       final ImmutableList<ImmutableBitSet> initialGroups =
+           ImmutableList.of();
+       final Enumerable<List<Comparable>> rows =
+diff --git a/core/src/main/java/org/apache/calcite/materialize/SqlLatticeStatisticProvider.java b/core/src/main/java/org/apache/calcite/materialize/SqlLatticeStatisticProvider.java
+index 28d804c79..4a003043c 100644
+--- a/core/src/main/java/org/apache/calcite/materialize/SqlLatticeStatisticProvider.java
++++ b/core/src/main/java/org/apache/calcite/materialize/SqlLatticeStatisticProvider.java
+@@ -18,6 +18,8 @@ package org.apache.calcite.materialize;
+ 
+ import org.apache.calcite.schema.ScannableTable;
+ import org.apache.calcite.schema.Table;
++import org.apache.calcite.sql.SqlDialect;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.util.ImmutableBitSet;
+ 
+ import com.google.common.collect.ImmutableList;
+@@ -56,9 +58,17 @@ class SqlLatticeStatisticProvider implements LatticeStatisticProvider {
+ 
+   private double cardinality(Lattice lattice, Lattice.Column column) {
+     final String sql = lattice.countSql(ImmutableBitSet.of(column.ordinal));
++    SqlDialect dialect = lattice.dialectUsedToGenerateSqlWhenPopulateTile();
++    SqlParser.Config parserConfig = SqlParser.configBuilder()
++        .setQuotedCasing(dialect.getQuotedCasing())
++        .setUnquotedCasing(dialect.getUnquotedCasing())
++        .setQuoting(dialect.getQuoting())
++        .setCaseSensitive(dialect.isCaseSensitive())
++        .setConformance(dialect.getConformance())
++        .build();
+     final Table table =
+         new MaterializationService.DefaultTableFactory()
+-            .createTable(lattice.rootSchema, sql, ImmutableList.of());
++            .createTable(lattice.rootSchema, sql, parserConfig, ImmutableList.of());
+     final Object[] values =
+         Iterables.getOnlyElement(((ScannableTable) table).scan(null));
+     return ((Number) values[0]).doubleValue();
+diff --git a/core/src/main/java/org/apache/calcite/model/ModelHandler.java b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+index afd11f46e..ec6172d32 100644
+--- a/core/src/main/java/org/apache/calcite/model/ModelHandler.java
++++ b/core/src/main/java/org/apache/calcite/model/ModelHandler.java
+@@ -40,6 +40,7 @@ import org.apache.calcite.schema.impl.TableFunctionImpl;
+ import org.apache.calcite.schema.impl.TableMacroImpl;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.sql.SqlDialectFactory;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.util.Pair;
+ import org.apache.calcite.util.Util;
+@@ -374,9 +375,9 @@ public class ModelHandler {
+       }
+       List<String> viewPath = calciteSchema.path(viewName);
+       schema.add(viewName,
+-          MaterializedViewTable.create(calciteSchema,
+-              jsonMaterialization.getSql(), jsonMaterialization.viewSchemaPath, viewPath,
+-              jsonMaterialization.table, existing));
++          MaterializedViewTable.create(calciteSchema, jsonMaterialization.getSql(),
++              SqlParser.parserConfigFromConnection(connection.config()).build(),
++              jsonMaterialization.viewSchemaPath, viewPath, jsonMaterialization.table, existing));
+     } catch (Exception e) {
+       throw new RuntimeException("Error instantiating " + jsonMaterialization,
+           e);
+@@ -394,7 +395,8 @@ public class ModelHandler {
+       }
+       CalciteSchema calciteSchema = CalciteSchema.from(schema);
+       Lattice.Builder latticeBuilder =
+-          Lattice.builder(calciteSchema, jsonLattice.getSql())
++          Lattice.builder(calciteSchema, jsonLattice.getSql(),
++              SqlParser.parserConfigFromConnection(connection.config()).build())
+               .auto(jsonLattice.auto)
+               .algorithm(jsonLattice.algorithm);
+       if (jsonLattice.rowCountEstimate != null) {
+@@ -454,9 +456,11 @@ public class ModelHandler {
+       final List<String> path = Util.first(jsonView.path, currentSchemaPath());
+       final List<String> viewPath = ImmutableList.<String>builder().addAll(path)
+           .add(jsonView.name).build();
++      final SqlParser.Config parserConfig =
++          SqlParser.parserConfigFromConnection(connection.config()).build();
+       schema.add(jsonView.name,
+-          ViewTable.viewMacro(schema, jsonView.getSql(), path, viewPath,
+-              jsonView.modifiable));
++          ViewTable.viewMacro(schema, jsonView.getSql(), parserConfig,
++              path, viewPath, jsonView.modifiable));
+     } catch (Exception e) {
+       throw new RuntimeException("Error instantiating " + jsonView, e);
+     }
+diff --git a/core/src/main/java/org/apache/calcite/plan/RelOptTable.java b/core/src/main/java/org/apache/calcite/plan/RelOptTable.java
+index 1e351acb7..bc154b08c 100644
+--- a/core/src/main/java/org/apache/calcite/plan/RelOptTable.java
++++ b/core/src/main/java/org/apache/calcite/plan/RelOptTable.java
+@@ -27,6 +27,7 @@ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeField;
+ import org.apache.calcite.schema.ColumnStrategy;
+ import org.apache.calcite.schema.Wrapper;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.util.ImmutableBitSet;
+ 
+ import java.util.List;
+@@ -132,12 +133,13 @@ public interface RelOptTable extends Wrapper {
+      *
+      * @param rowType Row type of the view
+      * @param queryString Body of the view
++     * @param parserConfig Config used to parse {@code queryString}
+      * @param schemaPath Path of a schema wherein to find referenced tables
+      * @param viewPath Path of the view, ending with its name; may be null
+      * @return Relational expression
+      */
+     RelRoot expandView(RelDataType rowType, String queryString,
+-        List<String> schemaPath, List<String> viewPath);
++        SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath);
+   }
+ 
+   /** Contains the context needed to convert a a table into a relational
+diff --git a/core/src/main/java/org/apache/calcite/plan/ViewExpanders.java b/core/src/main/java/org/apache/calcite/plan/ViewExpanders.java
+index eea2e33cc..d982798dc 100644
+--- a/core/src/main/java/org/apache/calcite/plan/ViewExpanders.java
++++ b/core/src/main/java/org/apache/calcite/plan/ViewExpanders.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.plan;
+ 
+ import org.apache.calcite.rel.RelRoot;
+ import org.apache.calcite.rel.type.RelDataType;
++import org.apache.calcite.sql.parser.SqlParser;
+ 
+ import java.util.List;
+ import javax.annotation.Nonnull;
+@@ -42,8 +43,8 @@ public abstract class ViewExpanders {
+       }
+ 
+       public RelRoot expandView(RelDataType rowType, String queryString,
+-          List<String> schemaPath, List<String> viewPath) {
+-        return viewExpander.expandView(rowType, queryString, schemaPath,
++          SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
++        return viewExpander.expandView(rowType, queryString, parserConfig, schemaPath,
+             viewPath);
+       }
+     };
+@@ -57,7 +58,7 @@ public abstract class ViewExpanders {
+       }
+ 
+       public RelRoot expandView(RelDataType rowType, String queryString,
+-          List<String> schemaPath, List<String> viewPath) {
++          SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
+         throw new UnsupportedOperationException();
+       }
+     };
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java b/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
+index ae02dcdaa..7a715674b 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalciteMaterializer.java
+@@ -73,7 +73,7 @@ class CalciteMaterializer extends CalcitePrepareImpl.CalcitePreparingStmt {
+    * (essentially a list of strings, like ["hr", "sales"]) into a table object
+    * that can be used in the planning process. */
+   void populate(Materialization materialization) {
+-    SqlParser parser = SqlParser.create(materialization.sql);
++    SqlParser parser = SqlParser.create(materialization.sql, materialization.parserConfig);
+     SqlNode node;
+     try {
+       node = parser.parseStmt();
+diff --git a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+index 898f95548..e95bfa228 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/CalcitePrepareImpl.java
+@@ -190,7 +190,8 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+             context.getDefaultSchemaPath(),
+             typeFactory,
+             context.config());
+-    SqlParser parser = createParser(sql);
++    SqlParser parser = createParser(sql,
++        createParserConfig(SqlParser.parserConfigFromConnection(context.config())));
+     SqlNode sqlNode;
+     try {
+       sqlNode = parser.parseStmt();
+@@ -371,7 +372,7 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+ 
+   /** Factory method for default SQL parser. */
+   protected SqlParser createParser(String sql) {
+-    return createParser(sql, createParserConfig());
++    return createParser(sql, createParserConfig(SqlParser.configBuilder()));
+   }
+ 
+   /** Factory method for SQL parser with a given configuration. */
+@@ -381,8 +382,9 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+   }
+ 
+   /** Factory method for SQL parser configuration. */
+-  protected SqlParser.ConfigBuilder createParserConfig() {
+-    return SqlParser.configBuilder();
++  protected SqlParser.ConfigBuilder createParserConfig(
++      SqlParser.ConfigBuilder parserConfig) {
++    return parserConfig;
+   }
+ 
+   /** Factory method for default convertlet table. */
+@@ -596,12 +598,8 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+     final Meta.StatementType statementType;
+     if (query.sql != null) {
+       final CalciteConnectionConfig config = context.config();
+-      final SqlParser.ConfigBuilder parserConfig = createParserConfig()
+-          .setQuotedCasing(config.quotedCasing())
+-          .setUnquotedCasing(config.unquotedCasing())
+-          .setQuoting(config.quoting())
+-          .setConformance(config.conformance())
+-          .setCaseSensitive(config.caseSensitive());
++      final SqlParser.ConfigBuilder parserConfig =
++          createParserConfig(SqlParser.parserConfigFromConnection(config));
+       final SqlParserImplFactory parserFactory =
+           config.parserFactory(SqlParserImplFactory.class, null);
+       if (parserFactory != null) {
+@@ -1038,10 +1036,16 @@ public class CalcitePrepareImpl implements CalcitePrepare {
+     }
+ 
+     @Override public RelRoot expandView(RelDataType rowType, String queryString,
+-        List<String> schemaPath, List<String> viewPath) {
++        SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
+       expansionDepth++;
+ 
+-      SqlParser parser = prepare.createParser(queryString);
++      SqlParser parser = prepare.createParser(queryString,
++          prepare.createParserConfig(SqlParser.configBuilder()
++              .setCaseSensitive(parserConfig.caseSensitive())
++              .setQuotedCasing(parserConfig.quotedCasing())
++              .setUnquotedCasing(parserConfig.unquotedCasing())
++              .setQuoting(parserConfig.quoting())
++              .setConformance(parserConfig.conformance())));
+       SqlNode sqlNode;
+       try {
+         sqlNode = parser.parseQuery();
+diff --git a/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java b/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
+index 9acbc42b8..1099091e8 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/PlannerImpl.java
+@@ -275,14 +275,14 @@ public class PlannerImpl implements Planner, ViewExpander {
+     }
+ 
+     public RelRoot expandView(RelDataType rowType, String queryString,
+-        List<String> schemaPath, List<String> viewPath) {
+-      return PlannerImpl.this.expandView(rowType, queryString, schemaPath,
+-          viewPath);
++        SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
++      return PlannerImpl.this.expandView(rowType, queryString, parserConfig,
++          schemaPath, viewPath);
+     }
+   }
+ 
+   @Override public RelRoot expandView(RelDataType rowType, String queryString,
+-      List<String> schemaPath, List<String> viewPath) {
++      SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
+     if (planner == null) {
+       ready();
+     }
+diff --git a/core/src/main/java/org/apache/calcite/prepare/Prepare.java b/core/src/main/java/org/apache/calcite/prepare/Prepare.java
+index 226a27f72..1f1cf67a1 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/Prepare.java
++++ b/core/src/main/java/org/apache/calcite/prepare/Prepare.java
+@@ -56,6 +56,7 @@ import org.apache.calcite.sql.SqlExplainLevel;
+ import org.apache.calcite.sql.SqlKind;
+ import org.apache.calcite.sql.SqlNode;
+ import org.apache.calcite.sql.SqlOperatorTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeName;
+ import org.apache.calcite.sql.validate.SqlValidator;
+ import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
+@@ -644,6 +645,8 @@ public abstract class Prepare {
+     final CalciteSchema.TableEntry materializedTable;
+     /** The query that derives the data. */
+     final String sql;
++    /** Config used to parse {@code sql}. */
++    final SqlParser.Config parserConfig;
+     /** The schema path for the query. */
+     final List<String> viewSchemaPath;
+     /** Relational expression for the table. Usually a
+@@ -655,11 +658,12 @@ public abstract class Prepare {
+     private RelOptTable starRelOptTable;
+ 
+     public Materialization(CalciteSchema.TableEntry materializedTable,
+-        String sql, List<String> viewSchemaPath) {
++        String sql, SqlParser.Config parserConfig, List<String> viewSchemaPath) {
+       assert materializedTable != null;
+       assert sql != null;
+       this.materializedTable = materializedTable;
+       this.sql = sql;
++      this.parserConfig = parserConfig;
+       this.viewSchemaPath = viewSchemaPath;
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+index a02e187eb..106b5eef2 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+@@ -502,7 +502,7 @@ public class RelFactories {
+   @Nonnull public static TableScanFactory expandingScanFactory(
+       @Nonnull TableScanFactory tableScanFactory) {
+     return expandingScanFactory(
+-        (rowType, queryString, schemaPath, viewPath) -> {
++        (rowType, queryString, parserConfig, schemaPath, viewPath) -> {
+           throw new UnsupportedOperationException("cannot expand view");
+         },
+         tableScanFactory);
+diff --git a/core/src/main/java/org/apache/calcite/schema/Schemas.java b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+index 17ee95cb8..580540347 100644
+--- a/core/src/main/java/org/apache/calcite/schema/Schemas.java
++++ b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+@@ -35,6 +35,7 @@ import org.apache.calcite.materialize.Lattice;
+ import org.apache.calcite.rel.type.RelDataType;
+ import org.apache.calcite.rel.type.RelDataTypeFactory;
+ import org.apache.calcite.rel.type.RelProtoDataType;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql.type.SqlTypeUtil;
+ import org.apache.calcite.tools.RelRunner;
+ import org.apache.calcite.util.BuiltInMethod;
+@@ -260,13 +261,23 @@ public final class Schemas {
+     }
+   }
+ 
++  /** Generate map of properties from parser config. For use within Calcite only. */
++  public static ImmutableMap<CalciteConnectionProperty, String> propsFromParserConfig(
++      SqlParser.Config parserConfig) {
++    return ImmutableMap.of(
++        CalciteConnectionProperty.QUOTED_CASING, parserConfig.quotedCasing().toString(),
++        CalciteConnectionProperty.UNQUOTED_CASING, parserConfig.unquotedCasing().toString(),
++        CalciteConnectionProperty.QUOTING, parserConfig.quoting().toString(),
++        CalciteConnectionProperty.CONFORMANCE, parserConfig.conformance().toString(),
++        CalciteConnectionProperty.CASE_SENSITIVE, String.valueOf(parserConfig.caseSensitive()));
++  }
++
+   /** Parses and validates a SQL query. For use within Calcite only. */
+   public static CalcitePrepare.ParseResult parse(
+       final CalciteConnection connection, final CalciteSchema schema,
+-      final List<String> schemaPath, final String sql) {
++      final List<String> schemaPath, final String sql,
++      ImmutableMap<CalciteConnectionProperty, String> propValues) {
+     final CalcitePrepare prepare = CalcitePrepare.DEFAULT_FACTORY.apply();
+-    final ImmutableMap<CalciteConnectionProperty, String> propValues =
+-        ImmutableMap.of();
+     final CalcitePrepare.Context context =
+         makeContext(connection, schema, schemaPath, null, propValues);
+     CalcitePrepare.Dummy.push(context);
+@@ -281,10 +292,9 @@ public final class Schemas {
+    * use within Calcite only. */
+   public static CalcitePrepare.ConvertResult convert(
+       final CalciteConnection connection, final CalciteSchema schema,
+-      final List<String> schemaPath, final String sql) {
++      final List<String> schemaPath, final String sql,
++      final ImmutableMap<CalciteConnectionProperty, String> propValues) {
+     final CalcitePrepare prepare = CalcitePrepare.DEFAULT_FACTORY.apply();
+-    final ImmutableMap<CalciteConnectionProperty, String> propValues =
+-        ImmutableMap.of();
+     final CalcitePrepare.Context context =
+         makeContext(connection, schema, schemaPath, null, propValues);
+     CalcitePrepare.Dummy.push(context);
+@@ -299,10 +309,9 @@ public final class Schemas {
+   public static CalcitePrepare.AnalyzeViewResult analyzeView(
+       final CalciteConnection connection, final CalciteSchema schema,
+       final List<String> schemaPath, final String viewSql,
+-      List<String> viewPath, boolean fail) {
++      List<String> viewPath, boolean fail,
++      final ImmutableMap<CalciteConnectionProperty, String> propValues) {
+     final CalcitePrepare prepare = CalcitePrepare.DEFAULT_FACTORY.apply();
+-    final ImmutableMap<CalciteConnectionProperty, String> propValues =
+-        ImmutableMap.of();
+     final CalcitePrepare.Context context =
+         makeContext(connection, schema, schemaPath, viewPath, propValues);
+     CalcitePrepare.Dummy.push(context);
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/MaterializedViewTable.java b/core/src/main/java/org/apache/calcite/schema/impl/MaterializedViewTable.java
+index 5121221f3..4632469d7 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/MaterializedViewTable.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/MaterializedViewTable.java
+@@ -29,6 +29,7 @@ import org.apache.calcite.rel.type.RelProtoDataType;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.TranslatableTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ 
+ import java.lang.reflect.Type;
+ import java.sql.DriverManager;
+@@ -77,8 +78,17 @@ public class MaterializedViewTable extends ViewTable {
+   public static MaterializedViewTableMacro create(final CalciteSchema schema,
+       final String viewSql, final List<String> viewSchemaPath, List<String> viewPath,
+       final String suggestedTableName, boolean existing) {
+-    return new MaterializedViewTableMacro(schema, viewSql, viewSchemaPath, viewPath,
+-        suggestedTableName, existing);
++    return create(schema, viewSql, SqlParser.configBuilder().build(),
++        viewSchemaPath, viewPath, suggestedTableName, existing);
++  }
++
++  /** Table macro that returns a materialized view. */
++  public static MaterializedViewTableMacro create(
++      final CalciteSchema schema, final String viewSql, final SqlParser.Config parserConfig,
++      final List<String> viewSchemaPath, List<String> viewPath,
++      final String suggestedTableName, boolean existing) {
++    return new MaterializedViewTableMacro(schema, viewSql, parserConfig,
++        viewSchemaPath, viewPath, suggestedTableName, existing);
+   }
+ 
+   @Override public RelNode toRel(RelOptTable.ToRelContext context,
+@@ -100,23 +110,24 @@ public class MaterializedViewTable extends ViewTable {
+       extends ViewTableMacro {
+     private final MaterializationKey key;
+ 
+-    private MaterializedViewTableMacro(CalciteSchema schema, String viewSql,
++    private MaterializedViewTableMacro(
++        CalciteSchema schema, String viewSql, SqlParser.Config parserConfig,
+         List<String> viewSchemaPath, List<String> viewPath, String suggestedTableName,
+         boolean existing) {
+-      super(schema, viewSql,
++      super(schema, viewSql, parserConfig,
+           viewSchemaPath != null ? viewSchemaPath : schema.path(null), viewPath,
+           Boolean.TRUE);
+       this.key = Objects.requireNonNull(
+           MaterializationService.instance().defineMaterialization(
+-              schema, null, viewSql, schemaPath, suggestedTableName, true,
+-              existing));
++              schema, null, viewSql, parserConfig, schemaPath, suggestedTableName,
++              new MaterializationService.DefaultTableFactory(), true, existing));
+     }
+ 
+     @Override public TranslatableTable apply(List<Object> arguments) {
+       assert arguments.isEmpty();
+       CalcitePrepare.ParseResult parsed =
+           Schemas.parse(MATERIALIZATION_CONNECTION, schema, schemaPath,
+-              viewSql);
++              viewSql, Schemas.propsFromParserConfig(parserConfig));
+       final List<String> schemaPath1 =
+           schemaPath != null ? schemaPath : schema.path(null);
+       final JavaTypeFactory typeFactory =
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ModifiableViewTable.java b/core/src/main/java/org/apache/calcite/schema/impl/ModifiableViewTable.java
+index 567b78043..05e439105 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ModifiableViewTable.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ModifiableViewTable.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.schema.Path;
+ import org.apache.calcite.schema.Table;
+ import org.apache.calcite.schema.Wrapper;
+ import org.apache.calcite.sql.SqlFunction;
++import org.apache.calcite.sql.parser.SqlParser;
+ import org.apache.calcite.sql2rel.InitializerContext;
+ import org.apache.calcite.sql2rel.InitializerExpressionFactory;
+ import org.apache.calcite.sql2rel.NullInitializerExpressionFactory;
+@@ -60,9 +61,17 @@ public class ModifiableViewTable extends ViewTable
+   /** Creates a ModifiableViewTable. */
+   public ModifiableViewTable(Type elementType, RelProtoDataType rowType,
+       String viewSql, List<String> schemaPath, List<String> viewPath,
+-      Table table, Path tablePath, RexNode constraint,
++      Table table, Path tablePath, RexNode constraint, ImmutableIntList columnMapping) {
++    this(elementType, rowType, viewSql, SqlParser.configBuilder().build(),
++        schemaPath, viewPath, table, tablePath, constraint, columnMapping);
++  }
++
++  /** Creates a ModifiableViewTable. */
++  public ModifiableViewTable(Type elementType, RelProtoDataType rowType,
++      String viewSql, SqlParser.Config parserConfig, List<String> schemaPath,
++      List<String> viewPath, Table table, Path tablePath, RexNode constraint,
+       ImmutableIntList columnMapping) {
+-    super(elementType, rowType, viewSql, schemaPath, viewPath);
++    super(elementType, rowType, viewSql, parserConfig, schemaPath, viewPath);
+     this.table = table;
+     this.tablePath = tablePath;
+     this.constraint = constraint;
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java b/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
+index 0c21e649d..7f54435cd 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ViewTable.java
+@@ -32,6 +32,7 @@ import org.apache.calcite.rel.type.RelProtoDataType;
+ import org.apache.calcite.schema.Schema;
+ import org.apache.calcite.schema.SchemaPlus;
+ import org.apache.calcite.schema.TranslatableTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
+@@ -50,11 +51,18 @@ public class ViewTable
+   private final List<String> schemaPath;
+   private final RelProtoDataType protoRowType;
+   private final List<String> viewPath;
++  private final SqlParser.Config parserConfig;
+ 
+   public ViewTable(Type elementType, RelProtoDataType rowType, String viewSql,
+       List<String> schemaPath, List<String> viewPath) {
++    this(elementType, rowType, viewSql, SqlParser.configBuilder().build(), schemaPath, viewPath);
++  }
++
++  public ViewTable(Type elementType, RelProtoDataType rowType, String viewSql,
++      SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
+     super(elementType);
+     this.viewSql = viewSql;
++    this.parserConfig = parserConfig;
+     this.schemaPath = ImmutableList.copyOf(schemaPath);
+     this.protoRowType = rowType;
+     this.viewPath = viewPath == null ? null : ImmutableList.copyOf(viewPath);
+@@ -85,6 +93,21 @@ public class ViewTable
+         viewPath, modifiable);
+   }
+ 
++  /** Table macro that returns a view.
++   *
++   * @param schema Schema the view will belong to
++   * @param viewSql SQL query
++   * @param parserConfig Config used to parse {@code viewSql}
++   * @param schemaPath Path of schema
++   * @param modifiable Whether view is modifiable, or null to deduce it
++   */
++  public static ViewTableMacro viewMacro(
++      SchemaPlus schema, String viewSql, SqlParser.Config parserConfig,
++      List<String> schemaPath, List<String> viewPath, Boolean modifiable) {
++    return new ViewTableMacro(CalciteSchema.from(schema), viewSql, parserConfig,
++        schemaPath, viewPath, modifiable);
++  }
++
+   /** Returns the view's SQL definition. */
+   public String getViewSql() {
+     return viewSql;
+@@ -117,14 +140,15 @@ public class ViewTable
+   public RelNode toRel(
+       RelOptTable.ToRelContext context,
+       RelOptTable relOptTable) {
+-    return expandView(context, relOptTable.getRowType(), viewSql).rel;
++    return expandView(
++        context, relOptTable.getRowType(), viewSql, parserConfig).rel;
+   }
+ 
+   private RelRoot expandView(RelOptTable.ToRelContext context,
+-      RelDataType rowType, String queryString) {
++      RelDataType rowType, String queryString, SqlParser.Config parserConfig) {
+     try {
+-      final RelRoot root =
+-          context.expandView(rowType, queryString, schemaPath, viewPath);
++      final RelRoot root = context.expandView(
++          rowType, queryString, parserConfig, schemaPath, viewPath);
+       final RelNode rel = RelOptUtil.createCastRel(root.rel, rowType, true);
+       // Expand any views
+       final RelNode rel2 = rel.accept(
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java b/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
+index 5ded4c327..7c3e29c5e 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/ViewTableMacro.java
+@@ -25,6 +25,7 @@ import org.apache.calcite.schema.FunctionParameter;
+ import org.apache.calcite.schema.Schemas;
+ import org.apache.calcite.schema.TableMacro;
+ import org.apache.calcite.schema.TranslatableTable;
++import org.apache.calcite.sql.parser.SqlParser;
+ 
+ import com.google.common.collect.ImmutableList;
+ 
+@@ -42,6 +43,7 @@ public class ViewTableMacro implements TableMacro {
+    * context for validating {@code viewSql}. */
+   protected final List<String> schemaPath;
+   protected final List<String> viewPath;
++  protected final SqlParser.Config parserConfig;
+ 
+   /**
+    * Creates a ViewTableMacro.
+@@ -55,7 +57,28 @@ public class ViewTableMacro implements TableMacro {
+    */
+   public ViewTableMacro(CalciteSchema schema, String viewSql,
+       List<String> schemaPath, List<String> viewPath, Boolean modifiable) {
++    this(schema, viewSql, SqlParser.configBuilder().build(), schemaPath,
++        viewPath, modifiable);
++  }
++
++  /**
++   * Creates a ViewTableMacro.
++   *
++   * @param schema     Root schema
++   * @param viewSql    SQL defining the view
++   * @param parserConfig Config used to parse the {@code viewSql}
++   * @param schemaPath Schema path relative to the root schema
++   * @param viewPath   View path relative to the schema path
++   * @param modifiable Request that a view is modifiable (dependent on analysis
++   *                   of {@code viewSql})
++   * @param modifiable Request that a view is modifiable (dependent on analysis
++   *                   of {@code viewSql})
++   */
++  public ViewTableMacro(
++      CalciteSchema schema, String viewSql, SqlParser.Config parserConfig,
++      List<String> schemaPath, List<String> viewPath, Boolean modifiable) {
+     this.viewSql = viewSql;
++    this.parserConfig = parserConfig;
+     this.schema = schema;
+     this.viewPath = viewPath == null ? null : ImmutableList.copyOf(viewPath);
+     this.modifiable = modifiable;
+@@ -71,8 +94,9 @@ public class ViewTableMacro implements TableMacro {
+     final CalciteConnection connection =
+         MaterializedViewTable.MATERIALIZATION_CONNECTION;
+     CalcitePrepare.AnalyzeViewResult parsed =
+-        Schemas.analyzeView(connection, schema, schemaPath, viewSql, viewPath,
+-            modifiable != null && modifiable);
++        Schemas.analyzeView(connection, schema, schemaPath, viewSql,
++            viewPath, modifiable != null && modifiable,
++            Schemas.propsFromParserConfig(parserConfig));
+     final List<String> schemaPath1 =
+         schemaPath != null ? schemaPath : schema.path(null);
+     if ((modifiable == null || modifiable)
+@@ -92,8 +116,8 @@ public class ViewTableMacro implements TableMacro {
+     final JavaTypeFactory typeFactory = (JavaTypeFactory) parsed.typeFactory;
+     final Type elementType = typeFactory.getJavaClass(parsed.rowType);
+     return new ModifiableViewTable(elementType,
+-        RelDataTypeImpl.proto(parsed.rowType), viewSql, schemaPath, viewPath,
+-        parsed.table, Schemas.path(schema.root(), parsed.tablePath),
++        RelDataTypeImpl.proto(parsed.rowType), viewSql, parserConfig, schemaPath,
++        viewPath, parsed.table, Schemas.path(schema.root(), parsed.tablePath),
+         parsed.constraint, parsed.columnMapping);
+   }
+ 
+@@ -103,8 +127,8 @@ public class ViewTableMacro implements TableMacro {
+       String viewSql, List<String> schemaPath, List<String> viewPath) {
+     final JavaTypeFactory typeFactory = (JavaTypeFactory) parsed.typeFactory;
+     final Type elementType = typeFactory.getJavaClass(parsed.rowType);
+-    return new ViewTable(elementType,
+-        RelDataTypeImpl.proto(parsed.rowType), viewSql, schemaPath, viewPath);
++    return new ViewTable(elementType, RelDataTypeImpl.proto(parsed.rowType),
++        viewSql, parserConfig, schemaPath, viewPath);
+   }
+ }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+index ddfa1b5b9..d3a154377 100644
+--- a/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
++++ b/core/src/main/java/org/apache/calcite/sql/SqlDialect.java
+@@ -1130,7 +1130,7 @@ public class SqlDialect {
+   /** Returns the quoting scheme, or null if the combination of
+    * {@link #identifierQuoteString} and {@link #identifierEndQuoteString}
+    * does not correspond to any known quoting scheme. */
+-  protected Quoting getQuoting() {
++  public Quoting getQuoting() {
+     if ("\"".equals(identifierQuoteString)
+         && "\"".equals(identifierEndQuoteString)) {
+       return Quoting.DOUBLE_QUOTE;
+diff --git a/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java b/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
+index 32c5b7159..34796a1bf 100644
+--- a/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
++++ b/core/src/main/java/org/apache/calcite/sql/parser/SqlParser.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.sql.parser;
+ 
+ import org.apache.calcite.avatica.util.Casing;
+ import org.apache.calcite.avatica.util.Quoting;
++import org.apache.calcite.config.CalciteConnectionConfig;
+ import org.apache.calcite.config.Lex;
+ import org.apache.calcite.runtime.CalciteContextException;
+ import org.apache.calcite.sql.SqlNode;
+@@ -401,6 +402,21 @@ public class SqlParser {
+       return parserFactory;
+     }
+   }
++
++  /** Build parser config from connection config */
++  public static ConfigBuilder parserConfigFromConnection(CalciteConnectionConfig config) {
++    final SqlParser.ConfigBuilder configBuilder = SqlParser.configBuilder();
++    configBuilder
++        .setQuotedCasing(config.quotedCasing())
++        .setUnquotedCasing(config.unquotedCasing())
++        .setQuoting(config.quoting())
++        .setConformance(config.conformance())
++        .setCaseSensitive(config.caseSensitive());
++    final SqlParserImplFactory parserFactory = config
++        .parserFactory(SqlParserImplFactory.class, SqlParserImpl.FACTORY);
++    configBuilder.setParserFactory(parserFactory);
++    return configBuilder;
++  }
+ }
+ 
+ // End SqlParser.java
+diff --git a/core/src/test/java/org/apache/calcite/test/JdbcTest.java b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+index 0be5e661f..80676adad 100644
+--- a/core/src/test/java/org/apache/calcite/test/JdbcTest.java
++++ b/core/src/test/java/org/apache/calcite/test/JdbcTest.java
+@@ -46,6 +46,7 @@ import org.apache.calcite.linq4j.Ord;
+ import org.apache.calcite.linq4j.QueryProvider;
+ import org.apache.calcite.linq4j.Queryable;
+ import org.apache.calcite.linq4j.function.Function0;
++import org.apache.calcite.materialize.Lattice;
+ import org.apache.calcite.plan.RelOptCluster;
+ import org.apache.calcite.plan.RelOptPlanner;
+ import org.apache.calcite.plan.RelOptTable;
+@@ -75,6 +76,7 @@ import org.apache.calcite.schema.TranslatableTable;
+ import org.apache.calcite.schema.impl.AbstractSchema;
+ import org.apache.calcite.schema.impl.AbstractTable;
+ import org.apache.calcite.schema.impl.AbstractTableQueryable;
++import org.apache.calcite.schema.impl.MaterializedViewTable;
+ import org.apache.calcite.schema.impl.TableMacroImpl;
+ import org.apache.calcite.schema.impl.ViewTable;
+ import org.apache.calcite.sql.SqlCall;
+@@ -5752,6 +5754,91 @@ public class JdbcTest {
+     connection.close();
+   }
+ 
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-3549">[CALCITE-3549]
++   * Lex config for view & materialized view & lattice expanding is not supported</a>. */
++  @Test public void testLexConfigForView() throws Exception {
++    CalciteAssert.that()
++        .doWithConnection(conn -> {
++          final SchemaPlus rootSchema = conn.getRootSchema();
++          SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
++          schema.add("test_view",
++              ViewTable.viewMacro(schema, "select 1 a, 2 b, 'hello' c",
++                  SqlParser.configBuilder().setLex(Lex.JAVA).build(),
++                  null, Arrays.asList("s", "test_view"), null));
++          try {
++            Statement statement = conn.createStatement();
++            ResultSet rs = statement.executeQuery(
++                "explain plan for SELECT \"a\", \"b\", \"c\" from \"s\".\"test_view\"");
++            rs.next();
++            assertThat(rs.getString(1),
++                isLinux(""
++                  + "EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[2], "
++                  + "expr#3=['hello'], a=[$t1], b=[$t2], c=[$t3])\n"
++                  + "  EnumerableValues(tuples=[[{ 0 }]])\n"));
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++        });
++  }
++
++  @Test public void testLexConfigForMaterializedView() throws Exception {
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.MATERIALIZATIONS_ENABLED, true)
++        .doWithConnection(conn -> {
++          final SchemaPlus rootSchema = conn.getRootSchema();
++          rootSchema.add("hr", new ReflectiveSchema(new HrSchema()));
++          SchemaPlus schema = rootSchema.add("s", new AbstractSchema());
++          schema.add("test_view",
++              MaterializedViewTable.create(schema.unwrap(CalciteSchema.class),
++                  "select empid from hr.emps where empid > 10",
++                  SqlParser.configBuilder().setLex(Lex.JAVA).build(),
++                  null, Arrays.asList("s", "test_view"), "test_view", true));
++          try {
++            Statement statement = conn.createStatement();
++            ResultSet rs = statement.executeQuery(
++                "explain plan for select \"empid\" from \"hr\".\"emps\" where \"empid\" > 10");
++            rs.next();
++            assertThat(rs.getString(1),
++                isLinux("EnumerableTableScan(table=[[s, test_view]])\n"));
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++        });
++  }
++
++  @Test public void testLexConfigForLattice() throws Exception {
++    CalciteAssert.that()
++        .with(CalciteConnectionProperty.MATERIALIZATIONS_ENABLED, true)
++        .doWithConnection(conn -> {
++          final SchemaPlus rootSchema = conn.getRootSchema();
++          SchemaPlus schema = CalciteAssert.addSchema(
++              rootSchema, CalciteAssert.SchemaSpec.JDBC_FOODMART);
++          final String lattice = "select 1\n"
++              + "from foodmart.sales_fact_1997 as s\n"
++              + "join foodmart.product as p using (product_id)\n"
++              + "join foodmart.time_by_day as t using (time_id)\n"
++              + "join foodmart.product_class as pc using (product_class_id)\n";
++          schema.add("lattice",
++              Lattice.create(schema.unwrap(CalciteSchema.class),
++                  lattice, SqlParser.configBuilder().setLex(Lex.JAVA).build(), true));
++          try {
++            Statement stmt = conn.createStatement();
++            String query = "select distinct p.\"brand_name\", s.\"customer_id\"\n"
++                + "from \"foodmart\".\"sales_fact_1997\" as s\n"
++                + "join \"foodmart\".\"product\" as p using (\"product_id\")";
++            ResultSet rs = stmt.executeQuery("explain plan for " + query);
++            rs.next();
++            assertThat(rs.getString(1),
++                isLinux(""
++                  + "EnumerableCalc(expr#0..1=[{inputs}], brand_name=[$t1], customer_id=[$t0])\n"
++                  + "  EnumerableTableScan(table=[[foodmart, m{2, 10}]])\n"));
++          } catch (SQLException e) {
++            throw TestUtil.rethrow(e);
++          }
++        });
++  }
++
+   /** Tests that CURRENT_TIMESTAMP gives different values each time a statement
+    * is executed. */
+   @Test public void testCurrentTimestamp() throws Exception {
+@@ -7695,8 +7782,9 @@ public class JdbcTest {
+       return new Function0<CalcitePrepare>() {
+         @Override public CalcitePrepare apply() {
+           return new CalcitePrepareImpl() {
+-            @Override protected SqlParser.ConfigBuilder createParserConfig() {
+-              return super.createParserConfig().setParserFactory(stream ->
++            @Override protected SqlParser.ConfigBuilder createParserConfig(
++                SqlParser.ConfigBuilder parserConfig) {
++              return super.createParserConfig(parserConfig).setParserFactory(stream ->
+                   new SqlParserImpl(stream) {
+                     @Override public SqlNode parseSqlStmtEof() {
+                       return new SqlCall(SqlParserPos.ZERO) {
+diff --git a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+index 8ca0ed124..a3015dc49 100644
+--- a/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
++++ b/core/src/test/java/org/apache/calcite/test/RelBuilderTest.java
+@@ -2845,7 +2845,7 @@ public class RelBuilderTest {
+ 
+   @Test public void testExpandTable() throws SQLException {
+     final RelOptTable.ViewExpander viewExpander =
+-        (rowType, queryString, schemaPath, viewPath) -> null;
++        (rowType, queryString, parserConfig, schemaPath, viewPath) -> null;
+     final RelFactories.TableScanFactory tableScanFactory =
+         RelFactories.expandingScanFactory(viewExpander,
+             RelFactories.DEFAULT_TABLE_SCAN_FACTORY);
+diff --git a/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java b/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
+index db104c183..302203805 100644
+--- a/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
++++ b/core/src/test/java/org/apache/calcite/test/SqlToRelTestBase.java
+@@ -898,9 +898,9 @@ public abstract class SqlToRelTestBase {
+     }
+ 
+     @Override public RelRoot expandView(RelDataType rowType, String queryString,
+-        List<String> schemaPath, List<String> viewPath) {
++        SqlParser.Config parserConfig, List<String> schemaPath, List<String> viewPath) {
+       try {
+-        SqlNode parsedNode = SqlParser.create(queryString).parseStmt();
++        SqlNode parsedNode = SqlParser.create(queryString, parserConfig).parseStmt();
+         SqlNode validatedNode = validator.validate(parsedNode);
+         SqlToRelConverter converter = new SqlToRelConverter(
+             this, validator, catalogReader, cluster,
+diff --git a/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java b/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
+index 2dd28afa7..d70f5d1f6 100644
+--- a/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
++++ b/plus/src/main/java/org/apache/calcite/adapter/os/SqlShell.java
+@@ -71,14 +71,14 @@ public class SqlShell {
+         .append("     {\n")
+         .append("       \"name\": \"os\",\n")
+         .append("       \"tables\": [ {\n");
+-    addView(b, "du", "select *, \"size_k\" * 1024 as \"size_b\"\n"
+-            + "from table(\"du\"(true))");
+-    addView(b, "files", "select * from table(\"files\"('.'))");
+-    addView(b, "git_commits", "select * from table(\"git_commits\"(true))");
+-    addView(b, "jps", "select * from table(\"jps\"(true))");
+-    addView(b, "ps", "select * from table(\"ps\"(true))");
+-    addView(b, "stdin", "select * from table(\"stdin\"(true))");
+-    addView(b, "vmstat", "select * from table(\"vmstat\"(true))");
++    addView(b, "du", "select *, size_k * 1024 as size_b \n"
++            + "from table(du(true))");
++    addView(b, "files", "select * from table(files('.'))");
++    addView(b, "git_commits", "select * from table(git_commits(true))");
++    addView(b, "jps", "select * from table(jps(true))");
++    addView(b, "ps", "select * from table(ps(true))");
++    addView(b, "stdin", "select * from table(stdin(true))");
++    addView(b, "vmstat", "select * from table(vmstat(true))");
+     b.append("       } ],\n")
+         .append("       functions: [ {\n");
+     addFunction(b, "du", DuTableFunction.class);
+diff --git a/plus/src/test/resources/sql/cross-join-lateral.iq b/plus/src/test/resources/sql/cross-join-lateral.iq
+index 98928e547..877607945 100644
+--- a/plus/src/test/resources/sql/cross-join-lateral.iq
++++ b/plus/src/test/resources/sql/cross-join-lateral.iq
+@@ -39,7 +39,7 @@ CROSS JOIN LATERAL TABLE(AUX.CODES(SC.email)) TF limit 6;
+ # Checks whether CROSS JOIN LATERAL WORK WITH VIEW EXPANSION
+ SELECT * FROM EXAMPLES.CODED_EMAILS;
+ +-----------------------+----------+------------------------------+
+-| EMAIL                 | TYPE     | CODEVALUE                    |
++| email                 | TYPE     | CODEVALUE                    |
+ +-----------------------+----------+------------------------------+
+ | ftremblay@gmail.com   | BASE64   | ZnRyZW1ibGF5QGdtYWlsLmNvbQ== |
+ | ftremblay@gmail.com   | HASHCODE | 1248316799                   |
+diff --git a/plus/src/test/resources/sql/functions.iq b/plus/src/test/resources/sql/functions.iq
+index 9d4376275..50f361442 100644
+--- a/plus/src/test/resources/sql/functions.iq
++++ b/plus/src/test/resources/sql/functions.iq
+@@ -32,7 +32,7 @@ SELECT email, ASCONCATOFPARAMS(firstname, lastname) AS joined FROM SIMPLE_CUSTOM
+ # Checks whether CHOOSENCUSTOMFUNCTION function is properly computed and not passed to subschema, like jdbc
+ SELECT * FROM SIMPLE_CUSTOMER WHERE email = CHOSENCUSTOMEREMAIL();
+ +-----------+----------+---------------------+
+-| FIRSTNAME | LASTNAME | EMAIL               |
++| firstname | lastname | email               |
+ +-----------+----------+---------------------+
+ | François  | Tremblay | ftremblay@gmail.com |
+ +-----------+----------+---------------------+

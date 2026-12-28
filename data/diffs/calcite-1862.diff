@@ -1,0 +1,271 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+index 7f2c4beef..d095c7910 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/RexImpTable.java
+@@ -98,6 +98,8 @@ import static org.apache.calcite.linq4j.tree.ExpressionType.Subtract;
+ import static org.apache.calcite.linq4j.tree.ExpressionType.UnaryPlus;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.CHR;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.COMPRESS;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.CONCAT2;
++import static org.apache.calcite.sql.fun.SqlLibraryOperators.CONCAT_FUNCTION;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.COSH;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.DAYNAME;
+ import static org.apache.calcite.sql.fun.SqlLibraryOperators.DIFFERENCE;
+@@ -332,6 +334,8 @@ public class RexImpTable {
+         NullPolicy.STRICT);
+     defineMethod(CONCAT, BuiltInMethod.STRING_CONCAT.method,
+         NullPolicy.STRICT);
++    defineMethod(CONCAT_FUNCTION, BuiltInMethod.MULTI_STRING_CONCAT.method, NullPolicy.STRICT);
++    defineMethod(CONCAT2, BuiltInMethod.STRING_CONCAT.method, NullPolicy.STRICT);
+     defineMethod(OVERLAY, BuiltInMethod.OVERLAY.method, NullPolicy.STRICT);
+     defineMethod(POSITION, BuiltInMethod.POSITION.method, NullPolicy.STRICT);
+     defineMethod(ASCII, BuiltInMethod.ASCII.method, NullPolicy.STRICT);
+diff --git a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+index 9227d237b..43934f369 100644
+--- a/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
++++ b/core/src/main/java/org/apache/calcite/runtime/SqlFunctions.java
+@@ -460,6 +460,11 @@ public class SqlFunctions {
+     return s0.concat(s1);
+   }
+ 
++  /** SQL {@code concat(arg0, arg1, arg2, ...)} function. */
++  public static String concat(String... args) {
++    return String.join("", args);
++  }
++
+   /** SQL {@code RTRIM} function applied to string. */
+   public static String rtrim(String s) {
+     return trim(false, true, " ", s);
+diff --git a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+index dd94b7fd4..26589d2e4 100644
+--- a/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
++++ b/core/src/main/java/org/apache/calcite/sql/fun/SqlLibraryOperators.java
+@@ -278,23 +278,27 @@ public abstract class SqlLibraryOperators {
+ 
+   /** The "CONCAT(arg, ...)" function that concatenates strings.
+    * For example, "CONCAT('a', 'bc', 'd')" returns "abcd". */
+-  @LibraryOperator(libraries = {MYSQL, POSTGRESQL, ORACLE})
++  @LibraryOperator(libraries = {MYSQL, POSTGRESQL})
+   public static final SqlFunction CONCAT_FUNCTION =
+       new SqlFunction("CONCAT",
+           SqlKind.OTHER_FUNCTION,
+-          ReturnTypes.cascade(
+-              opBinding -> {
+-                int precision = opBinding.collectOperandTypes().stream()
+-                    .mapToInt(RelDataType::getPrecision).sum();
+-                return opBinding.getTypeFactory()
+-                    .createSqlType(SqlTypeName.VARCHAR, precision);
+-              },
+-              SqlTypeTransforms.TO_NULLABLE),
++          ReturnTypes.MULTIVALENT_STRING_SUM_PRECISION_NULLABLE,
+           null,
+           OperandTypes.repeat(SqlOperandCountRanges.from(2),
+               OperandTypes.STRING),
+           SqlFunctionCategory.STRING);
+ 
++  /** The "CONCAT(arg0, arg1)" function that concatenates strings.
++   * For example, "CONCAT('a', 'bc')" returns "abc". */
++  @LibraryOperator(libraries = {ORACLE})
++  public static final SqlFunction CONCAT2 =
++      new SqlFunction("CONCAT",
++          SqlKind.OTHER_FUNCTION,
++          ReturnTypes.MULTIVALENT_STRING_SUM_PRECISION_NULLABLE,
++          null,
++          OperandTypes.STRING_SAME_SAME,
++          SqlFunctionCategory.STRING);
++
+   @LibraryOperator(libraries = {MYSQL})
+   public static final SqlFunction REVERSE =
+       new SqlFunction("REVERSE",
+diff --git a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+index 3f157ce03..4d5a90501 100644
+--- a/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
++++ b/core/src/main/java/org/apache/calcite/sql/type/ReturnTypes.java
+@@ -655,6 +655,59 @@ public abstract class ReturnTypes {
+         return ret;
+       };
+ 
++
++  /**
++   * Type-inference strategy for String concatenation.
++   * Result is varying if either input is; otherwise fixed.
++   * For example,
++   *
++   * <p>concat(cast('a' as varchar(2)), cast('b' as varchar(3)),cast('c' as varchar(2)))
++   * returns varchar(7).</p>
++   *
++   * <p>concat(cast('a' as varchar), cast('b' as varchar(2), cast('c' as varchar(2))))
++   * returns varchar.</p>
++   *
++   * <p>concat(cast('a' as varchar(65535)), cast('b' as varchar(2)), cast('c' as varchar(2)))
++   * returns varchar.</p>
++   */
++  public static final SqlReturnTypeInference MULTIVALENT_STRING_SUM_PRECISION =
++      opBinding -> {
++        boolean hasPrecisionNotSpecifiedOperand = false;
++        boolean precisionOverflow = false;
++        int typePrecision;
++        long amount = 0;
++        List<RelDataType> operandTypes = opBinding.collectOperandTypes();
++        final RelDataTypeFactory typeFactory = opBinding.getTypeFactory();
++        final RelDataTypeSystem typeSystem = typeFactory.getTypeSystem();
++        for (RelDataType operandType: operandTypes) {
++          int operandPrecision = operandType.getPrecision();
++          amount = (long) operandPrecision + amount;
++          if (operandPrecision == RelDataType.PRECISION_NOT_SPECIFIED) {
++            hasPrecisionNotSpecifiedOperand = true;
++            break;
++          }
++          if (amount > typeSystem.getMaxPrecision(SqlTypeName.VARCHAR)) {
++            precisionOverflow = true;
++            break;
++          }
++        }
++        if (hasPrecisionNotSpecifiedOperand || precisionOverflow) {
++          typePrecision = RelDataType.PRECISION_NOT_SPECIFIED;
++        } else {
++          typePrecision = (int) amount;
++        }
++
++        return opBinding.getTypeFactory()
++            .createSqlType(SqlTypeName.VARCHAR, typePrecision);
++      };
++
++  /**
++   * Same as {@link #MULTIVALENT_STRING_SUM_PRECISION} and using
++   * {@link org.apache.calcite.sql.type.SqlTypeTransforms#TO_NULLABLE}.
++   */
++  public static final SqlReturnTypeInference MULTIVALENT_STRING_SUM_PRECISION_NULLABLE =
++      cascade(MULTIVALENT_STRING_SUM_PRECISION, SqlTypeTransforms.TO_NULLABLE);
++
+   /**
+    * Same as {@link #DYADIC_STRING_SUM_PRECISION} and using
+    * {@link org.apache.calcite.sql.type.SqlTypeTransforms#TO_NULLABLE},
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 6c3951c0e..22df142c7 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -370,6 +370,7 @@ public enum BuiltInMethod {
+       int.class),
+   CHAR_LENGTH(SqlFunctions.class, "charLength", String.class),
+   STRING_CONCAT(SqlFunctions.class, "concat", String.class, String.class),
++  MULTI_STRING_CONCAT(SqlFunctions.class, "concat", String[].class),
+   FLOOR_DIV(DateTimeUtils.class, "floorDiv", long.class, long.class),
+   FLOOR_MOD(DateTimeUtils.class, "floorMod", long.class, long.class),
+   ADD_MONTHS(SqlFunctions.class, "addMonths", long.class, int.class),
+diff --git a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+index 53f6478d3..d2f98ba08 100644
+--- a/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
++++ b/core/src/test/java/org/apache/calcite/sql/test/SqlOperatorBaseTest.java
+@@ -64,6 +64,7 @@ import org.apache.calcite.util.Util;
+ import org.apache.calcite.util.trace.CalciteTrace;
+ 
+ import com.google.common.base.Throwables;
++import com.google.common.collect.ImmutableList;
+ 
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Disabled;
+@@ -195,6 +196,9 @@ public abstract class SqlOperatorBaseTest {
+   public static final String LITERAL_OUT_OF_RANGE_MESSAGE =
+       "(?s).*Numeric literal.*out of range.*";
+ 
++  public static final String INVALID_ARGUMENTS_NUMBER =
++      "Invalid number of arguments to function .* Was expecting .* arguments";
++
+   public static final boolean TODO = false;
+ 
+   /**
+@@ -2169,6 +2173,37 @@ public abstract class SqlOperatorBaseTest {
+         "VARCHAR(33335) NOT NULL");
+     tester.checkNull("x'ff' || cast(null as varbinary)");
+     tester.checkNull(" cast(null as ANY) || cast(null as ANY) ");
++    tester.checkString("cast('a' as varchar) || cast('b' as varchar) "
++        + "|| cast('c' as varchar)", "abc", "VARCHAR NOT NULL");
++
++    final SqlTester tester1 = tester(SqlLibrary.MYSQL);
++    final SqlTester tester2 = tester(SqlLibrary.POSTGRESQL);
++    final SqlTester tester3 = tester(SqlLibrary.ORACLE);
++    for (SqlTester sqlTester: ImmutableList.of(tester1, tester2)) {
++      sqlTester.setFor(SqlLibraryOperators.CONCAT_FUNCTION);
++      sqlTester.checkString("concat('a', 'b', 'c')", "abc",
++          "VARCHAR(3) NOT NULL");
++      sqlTester.checkString("concat(cast('a' as varchar), cast('b' as varchar), "
++          + "cast('c' as varchar))", "abc", "VARCHAR NOT NULL");
++      sqlTester.checkNull("concat('a', 'b', cast(null as char(2)))");
++      sqlTester.checkNull("concat(cast(null as ANY), 'b', cast(null as char(2)))");
++      sqlTester.checkString("concat('', '', 'a')", "a", "VARCHAR(1) NOT NULL");
++      sqlTester.checkString("concat('', '', '')", "", "VARCHAR(0) NOT NULL");
++      sqlTester.checkFails("^concat()^", INVALID_ARGUMENTS_NUMBER, false);
++    }
++    tester3.setFor(SqlLibraryOperators.CONCAT2);
++    tester3.checkString("concat(cast('fe' as char(2)), cast('df' as varchar(65535)))",
++        "fedf", "VARCHAR NOT NULL");
++    tester3.checkString("concat(cast('fe' as char(2)), cast('df' as varchar))",
++        "fedf", "VARCHAR NOT NULL");
++    tester3.checkString("concat(cast('fe' as char(2)), cast('df' as varchar(33333)))",
++        "fedf", "VARCHAR(33335) NOT NULL");
++    tester3.checkString("concat('', '')", "", "VARCHAR(0) NOT NULL");
++    tester3.checkString("concat('', 'a')", "a", "VARCHAR(1) NOT NULL");
++    tester3.checkString("concat('a', 'b')", "ab", "VARCHAR(2) NOT NULL");
++    tester3.checkNull("concat('a', cast(null as varchar))");
++    tester3.checkFails("^concat('a', 'b', 'c')^", INVALID_ARGUMENTS_NUMBER, false);
++    tester3.checkFails("^concat('a')^", INVALID_ARGUMENTS_NUMBER, false);
+   }
+ 
+   @Test public void testModOperator() {
+diff --git a/core/src/test/resources/sql/functions.iq b/core/src/test/resources/sql/functions.iq
+index 4585633f9..b3cefadbb 100644
+--- a/core/src/test/resources/sql/functions.iq
++++ b/core/src/test/resources/sql/functions.iq
+@@ -54,6 +54,19 @@ SELECT ExtractValue('<a>c</a>', '//a');
+ 
+ !ok
+ 
++# STRING Functions
++
++#CONCAT
++SELECT CONCAT('c', 'h', 'a', 'r');
+++--------+
++| EXPR$0 |
+++--------+
++| char   |
+++--------+
++(1 row)
++
++!ok
++
+ # Compression Functions
+ 
+ SELECT COMPRESS('sample');
+@@ -102,6 +115,17 @@ select sinh(1);
+ 
+ !ok
+ 
++#CONCAT
++select concat('a', 'b');
+++--------+
++| EXPR$0 |
+++--------+
++| ab     |
+++--------+
++(1 row)
++
++!ok
++
+ SELECT XMLTRANSFORM(
+                    '<?xml version="1.0"?>
+                     <Article>
+diff --git a/site/_docs/reference.md b/site/_docs/reference.md
+index b22f2d60a..633694229 100644
+--- a/site/_docs/reference.md
++++ b/site/_docs/reference.md
+@@ -2322,7 +2322,8 @@ semantics.
+ | p | expr :: type                                   | Casts *expr* to *type*
+ | o | CHR(integer) | Returns the character having the binary equivalent to *integer* as a CHAR value
+ | o | COSH(numeric)                                  | Returns the hyperbolic cosine of *numeric*
+-| m o p | CONCAT(string [, string ]*)                | Concatenates two or more strings
++| o | CONCAT(string, string)                         | Concatenates two strings
++| m p | CONCAT(string [, string ]*)                  | Concatenates two or more strings
+ | m | COMPRESS(string)                               | Compresses a string using zlib compression and returns the result as a binary string.
+ | p | CONVERT_TIMEZONE(tz1, tz2, datetime)           | Converts the timezone of *datetime* from *tz1* to *tz2*
+ | m | DAYNAME(datetime)                              | Returns the name, in the connection's locale, of the weekday in *datetime*; for example, it returns '星期日' for both DATE '2020-02-10' and TIMESTAMP '2020-02-10 10:10:10'

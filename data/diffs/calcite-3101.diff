@@ -1,0 +1,439 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableDistinctTableSpool.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableDistinctTableSpool.java
+new file mode 100644
+index 000000000..05303d3f7
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableDistinctTableSpool.java
+@@ -0,0 +1,76 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.enumerable;
++
++import org.apache.calcite.linq4j.function.Experimental;
++import org.apache.calcite.linq4j.tree.Expression;
++import org.apache.calcite.linq4j.tree.Expressions;
++import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptTable;
++import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.rel.RelCollationTraitDef;
++import org.apache.calcite.rel.RelDistributionTraitDef;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.core.Spool;
++import org.apache.calcite.rel.metadata.RelMetadataQuery;
++import org.apache.calcite.util.BuiltInMethod;
++import org.apache.calcite.util.Util;
++
++/**
++ * Similar to {@link EnumerableTableSpool}, but with a control to remove duplicates.
++ *
++ * <p>NOTE: The current API is experimental and subject to change without
++ * notice.
++ */
++@Experimental
++public class EnumerableDistinctTableSpool extends EnumerableTableSpool {
++
++  protected EnumerableDistinctTableSpool(RelOptCluster cluster, RelTraitSet traitSet,
++      RelNode input, Type readType, Type writeType, RelOptTable table) {
++    super(cluster, traitSet, input, readType, writeType, table);
++  }
++
++  /** Creates an EnumerableDistinctTableSpool. */
++  public static EnumerableDistinctTableSpool create(RelNode input, Type readType,
++      Type writeType, RelOptTable table) {
++    RelOptCluster cluster = input.getCluster();
++    RelMetadataQuery mq = cluster.getMetadataQuery();
++    RelTraitSet traitSet = cluster.traitSetOf(EnumerableConvention.INSTANCE)
++        .replaceIfs(RelCollationTraitDef.INSTANCE,
++            () -> mq.collations(input))
++        .replaceIf(RelDistributionTraitDef.INSTANCE,
++            () -> mq.distribution(input));
++    return new EnumerableDistinctTableSpool(cluster, traitSet, input, readType, writeType, table);
++  }
++
++  @Override protected Spool copy(RelTraitSet traitSet, RelNode input,
++      Type readType, Type writeType) {
++    return new EnumerableDistinctTableSpool(input.getCluster(), traitSet, input,
++        readType, writeType, table);
++  }
++
++  @Override protected Expression getSpoolExpression(Expression collectionExp, Expression inputExp,
++      PhysType resultPhysType) {
++    return Expressions.call(
++        BuiltInMethod.LAZY_DISTINCT_COLLECTION_SPOOL.method,
++        collectionExp,
++        inputExp,
++        Util.first(
++            resultPhysType.comparer(),
++            Expressions.call(BuiltInMethod.IDENTITY_COMPARER.method)));
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpool.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpool.java
+index f272376ca..2444f3cd9 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpool.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpool.java
+@@ -44,7 +44,7 @@ import org.apache.calcite.util.BuiltInMethod;
+ @Experimental
+ public class EnumerableTableSpool extends TableSpool implements EnumerableRel {
+ 
+-  private EnumerableTableSpool(RelOptCluster cluster, RelTraitSet traitSet,
++  protected EnumerableTableSpool(RelOptCluster cluster, RelTraitSet traitSet,
+       RelNode input, Type readType, Type writeType, RelOptTable table) {
+     super(cluster, traitSet, input, readType, writeType, table);
+   }
+@@ -92,17 +92,21 @@ public class EnumerableTableSpool extends TableSpool implements EnumerableRel {
+ 
+     Expression inputExp = builder.append("input", inputResult.block);
+ 
+-    Expression spoolExp =
+-        Expressions.call(BuiltInMethod.LAZY_COLLECTION_SPOOL.method,
+-            collectionExp, inputExp);
+-    builder.add(spoolExp);
+-
+     PhysType physType =
+         PhysTypeImpl.of(implementor.getTypeFactory(),
+             getRowType(), pref.prefer(inputResult.format));
++
++    Expression spoolExp = this.getSpoolExpression(collectionExp, inputExp, physType);
++    builder.add(spoolExp);
++
+     return implementor.result(physType, builder.toBlock());
+   }
+ 
++  protected Expression getSpoolExpression(Expression collectionExp, Expression inputExp,
++      PhysType resultPhysType) {
++    return Expressions.call(BuiltInMethod.LAZY_COLLECTION_SPOOL.method, collectionExp, inputExp);
++  }
++
+   @Override protected Spool copy(RelTraitSet traitSet, RelNode input,
+       Type readType, Type writeType) {
+     return new EnumerableTableSpool(input.getCluster(), traitSet, input,
+diff --git a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpoolRule.java b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpoolRule.java
+index 829a8d8d8..1614958ec 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpoolRule.java
++++ b/core/src/main/java/org/apache/calcite/adapter/enumerable/EnumerableTableSpoolRule.java
+@@ -21,6 +21,7 @@ import org.apache.calcite.plan.Convention;
+ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.convert.ConverterRule;
+ import org.apache.calcite.rel.core.TableSpool;
++import org.apache.calcite.rel.logical.LogicalDistinctTableSpool;
+ import org.apache.calcite.rel.logical.LogicalTableSpool;
+ 
+ /**
+@@ -47,11 +48,20 @@ public class EnumerableTableSpoolRule extends ConverterRule {
+ 
+   @Override public RelNode convert(RelNode rel) {
+     TableSpool spool = (TableSpool) rel;
+-    return EnumerableTableSpool.create(
+-        convert(spool.getInput(),
+-            spool.getInput().getTraitSet().replace(EnumerableConvention.INSTANCE)),
+-        spool.readType,
+-        spool.writeType,
+-        spool.getTable());
++    if (spool instanceof LogicalDistinctTableSpool) {
++      return EnumerableDistinctTableSpool.create(
++          convert(spool.getInput(),
++              spool.getInput().getTraitSet().replace(EnumerableConvention.INSTANCE)),
++          spool.readType,
++          spool.writeType,
++          spool.getTable());
++    } else {
++      return EnumerableTableSpool.create(
++          convert(spool.getInput(),
++              spool.getInput().getTraitSet().replace(EnumerableConvention.INSTANCE)),
++          spool.readType,
++          spool.writeType,
++          spool.getTable());
++    }
+   }
+ }
+diff --git a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+index 3a0d54335..3effccb9b 100644
+--- a/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
++++ b/core/src/main/java/org/apache/calcite/rel/core/RelFactories.java
+@@ -28,6 +28,7 @@ import org.apache.calcite.rel.RelNode;
+ import org.apache.calcite.rel.hint.RelHint;
+ import org.apache.calcite.rel.logical.LogicalAggregate;
+ import org.apache.calcite.rel.logical.LogicalCorrelate;
++import org.apache.calcite.rel.logical.LogicalDistinctTableSpool;
+ import org.apache.calcite.rel.logical.LogicalExchange;
+ import org.apache.calcite.rel.logical.LogicalFilter;
+ import org.apache.calcite.rel.logical.LogicalIntersect;
+@@ -610,6 +611,10 @@ public class RelFactories {
+     /** Creates a {@link TableSpool}. */
+     RelNode createTableSpool(RelNode input, Spool.Type readType,
+         Spool.Type writeType, RelOptTable table);
++
++    /** Creates a {@link TableSpool}. */
++    RelNode createTableSpool(RelNode input, Spool.Type readType,
++        Spool.Type writeType, RelOptTable table, boolean all);
+   }
+ 
+   /**
+@@ -621,6 +626,13 @@ public class RelFactories {
+         Spool.Type writeType, RelOptTable table) {
+       return LogicalTableSpool.create(input, readType, writeType, table);
+     }
++
++    @Override public RelNode createTableSpool(RelNode input, Spool.Type readType,
++        Spool.Type writeType, RelOptTable table, boolean all) {
++      return all
++        ? createTableSpool(input, readType, writeType, table)
++        : LogicalDistinctTableSpool.create(input, readType, writeType, table);
++    }
+   }
+ 
+   /**
+diff --git a/core/src/main/java/org/apache/calcite/rel/logical/LogicalDistinctTableSpool.java b/core/src/main/java/org/apache/calcite/rel/logical/LogicalDistinctTableSpool.java
+new file mode 100644
+index 000000000..a7c58dae0
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/rel/logical/LogicalDistinctTableSpool.java
+@@ -0,0 +1,64 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.rel.logical;
++
++import org.apache.calcite.linq4j.function.Experimental;
++import org.apache.calcite.plan.Convention;
++import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptTable;
++import org.apache.calcite.plan.RelTraitSet;
++import org.apache.calcite.rel.RelCollationTraitDef;
++import org.apache.calcite.rel.RelDistributionTraitDef;
++import org.apache.calcite.rel.RelNode;
++import org.apache.calcite.rel.core.Spool;
++import org.apache.calcite.rel.metadata.RelMetadataQuery;
++
++/**
++ * Sub-class of {@link LogicalTableSpool} that removes duplicated elements.
++ *
++ * <p>NOTE: The current API is experimental and subject to change without
++ * notice.
++ */
++@Experimental
++public class LogicalDistinctTableSpool extends LogicalTableSpool {
++
++  public LogicalDistinctTableSpool(RelOptCluster cluster, RelTraitSet traitSet, RelNode input,
++      Type readType, Type writeType, RelOptTable table) {
++    super(cluster, traitSet, input, readType, writeType, table);
++  }
++
++  /** Creates a LogicalDistinctTableSpool. */
++  public static LogicalDistinctTableSpool create(RelNode input, Type readType,
++      Type writeType, RelOptTable table) {
++    RelOptCluster cluster = input.getCluster();
++    RelMetadataQuery mq = cluster.getMetadataQuery();
++    RelTraitSet traitSet = cluster.traitSetOf(Convention.NONE)
++        .replaceIfs(RelCollationTraitDef.INSTANCE,
++            () -> mq.collations(input))
++        .replaceIf(RelDistributionTraitDef.INSTANCE,
++            () -> mq.distribution(input));
++    return new LogicalDistinctTableSpool(cluster, traitSet, input, readType, writeType, table);
++  }
++
++  //~ Methods ----------------------------------------------------------------
++
++  @Override protected Spool copy(RelTraitSet traitSet, RelNode input,
++      Type readType, Type writeType) {
++    return new LogicalDistinctTableSpool(input.getCluster(), traitSet, input,
++        readType, writeType, table);
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+index 66814f9cb..1086d6727 100644
+--- a/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
++++ b/core/src/main/java/org/apache/calcite/tools/RelBuilder.java
+@@ -2715,13 +2715,14 @@ public class RelBuilder {
+    *
+    * @param readType Spool's read type (as described in {@link Spool.Type})
+    * @param writeType Spool's write type (as described in {@link Spool.Type})
++   * @param all whether duplicates will be considered or not
+    * @param table Table to write into
+    */
+   private RelBuilder tableSpool(Spool.Type readType, Spool.Type writeType,
+-      RelOptTable table) {
++      RelOptTable table, boolean all) {
+     RelNode spool =
+         struct.spoolFactory.createTableSpool(peek(), readType, writeType,
+-            table);
++            table, all);
+     replaceTop(spool);
+     return this;
+   }
+@@ -2775,8 +2776,9 @@ public class RelBuilder {
+       throw RESOURCE.tableNotFound(tableName).ex();
+     }
+ 
+-    RelNode iterative = tableSpool(Spool.Type.LAZY, Spool.Type.LAZY, finder.relOptTable).build();
+-    RelNode seed = tableSpool(Spool.Type.LAZY, Spool.Type.LAZY, finder.relOptTable).build();
++    RelNode iterative =
++        tableSpool(Spool.Type.LAZY, Spool.Type.LAZY, finder.relOptTable, all).build();
++    RelNode seed = tableSpool(Spool.Type.LAZY, Spool.Type.LAZY, finder.relOptTable, all).build();
+     RelNode repeatUnion =
+         struct.repeatUnionFactory.createRepeatUnion(seed, iterative, all,
+             iterationLimit, finder.relOptTable);
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 2b3eaaf08..affcce680 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -248,6 +248,8 @@ public enum BuiltInMethod {
+       Comparator.class, boolean.class, EqualityComparer.class),
+   LAZY_COLLECTION_SPOOL(EnumerableDefaults.class, "lazyCollectionSpool", Collection.class,
+       Enumerable.class),
++  LAZY_DISTINCT_COLLECTION_SPOOL(EnumerableDefaults.class, "lazyDistinctCollectionSpool",
++      Collection.class, Enumerable.class, EqualityComparer.class),
+   INTERSECT(ExtendedEnumerable.class, "intersect", Enumerable.class, boolean.class),
+   EXCEPT(ExtendedEnumerable.class, "except", Enumerable.class, boolean.class),
+   SKIP(ExtendedEnumerable.class, "skip", int.class),
+diff --git a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableRepeatUnionTest.java b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableRepeatUnionTest.java
+index b7c18f4a3..a1f8af950 100644
+--- a/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableRepeatUnionTest.java
++++ b/core/src/test/java/org/apache/calcite/test/enumerable/EnumerableRepeatUnionTest.java
+@@ -67,6 +67,14 @@ class EnumerableRepeatUnionTest {
+                         builder.literal(1)))
+                 .repeatUnion("DELTA", true)
+                 .build())
++        .explainHookMatches(""
++            + "EnumerableRepeatUnion(all=[true])\n"
++            + "  EnumerableTableSpool(readType=[LAZY], writeType=[LAZY], table=[[DELTA]])\n"
++            + "    EnumerableValues(tuples=[[{ 1 }]])\n"
++            + "  EnumerableTableSpool(readType=[LAZY], writeType=[LAZY], table=[[DELTA]])\n"
++            + "    EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[+($t0, $t1)], expr#3=[10], expr#4=[<($t0, $t3)], $f0=[$t2], $condition=[$t4])\n"
++            + "      EnumerableInterpreter\n"
++            + "        BindableTableScan(table=[[DELTA]])\n")
+         .returnsOrdered("i=1", "i=2", "i=3", "i=4", "i=5", "i=6", "i=7", "i=8", "i=9", "i=10");
+   }
+ 
+@@ -94,6 +102,14 @@ class EnumerableRepeatUnionTest {
+                         builder.literal(10)))
+                 .repeatUnion("AUX", false)
+                 .build())
++        .explainHookMatches(""
++            + "EnumerableRepeatUnion(all=[false])\n"
++            + "  EnumerableDistinctTableSpool(readType=[LAZY], writeType=[LAZY], table=[[AUX]])\n"
++            + "    EnumerableValues(tuples=[[{ 0 }]])\n"
++            + "  EnumerableDistinctTableSpool(readType=[LAZY], writeType=[LAZY], table=[[AUX]])\n"
++            + "    EnumerableCalc(expr#0=[{inputs}], expr#1=[1], expr#2=[+($t0, $t1)], expr#3=[10], expr#4=[MOD($t2, $t3)], expr#5=[<($t0, $t3)], $f0=[$t4], $condition=[$t5])\n"
++            + "      EnumerableInterpreter\n"
++            + "        BindableTableScan(table=[[AUX]])\n")
+         .returnsOrdered("i=0", "i=1", "i=2", "i=3", "i=4", "i=5", "i=6", "i=7", "i=8", "i=9");
+   }
+ 
+@@ -122,6 +138,14 @@ class EnumerableRepeatUnionTest {
+                     builder.field(1))
+                 .repeatUnion("AUX", false)
+                 .build())
++        .explainHookMatches(""
++            + "EnumerableRepeatUnion(all=[false])\n"
++            + "  EnumerableDistinctTableSpool(readType=[LAZY], writeType=[LAZY], table=[[AUX]])\n"
++            + "    EnumerableValues(tuples=[[{ 0, 0 }]])\n"
++            + "  EnumerableDistinctTableSpool(readType=[LAZY], writeType=[LAZY], table=[[AUX]])\n"
++            + "    EnumerableCalc(expr#0..1=[{inputs}], expr#2=[1], expr#3=[+($t0, $t2)], expr#4=[10], expr#5=[MOD($t3, $t4)], expr#6=[<($t0, $t4)], $f0=[$t5], j=[$t1], $condition=[$t6])\n"
++            + "      EnumerableInterpreter\n"
++            + "        BindableTableScan(table=[[AUX]])\n")
+         .returnsOrdered("i=0; j=0",
+             "i=1; j=0",
+             "i=2; j=0",
+diff --git a/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java b/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
+index 025487cf3..59a69b84e 100644
+--- a/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
++++ b/linq4j/src/main/java/org/apache/calcite/linq4j/EnumerableDefaults.java
+@@ -60,6 +60,7 @@ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.NoSuchElementException;
+@@ -4695,6 +4696,63 @@ public abstract class EnumerableDefaults {
+     };
+   }
+ 
++  /** Lazy read and lazy write spool that stores data into a collection, without duplicates. */
++  @SuppressWarnings("unchecked")
++  public static <TSource> Enumerable<TSource> lazyDistinctCollectionSpool(
++      Collection<TSource> outputCollection,
++      Enumerable<TSource> input,
++      EqualityComparer<TSource> comparer) {
++
++    return new AbstractEnumerable<TSource>() {
++      @Override public Enumerator<TSource> enumerator() {
++        return new Enumerator<TSource>() {
++          private TSource current = (TSource) DUMMY;
++          private final Enumerator<TSource> inputEnumerator = input.enumerator();
++          private final Collection<TSource> collection = outputCollection;
++          private final Set<Wrapped<TSource>> tempCollection = new LinkedHashSet<>();
++          private final Function1<TSource, Wrapped<TSource>> wrapper = wrapperFor(comparer);
++
++          @Override public TSource current() {
++            if (current == DUMMY) {
++              throw new NoSuchElementException();
++            }
++            return current;
++          }
++
++          @Override public boolean moveNext() {
++            while (inputEnumerator.moveNext()) {
++              current = inputEnumerator.current();
++              // check duplicates
++              if (tempCollection.add(wrapper.apply(current))) {
++                return true;
++              }
++            }
++            flush();
++            return false;
++          }
++
++          private void flush() {
++            collection.clear();
++            for (Wrapped<TSource> sourceWrapped : tempCollection) {
++              collection.add(sourceWrapped.element);
++            }
++            tempCollection.clear();
++          }
++
++          @Override public void reset() {
++            inputEnumerator.reset();
++            collection.clear();
++            tempCollection.clear();
++          }
++
++          @Override public void close() {
++            inputEnumerator.close();
++          }
++        };
++      }
++    };
++  }
++
+   /**
+    * Merge Union Enumerable.
+    * Performs a union (or union all) of all its inputs (which must be already sorted),

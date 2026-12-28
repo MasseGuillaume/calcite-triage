@@ -1,0 +1,292 @@
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+index 170a46c6e..2709c640a 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleQueue.java
+@@ -46,6 +46,7 @@ import java.util.Iterator;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ThreadLocalRandom;
+ 
+ /**
+  * Priority queue of relexps whose rules have not been called, and rule-matches
+@@ -328,11 +329,7 @@ class RuleQueue {
+   void addMatch(VolcanoRuleMatch match) {
+     final String matchName = match.toString();
+     for (PhaseMatchList matchList : matchListMap.values()) {
+-      if (!matchList.names.add(matchName)) {
+-        // Identical match has already been added.
+-        continue;
+-      }
+-
++      // If the rule is not required for this phase, ignore it
+       Set<String> phaseRuleSet = phaseRuleMapping.get(matchList.phase);
+       if (phaseRuleSet != ALL_RULES) {
+         String ruleDescription = match.getRule().toString();
+@@ -341,6 +338,12 @@ class RuleQueue {
+         }
+       }
+ 
++      if (!matchList.names.add(matchName)) {
++        // Identical match has already been added.
++        continue;
++      }
++
++
+       LOGGER.trace("{} Rule-match queued: {}", matchList.phase.toString(), matchName);
+ 
+       matchList.list.add(match);
+@@ -378,6 +381,9 @@ class RuleQueue {
+    * </blockquote>
+    */
+   double computeImportance(RelSubset subset) {
++    if (true) {
++      return 1.0;
++    }
+     double importance;
+     if (subset == planner.root) {
+       // The root always has importance = 1
+@@ -465,13 +471,13 @@ class RuleQueue {
+       } else {
+         // If we're not tracing, it's not worth the effort of sorting the
+         // list to find the minimum.
+-        match = null;
+-        int bestPos = -1;
+-        int i = -1;
+-        for (VolcanoRuleMatch match2 : matchList) {
+-          ++i;
+-          if (match == null
+-              || MATCH_COMPARATOR.compare(match2, match) < 0) {
++        match = matchList.get(0);
++        int bestPos = 0;
++        for (int i = 1; i < matchList.size(); i++) {
++          VolcanoRuleMatch match2 = matchList.get(i);
++          final int newRels = planner.compareMatches(match2, match);
++          if (newRels < 0
++              || newRels == 0 && ThreadLocalRandom.current().nextBoolean()) {
+             bestPos = i;
+             match = match2;
+           }
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatistics.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatistics.java
+new file mode 100644
+index 000000000..a1277a3e5
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatistics.java
+@@ -0,0 +1,73 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.plan.volcano;
++
++class RuleStatistics implements Comparable<RuleStatistics> {
++  private static final double ALPHA = 0.8;
++
++  private int sampleCount;
++  private double rels;
++  private double sets;
++  private double setChurn;
++  private double registerChurn;
++
++  public void add(int rels, int sets, int setChurn, int registerChurn) {
++    this.sampleCount++;
++    this.rels = decay(this.rels, rels);
++    this.sets = decay(this.sets, sets);
++    this.setChurn = decay(this.setChurn, setChurn);
++    this.registerChurn = decay(this.registerChurn, registerChurn);
++  }
++
++  private double decay(double prev, double next) {
++    return prev * ALPHA + next * (1 - ALPHA);
++  }
++
++  public boolean reduces() {
++    return rels < 0.1 || sets < 0.1;
++  }
++
++  public boolean expands() {
++    return rels > 0.1 || sets > 0.1;
++  }
++
++  @Override public int compareTo(RuleStatistics o) {
++    if (this.sampleCount != 0 && o.sampleCount != 0) {
++      if (rels != o.rels) {
++        return Double.compare(rels, o.rels);
++      }
++      if (sets != o.sets) {
++        return Double.compare(sets, o.sets);
++      }
++      if (setChurn != o.setChurn) {
++        return Double.compare(setChurn, o.setChurn);
++      }
++      if (registerChurn != o.registerChurn) {
++        return Double.compare(registerChurn, o.registerChurn);
++      }
++    }
++    return 0;
++  }
++
++  @Override public String toString() {
++    return sampleCount
++        + ", rels " + rels
++        + ", sets " + sets
++        + ", setChurn " + setChurn
++        + ", registers " + registerChurn;
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatisticsHolder.java b/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatisticsHolder.java
+new file mode 100644
+index 000000000..07ad6d47e
+--- /dev/null
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/RuleStatisticsHolder.java
+@@ -0,0 +1,51 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.plan.volcano;
++
++import org.apache.calcite.plan.RelOptRule;
++
++import java.util.HashMap;
++import java.util.Map;
++import javax.annotation.Nonnull;
++import javax.annotation.Nullable;
++
++class RuleStatisticsHolder {
++  private final Map<Class<? extends RelOptRule>, RuleStatistics> statistics = new HashMap<>();
++
++  private Class<? extends RelOptRule> key(VolcanoRuleCall call) {
++    return call.rule.getClass();
++  }
++
++  public void onComplete(@Nonnull VolcanoRuleCall call,
++                         int rels, int sets, int setChurn, int registerChurn) {
++    final Class<? extends RelOptRule> key = key(call);
++    RuleStatistics stats = statistics.get(key);
++    if (stats == null) {
++      stats = new RuleStatistics();
++      statistics.put(key, stats);
++    }
++    stats.add(rels, sets, setChurn, registerChurn);
++  }
++
++  public @Nullable RuleStatistics get(@Nonnull VolcanoRuleCall call) {
++    return statistics.get(key(call));
++  }
++
++  public void clear() {
++    statistics.clear();
++  }
++}
+diff --git a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+index afda2b524..9d04da43e 100644
+--- a/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
++++ b/core/src/main/java/org/apache/calcite/plan/volcano/VolcanoPlanner.java
+@@ -81,6 +81,7 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ThreadLocalRandom;
+ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
+ 
+@@ -203,6 +204,8 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+    */
+   private int registerCount;
+ 
++  private RuleStatisticsHolder ruleStatisticsHolder = new RuleStatisticsHolder();
++
+   /**
+    * Listener for this planner, or null if none set.
+    */
+@@ -433,6 +436,7 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     this.materializations.clear();
+     this.latticeByName.clear();
+     this.provenanceMap.clear();
++    this.ruleStatisticsHolder.clear();
+   }
+ 
+   public List<RelOptRule> getRules() {
+@@ -632,12 +636,28 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+           break;
+         }
+ 
++        final int relsBefore = mapDigestToRel.size();
++        final int setsBefore = allSets.size();
++        final int setsChurnBefore = nextSetId;
++        final int registerCountBefore = registerCount;
++
+         assert match.getRule().matches(match);
+         match.onMatch();
+ 
+         // The root may have been merged with another
+         // subset. Find the new root subset.
+         root = canonize(root);
++
++        final int relsAfter = mapDigestToRel.size();
++        final int setsAfter = allSets.size();
++        final int setsChurnAfter = nextSetId;
++        final int registerCountAfter = registerCount;
++        ruleStatisticsHolder.onComplete(
++            match,
++            relsAfter - relsBefore,
++            setsAfter - setsBefore,
++            setsChurnAfter - setsChurnBefore,
++            registerCountAfter - registerCountBefore);
+       }
+ 
+       ruleQueue.phaseCompleted(phase);
+@@ -661,6 +681,28 @@ public class VolcanoPlanner extends AbstractRelOptPlanner {
+     return cheapest;
+   }
+ 
++  int compareMatches(VolcanoRuleCall call, VolcanoRuleCall call2) {
++    final RuleStatistics stats = ruleStatisticsHolder.get(call);
++    final RuleStatistics stats2 = ruleStatisticsHolder.get(call2);
++    if (stats == null && stats2 == null) {
++      // Both rules are unexplored, pick a random one
++      return ThreadLocalRandom.current().nextBoolean() ? -1 : 1;
++    }
++    if (stats == null) {
++      if (stats2.reduces()) {
++        return 1;
++      }
++      return -1;
++    }
++    if (stats2 == null) {
++      if (stats.reduces()) {
++        return -1;
++      }
++      return 1;
++    }
++    return stats.compareTo(stats2);
++  }
++
+   /** Informs {@link JaninoRelMetadataProvider} about the different kinds of
+    * {@link RelNode} that we will be dealing with. It will reduce the number
+    * of times that we need to re-generate the provider. */

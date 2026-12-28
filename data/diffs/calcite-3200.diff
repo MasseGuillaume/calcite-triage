@@ -1,0 +1,794 @@
+diff --git a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
+index 2f3e4e302..76a4cec98 100644
+--- a/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
++++ b/core/src/main/java/org/apache/calcite/adapter/jdbc/JdbcSchema.java
+@@ -352,6 +352,10 @@ public class JdbcSchema implements Schema {
+   }
+ 
+   @Override public @Nullable Table getTable(String name) {
++    return getTable(name, true);
++  }
++
++  @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
+     return getTableMap(false).get(name);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+index c5e5d041e..7b796208d 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfig.java
+@@ -31,6 +31,7 @@ import java.util.Properties;
+  * a method for every property. At some point there will be similar config
+  * classes for system and statement properties. */
+ public interface CalciteConnectionConfig extends ConnectionConfig {
++  ThreadLocal<CalciteConnectionConfig> THREAD_LOCAL = new ThreadLocal<>();
+   /** Default configuration. */
+   CalciteConnectionConfigImpl DEFAULT =
+       new CalciteConnectionConfigImpl(new Properties());
+diff --git a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+index 49521bcb6..8e5b45215 100644
+--- a/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
++++ b/core/src/main/java/org/apache/calcite/config/CalciteConnectionConfigImpl.java
+@@ -38,6 +38,7 @@ public class CalciteConnectionConfigImpl extends ConnectionConfigImpl
+     implements CalciteConnectionConfig {
+   public CalciteConnectionConfigImpl(Properties properties) {
+     super(properties);
++    THREAD_LOCAL.set(this);
+   }
+ 
+   /** Returns a copy of this configuration with one property changed.
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CachingCalciteSchema.java b/core/src/main/java/org/apache/calcite/jdbc/CachingCalciteSchema.java
+index 19b204aaf..33e231f79 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CachingCalciteSchema.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CachingCalciteSchema.java
+@@ -147,6 +147,10 @@ class CachingCalciteSchema extends CalciteSchema {
+         return tableEntry(tableName2, table);
+       }
+     }
++    Table table = schema.getTable(tableName, caseSensitive);
++    if (table != null) {
++      return tableEntry(tableName, table);
++    }
+     return null;
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
+index 460b9e202..c5b568e12 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteMetaImpl.java
+@@ -106,7 +106,7 @@ public class CalciteMetaImpl extends MetaImpl {
+     return v1 -> regex.matcher(v1.getName()).matches();
+   }
+ 
+-  static Predicate1<String> matcher(final Pat pattern) {
++  public static Predicate1<String> matcher(final Pat pattern) {
+     if (pattern.s == null || pattern.s.equals("%")) {
+       return Functions.truePredicate1();
+     }
+@@ -264,7 +264,7 @@ public class CalciteMetaImpl extends MetaImpl {
+     final Predicate1<MetaSchema> schemaMatcher = namedMatcher(schemaPattern);
+     return createResultSet(schemas(catalog)
+             .where(schemaMatcher)
+-            .selectMany(schema -> tables(schema, matcher(tableNamePattern)))
++            .selectMany(schema -> tables(schema, tableNamePattern))
+             .where(typeFilter),
+         MetaTable.class,
+         "TABLE_CAT",
+@@ -307,13 +307,12 @@ public class CalciteMetaImpl extends MetaImpl {
+       Pat schemaPattern,
+       Pat tableNamePattern,
+       Pat columnNamePattern) {
+-    final Predicate1<String> tableNameMatcher = matcher(tableNamePattern);
+     final Predicate1<MetaSchema> schemaMatcher = namedMatcher(schemaPattern);
+     final Predicate1<MetaColumn> columnMatcher =
+         namedMatcher(columnNamePattern);
+     return createResultSet(schemas(catalog)
+             .where(schemaMatcher)
+-            .selectMany(schema -> tables(schema, tableNameMatcher))
++            .selectMany(schema -> tables(schema, tableNamePattern))
+             .selectMany(this::columns)
+             .where(columnMatcher),
+         MetaColumn.class,
+@@ -362,7 +361,7 @@ public class CalciteMetaImpl extends MetaImpl {
+ 
+   Enumerable<MetaSchema> schemas(final String catalog) {
+     return Linq4j.asEnumerable(
+-        getConnection().rootSchema.getSubSchemaMap().values())
++            getConnection().rootSchema.getSubSchemaMap().values())
+         .select((Function1<CalciteSchema, MetaSchema>) calciteSchema ->
+             new CalciteMetaSchema(calciteSchema, catalog,
+                 calciteSchema.getName()))
+@@ -374,12 +373,12 @@ public class CalciteMetaImpl extends MetaImpl {
+   Enumerable<MetaTable> tables(String catalog) {
+     return schemas(catalog)
+         .selectMany(schema ->
+-            tables(schema, Functions.<String>truePredicate1()));
++            tables(schema, Pat.of("%")));
+   }
+ 
+-  Enumerable<MetaTable> tables(final MetaSchema schema_) {
++  Enumerable<MetaTable> tables(final MetaSchema schema_, Pat tableNamePattern) {
+     final CalciteMetaSchema schema = (CalciteMetaSchema) schema_;
+-    return Linq4j.asEnumerable(schema.calciteSchema.getTableNames())
++    return Linq4j.asEnumerable(schema.calciteSchema.getTableNamesByPattern(tableNamePattern))
+         .select((Function1<String, MetaTable>) name -> {
+           final Table table =
+               requireNonNull(schema.calciteSchema.getTable(name, true),
+@@ -403,12 +402,6 @@ public class CalciteMetaImpl extends MetaImpl {
+                 }));
+   }
+ 
+-  Enumerable<MetaTable> tables(
+-      final MetaSchema schema,
+-      final Predicate1<String> matcher) {
+-    return tables(schema)
+-        .where(v1 -> matcher.apply(v1.getName()));
+-  }
+ 
+   private ImmutableList<MetaTypeInfo> getAllDefaultType() {
+     final ImmutableList.Builder<MetaTypeInfo> allTypeList =
+diff --git a/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java b/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
+index 05eee7f33..b88c13727 100644
+--- a/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
++++ b/core/src/main/java/org/apache/calcite/jdbc/CalciteSchema.java
+@@ -18,6 +18,7 @@ package org.apache.calcite.jdbc;
+ 
+ import org.apache.calcite.adapter.jdbc.JdbcCatalogSchema;
+ import org.apache.calcite.adapter.jdbc.JdbcSchema;
++import org.apache.calcite.avatica.Meta;
+ import org.apache.calcite.linq4j.function.Experimental;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.materialize.Lattice;
+@@ -51,6 +52,7 @@ import java.util.NavigableMap;
+ import java.util.NavigableSet;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.stream.Collectors;
+ import javax.sql.DataSource;
+ 
+ /**
+@@ -553,6 +555,16 @@ public abstract class CalciteSchema {
+     return typeMap.remove(name) != null;
+   }
+ 
++  public Set<String> getTableNamesByPattern(final Meta.Pat p) {
++    Set<String> tablNameByPattern = getTableNames().stream()
++        .filter(t -> CalciteMetaImpl.matcher(p).apply(t))
++        .collect(Collectors.toSet());
++
++    tablNameByPattern.addAll(schema.getTableNamesByPattern(p));
++
++    return tablNameByPattern;
++  }
++
+   /**
+    * Entry in a schema, such as a table or sub-schema.
+    *
+@@ -660,7 +672,11 @@ public abstract class CalciteSchema {
+     }
+ 
+     @Override public @Nullable Table getTable(String name) {
+-      final TableEntry entry = CalciteSchema.this.getTable(name, true);
++      return getTable(name, true);
++    }
++
++    @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
++      final TableEntry entry = CalciteSchema.this.getTable(name, caseSensitive);
+       return entry == null ? null : entry.getTable();
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+index 29a6f07c0..4ca03075b 100644
+--- a/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
++++ b/core/src/main/java/org/apache/calcite/prepare/RelOptTableImpl.java
+@@ -506,6 +506,9 @@ public class RelOptTableImpl extends Prepare.AbstractPreparingTable {
+     }
+ 
+     @Override public @Nullable Table getTable(String name) {
++      return getTable(name, false);
++    }
++    @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
+       return schema.getTable(name);
+     }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/schema/Schema.java b/core/src/main/java/org/apache/calcite/schema/Schema.java
+index fa5994379..20d40a349 100644
+--- a/core/src/main/java/org/apache/calcite/schema/Schema.java
++++ b/core/src/main/java/org/apache/calcite/schema/Schema.java
+@@ -16,12 +16,16 @@
+  */
+ package org.apache.calcite.schema;
+ 
++import org.apache.calcite.avatica.Meta;
+ import org.apache.calcite.linq4j.tree.Expression;
+ import org.apache.calcite.rel.type.RelProtoDataType;
+ 
++import com.google.common.collect.ImmutableSet;
++
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import java.util.Collection;
++import java.util.Collections;
+ import java.util.Set;
+ 
+ /**
+@@ -71,6 +75,31 @@ public interface Schema {
+    */
+   Set<String> getTableNames();
+ 
++  /**
++   * Returns a table with a given name, or null if not found.
++   *  This method  only be called when your SQL references a certain table.
++   *  Notes:  Actually,
++   *         1、 {@link #getTable(String)} and {@link #getTableNames()} are a pair of methods ,
++   *              if you choose to implement them, You can ignore the configuration of
++   *              the case sentitive attribute in the connection, and you have to load
++   *              all table names in memory by {@link #getTableNames()} ,because
++   *              {@link #getTable(String)} relies on {@link #getTableNames()} to provide
++   *              information.
++   *         2、 {@link #getTable(String, boolean)}
++   *              and {@link #getTableNamesByPattern(Meta.Pat p)} are a pair of methods ,
++   *              if you choose to implement them, You must consider the case sentitive of
++   *              table names and regex matching of table names , but You don't have to add
++   *              all tableinformation into memory, maybe you can put them into the database
++   *              and query them by database, because these methods  only be called when
++   *              your SQL references a certain table.
++   *         you case choose to implement one of these two pairs of methods.
++   * @param name Table name, this name is the name of the table in the SQL statement.
++   * @param caseSensitive whether table need case-sensitive,
++   *                      this is true if set connection conf caseSensitive=true ,else false.
++   * @return
++   */
++  @Nullable Table getTable(String name, boolean caseSensitive);
++
+   /**
+    * Returns a type with a given name, or null if not found.
+    *
+@@ -148,6 +177,14 @@ public interface Schema {
+    */
+   Schema snapshot(SchemaVersion version);
+ 
++  default Set<String> getTableNamesByPattern(Meta.Pat p) {
++    Table table = getTable(p.s, true);
++    if (table != null) {
++      return ImmutableSet.of(p.s);
++    }
++    return Collections.emptySet();
++  }
++
+   /** Table type. */
+   enum TableType {
+     /** A regular table.
+diff --git a/core/src/main/java/org/apache/calcite/schema/Schemas.java b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+index c007701bd..f8cefe403 100644
+--- a/core/src/main/java/org/apache/calcite/schema/Schemas.java
++++ b/core/src/main/java/org/apache/calcite/schema/Schemas.java
+@@ -154,7 +154,8 @@ public final class Schemas {
+       expression =
+           Expressions.call(expression(schema),
+               BuiltInMethod.SCHEMA_GET_TABLE.method,
+-              Expressions.constant(tableName));
++              Expressions.constant(tableName),
++              Expressions.constant(CalciteConnectionConfig.THREAD_LOCAL.get().caseSensitive()));
+       if (ScannableTable.class.isAssignableFrom(clazz)) {
+         return Expressions.call(
+             BuiltInMethod.SCHEMAS_ENUMERABLE_SCANNABLE.method,
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/AbstractSchema.java b/core/src/main/java/org/apache/calcite/schema/impl/AbstractSchema.java
+index 04072f4cd..aa8e381cd 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/AbstractSchema.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/AbstractSchema.java
+@@ -92,6 +92,10 @@ public class AbstractSchema implements Schema {
+   }
+ 
+   @Override public final @Nullable Table getTable(String name) {
++    return getTable(name, true);
++  }
++
++  @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
+     return getTableMap().get(name);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/schema/impl/DelegatingSchema.java b/core/src/main/java/org/apache/calcite/schema/impl/DelegatingSchema.java
+index e63f51887..6ed505c90 100644
+--- a/core/src/main/java/org/apache/calcite/schema/impl/DelegatingSchema.java
++++ b/core/src/main/java/org/apache/calcite/schema/impl/DelegatingSchema.java
+@@ -62,6 +62,10 @@ public class DelegatingSchema implements Schema {
+   }
+ 
+   @Override public @Nullable Table getTable(String name) {
++    return getTable(name, true);
++  }
++
++  @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
+     return schema.getTable(name);
+   }
+ 
+diff --git a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+index 90eb4df0f..2efa812fd 100644
+--- a/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
++++ b/core/src/main/java/org/apache/calcite/util/BuiltInMethod.java
+@@ -156,7 +156,7 @@ public enum BuiltInMethod {
+   INTO(ExtendedEnumerable.class, "into", Collection.class),
+   REMOVE_ALL(ExtendedEnumerable.class, "removeAll", Collection.class),
+   SCHEMA_GET_SUB_SCHEMA(Schema.class, "getSubSchema", String.class),
+-  SCHEMA_GET_TABLE(Schema.class, "getTable", String.class),
++  SCHEMA_GET_TABLE(Schema.class, "getTable", String.class, boolean.class),
+   SCHEMA_PLUS_ADD_TABLE(SchemaPlus.class, "add", String.class, Table.class),
+   SCHEMA_PLUS_REMOVE_TABLE(SchemaPlus.class, "removeTable", String.class),
+   SCHEMA_PLUS_UNWRAP(SchemaPlus.class, "unwrap", Class.class),
+diff --git a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchema.java b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchema.java
+new file mode 100644
+index 000000000..5bf7ade0f
+--- /dev/null
++++ b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchema.java
+@@ -0,0 +1,155 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.csv;
++
++import org.apache.calcite.adapter.file.JsonScannableTable;
++import org.apache.calcite.avatica.Meta;
++import org.apache.calcite.jdbc.CalciteMetaImpl;
++import org.apache.calcite.linq4j.function.Predicate1;
++import org.apache.calcite.schema.Table;
++import org.apache.calcite.schema.impl.AbstractSchema;
++import org.apache.calcite.util.Source;
++import org.apache.calcite.util.Sources;
++
++import com.google.common.collect.ImmutableMap;
++
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.io.File;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
++import java.util.stream.Collectors;
++
++/**
++ * Schema mapped onto a directory of CSV files. Each table in the schema
++ * is a CSV file in that directory.
++ * only implements {@link #getTable(String name, boolean caseSensitive)} and {@link #getTableNamesByPattern(Meta.Pat p)}
++ * and Test them to see whether they have the expected behavior.
++ */
++public class CsvLazySchema extends AbstractSchema {
++
++  private static final Logger LOGGER = LoggerFactory.getLogger(CsvLazySchema.class);
++  private final File directoryFile;
++  private final CsvTable.Flavor flavor;
++  private Map<String, Table> tableMap;
++
++  /**
++   * Creates a CSV schema.
++   *
++   * @param directoryFile Directory that holds {@code .csv} files
++   * @param flavor     Whether to instantiate flavor tables that undergo
++   *                   query optimization
++   */
++  public CsvLazySchema(File directoryFile, CsvTable.Flavor flavor) {
++    super();
++    this.directoryFile = directoryFile;
++    this.flavor = flavor;
++    this.tableMap = createTableMap();
++  }
++
++  /** Looks for a suffix on a string and returns
++   * either the string with the suffix removed
++   * or the original string. */
++  private static String trim(String s, String suffix) {
++    String trimmed = trimOrNull(s, suffix);
++    return trimmed != null ? trimmed : s;
++  }
++
++  /** Looks for a suffix on a string and returns
++   * either the string with the suffix removed
++   * or null. */
++  private static String trimOrNull(String s, String suffix) {
++    return s.endsWith(suffix)
++        ? s.substring(0, s.length() - suffix.length())
++        : null;
++  }
++
++  private Map<String, Table> createTableMap() {
++    // Look for files in the directory ending in ".csv", ".csv.gz", ".json",
++    // ".json.gz".
++    final Source baseSource = Sources.of(directoryFile);
++    File[] files = directoryFile.listFiles((dir, name) -> {
++      final String nameSansGz = trim(name, ".gz");
++      return nameSansGz.endsWith(".csv")
++          || nameSansGz.endsWith(".json");
++    });
++    if (files == null) {
++      LOGGER.warn("directory " + directoryFile + " not found");
++      files = new File[0];
++    }
++    // Build a map from table name to table; each file becomes a table.
++    final ImmutableMap.Builder<String, Table> builder = ImmutableMap.builder();
++    for (File file : files) {
++      Source source = Sources.of(file);
++      Source sourceSansGz = source.trim(".gz");
++      final Source sourceSansJson = sourceSansGz.trimOrNull(".json");
++      if (sourceSansJson != null) {
++        final Table table = new JsonScannableTable(source);
++        builder.put(sourceSansJson.relative(baseSource).path(), table);
++      }
++      final Source sourceSansCsv = sourceSansGz.trimOrNull(".csv");
++      if (sourceSansCsv != null) {
++        final Table table = createTable(source);
++        builder.put(sourceSansCsv.relative(baseSource).path(), table);
++      }
++    }
++    return builder.build();
++  }
++
++  @Override public final @Nullable Table getTable(String name, boolean caseSensitive) {
++    Table result = null;
++    if (caseSensitive) {
++      result = tableMap.get(name);
++    } else {
++      Optional<Map.Entry<String, Table>> first = tableMap.entrySet()
++          .stream()
++          .filter(entry -> name.equalsIgnoreCase(entry.getKey()))
++          .findFirst();
++
++      if (first.isPresent()) {
++        result = first.get().getValue();
++      }
++    }
++    return result;
++  }
++
++  @Override public final Set<String> getTableNamesByPattern(Meta.Pat p) {
++    //covert sql pattern to java pattern
++    Predicate1<String> matcher = CalciteMetaImpl.matcher(p);
++    return tableMap.entrySet().stream()
++        .filter(entry -> matcher.apply(entry.getKey()))
++        .map(Map.Entry::getKey)
++        .collect(Collectors.toSet());
++  }
++
++  /** Creates different sub-type of table based on the "flavor" attribute. */
++  private Table createTable(Source source) {
++    switch (flavor) {
++    case TRANSLATABLE:
++      return new CsvTranslatableTable(source, null);
++    case SCANNABLE:
++      return new CsvScannableTable(source, null);
++    case FILTERABLE:
++      return new CsvFilterableTable(source, null);
++    default:
++      throw new AssertionError("Unknown flavor " + this.flavor);
++    }
++  }
++}
+diff --git a/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchemaFactory.java b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchemaFactory.java
+new file mode 100644
+index 000000000..a91589a60
+--- /dev/null
++++ b/example/csv/src/main/java/org/apache/calcite/adapter/csv/CsvLazySchemaFactory.java
+@@ -0,0 +1,60 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.calcite.adapter.csv;
++
++import org.apache.calcite.model.ModelHandler;
++import org.apache.calcite.schema.Schema;
++import org.apache.calcite.schema.SchemaFactory;
++import org.apache.calcite.schema.SchemaPlus;
++
++import java.io.File;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Factory that creates a {@link CsvSchema}.
++ *
++ * <p>Allows a custom schema to be included in a <code><i>model</i>.json</code>
++ * file.
++ */
++@SuppressWarnings("UnusedDeclaration")
++public class CsvLazySchemaFactory implements SchemaFactory {
++  /** Public singleton, per factory contract. */
++  public static final CsvLazySchemaFactory INSTANCE = new CsvLazySchemaFactory();
++
++  private CsvLazySchemaFactory() {
++  }
++
++  @Override public Schema create(SchemaPlus parentSchema, String name,
++      Map<String, Object> operand) {
++    final String directory = (String) operand.get("directory");
++    final File base =
++        (File) operand.get(ModelHandler.ExtraOperand.BASE_DIRECTORY.camelName);
++    File directoryFile = new File(directory);
++    if (base != null && !directoryFile.isAbsolute()) {
++      directoryFile = new File(base, directory);
++    }
++    String flavorName = (String) operand.get("flavor");
++    CsvTable.Flavor flavor;
++    if (flavorName == null) {
++      flavor = CsvTable.Flavor.SCANNABLE;
++    } else {
++      flavor = CsvTable.Flavor.valueOf(flavorName.toUpperCase(Locale.ROOT));
++    }
++    return new CsvLazySchema(directoryFile, flavor);
++  }
++}
+diff --git a/example/csv/src/test/java/org/apache/calcite/test/CsvTest.java b/example/csv/src/test/java/org/apache/calcite/test/CsvTest.java
+index 9a091e8a9..bd9ab6c97 100644
+--- a/example/csv/src/test/java/org/apache/calcite/test/CsvTest.java
++++ b/example/csv/src/test/java/org/apache/calcite/test/CsvTest.java
+@@ -413,6 +413,10 @@ class CsvTest {
+     return new Fluent(model, sql, this::output);
+   }
+ 
++  private Fluent sql(String model, String sql, Properties extraProperties) {
++    return new Fluent(model, sql, this::output, extraProperties);
++  }
++
+   /** Returns a function that checks the contents of a result set against an
+    * expected string. */
+   private static Consumer<ResultSet> expect(final String... expected) {
+@@ -444,13 +448,17 @@ class CsvTest {
+     };
+   }
+ 
+-  private void checkSql(String sql, String model, Consumer<ResultSet> fn)
++  private void checkSql(String sql, String model, Consumer<ResultSet> fn,
++      final Properties extraProperties)
+       throws SQLException {
+     Connection connection = null;
+     Statement statement = null;
+     try {
+       Properties info = new Properties();
+       info.put("model", jsonPath(model));
++      if (extraProperties != null) {
++        info.putAll(extraProperties);
++      }
+       connection = DriverManager.getConnection("jdbc:calcite:", info);
+       statement = connection.createStatement();
+       final ResultSet resultSet =
+@@ -984,9 +992,9 @@ class CsvTest {
+     };
+ 
+     try (Connection connection =
+-             DriverManager.getConnection("jdbc:calcite:model=inline:" + model);
+-         PrintWriter pw = Util.printWriter(file);
+-         Worker<Void> worker = new Worker<>()) {
++        DriverManager.getConnection("jdbc:calcite:model=inline:" + model);
++        PrintWriter pw = Util.printWriter(file);
++        Worker<Void> worker = new Worker<>()) {
+       final Thread thread = new Thread(worker);
+       thread.start();
+ 
+@@ -1025,6 +1033,66 @@ class CsvTest {
+     }
+   }
+ 
++
++  @Test void testSelectByLazyScheme() throws SQLException {
++    sql("model-lazy-scheme", "select * from EMPS").ok();
++  }
++
++  @Test void testSelectByLazySchemeCaseSensitive() throws SQLException {
++    Properties properties = new Properties();
++    properties.put("caseSensitive", "false");
++    sql("model-lazy-scheme", "select * from DEPTS1", properties).ok();
++  }
++
++  @Test void testDateTypeLazySchemeCopy() throws SQLException {
++    Properties info = new Properties();
++    info.put("model", jsonPath("bug-lazy-scheme"));
++
++    try (Connection connection =
++        DriverManager.getConnection("jdbc:calcite:", info)) {
++      ResultSet res =
++          connection.getMetaData().getColumns(null, null,
++              "DATE", "JOINEDAT");
++      res.next();
++      assertEquals(res.getInt("DATA_TYPE"), java.sql.Types.DATE);
++
++      res =
++          connection.getMetaData().getColumns(null, null,
++              "DATE", "JOINTIME");
++      res.next();
++      assertEquals(res.getInt("DATA_TYPE"), java.sql.Types.TIME);
++
++      res =
++          connection.getMetaData().getColumns(null, null,
++              "DATE", "JOINTIMES");
++      res.next();
++      assertEquals(res.getInt("DATA_TYPE"), java.sql.Types.TIMESTAMP);
++
++      Statement statement = connection.createStatement();
++      final String sql = "select \"JOINEDAT\", \"JOINTIME\", \"JOINTIMES\" "
++          + "from \"DATE\" where EMPNO = 100";
++      ResultSet resultSet = statement.executeQuery(sql);
++      resultSet.next();
++
++      // date
++      assertEquals(java.sql.Date.class, resultSet.getDate(1).getClass());
++      assertEquals(java.sql.Date.valueOf("1996-08-03"),
++          resultSet.getDate(1));
++
++      // time
++      assertEquals(java.sql.Time.class, resultSet.getTime(2).getClass());
++      assertEquals(java.sql.Time.valueOf("00:01:02"),
++          resultSet.getTime(2));
++
++      // timestamp
++      assertEquals(java.sql.Timestamp.class,
++          resultSet.getTimestamp(3).getClass());
++      assertEquals(java.sql.Timestamp.valueOf("1996-08-03 00:01:02"),
++          resultSet.getTimestamp(3));
++
++    }
++  }
++
+   /** Creates a command that appends a line to the CSV file. */
+   private Callable<Void> writeLine(final PrintWriter pw, final String line) {
+     return () -> {
+@@ -1106,17 +1174,26 @@ class CsvTest {
+     private final String model;
+     private final String sql;
+     private final Consumer<ResultSet> expect;
++    private final Properties extraProperties;
+ 
+     Fluent(String model, String sql, Consumer<ResultSet> expect) {
+       this.model = model;
+       this.sql = sql;
+       this.expect = expect;
++      this.extraProperties = null;
++    }
++
++    Fluent(String model, String sql, Consumer<ResultSet> expect, Properties extraProperties) {
++      this.model = model;
++      this.sql = sql;
++      this.expect = expect;
++      this.extraProperties = extraProperties;
+     }
+ 
+     /** Runs the test. */
+     Fluent ok() {
+       try {
+-        checkSql(sql, model, expect);
++        checkSql(sql, model, expect, extraProperties);
+         return this;
+       } catch (SQLException e) {
+         throw TestUtil.rethrow(e);
+diff --git a/example/csv/src/test/resources/bug-lazy-scheme.json b/example/csv/src/test/resources/bug-lazy-scheme.json
+new file mode 100644
+index 000000000..d2d6d6c8a
+--- /dev/null
++++ b/example/csv/src/test/resources/bug-lazy-scheme.json
+@@ -0,0 +1,30 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++{
++  "version": "1.0",
++  "defaultSchema": "BUG",
++  "schemas": [
++    {
++      "name": "BUG",
++      "type": "custom",
++      "factory": "org.apache.calcite.adapter.csv.CsvLazySchemaFactory",
++      "operand": {
++        "directory": "bug"
++      }
++    }
++  ]
++}
+diff --git a/example/csv/src/test/resources/model-lazy-scheme.json b/example/csv/src/test/resources/model-lazy-scheme.json
+new file mode 100644
+index 000000000..5a2307a01
+--- /dev/null
++++ b/example/csv/src/test/resources/model-lazy-scheme.json
+@@ -0,0 +1,32 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to you under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ *
++ * A JSON model of a simple Calcite schema.
++ */
++{
++  "version": "1.0",
++  "defaultSchema": "SALES",
++  "schemas": [
++    {
++      "name": "SALES",
++      "type": "custom",
++      "factory": "org.apache.calcite.adapter.csv.CsvLazySchemaFactory",
++      "operand": {
++        "directory": "sales"
++      }
++    }
++  ]
++}
+diff --git a/example/csv/src/test/resources/sales/DePTS1.csv b/example/csv/src/test/resources/sales/DePTS1.csv
+new file mode 100644
+index 000000000..628f2d844
+--- /dev/null
++++ b/example/csv/src/test/resources/sales/DePTS1.csv
+@@ -0,0 +1,4 @@
++DEPTNO:int,NAME:string
++10,"Sales"
++20,"Marketing"
++30,"Accounts"
+diff --git a/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java b/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
+index 2d72e4144..4d881d30c 100644
+--- a/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
++++ b/testkit/src/main/java/org/apache/calcite/test/CalciteAssert.java
+@@ -2203,13 +2203,17 @@ public class CalciteAssert {
+     };
+ 
+     @Override public Table getTable(String name) {
+-      return table;
++      return getTable(name, true);
+     }
+ 
+     @Override public Set<String> getTableNames() {
+       return ImmutableSet.of("myTable");
+     }
+ 
++    @Override public @Nullable Table getTable(String name, boolean caseSensitive) {
++      return table;
++    }
++
+     @Override public RelProtoDataType getType(String name) {
+       return null;
+     }

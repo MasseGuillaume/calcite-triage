@@ -1,0 +1,203 @@
+{
+ "number": 5548,
+ "title": "[CALCITE-8042] RexImplicationChecker infers bounds from comparisons that need not hold",
+ "state": "OPEN",
+ "isDraft": false,
+ "merged": false,
+ "mergedAt": null,
+ "closedAt": null,
+ "createdAt": "2026-12-21T19:57:09Z",
+ "updatedAt": "2026-12-24T21:33:46Z",
+ "reviewDecision": null,
+ "mergeable": "MERGEABLE",
+ "additions": 204,
+ "deletions": 562,
+ "changedFiles": 13,
+ "url": "https://github.com/apache/calcite/pull/5548",
+ "body": "## Jira Link\n\n[CALCITE-8042](https://issues.apache.org/jira/browse/CALCITE-8042)\n\n## Changes Proposed\n\nAn alternative implementation from #5531 which actually deletes code.\n\nThe `RexImplicationChecker` class is removed, and the auxiliary class `VisitorDataContext` is deprecated (263 lines that can be removed). Instead `RexSimplify` gets a new method `definitelyImplies` which does the work of the implication checker. This is a much sounder design, since `RexSimplify` uses the executor and does not hardwire runtime semantics.\n\nThere's a small fix in the convertletTable, which implemented some casts differently from the way the validator infers them. Without this fix a few materialized view tests fail. That could be in a separate JIRA.",
+ "author": {
+  "login": "mihaibudiu"
+ },
+ "labels": {
+  "nodes": []
+ },
+ "comments": {
+  "totalCount": 9,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": "Y3Vyc29yOnYyOpHPAAAAAdt-4Jw="
+  },
+  "nodes": [
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-22T02:33:04Z",
+    "body": "Thanks @mihaibudiu for the alternative implementation. I agree that reusing `RexSimplify` is a cleaner design than maintaining a separate implication checker with its own runtime value conversions.\r\n\r\nI tested this implementation and found three issues. The first one is particularly concerning because it produces a false positive, which is exactly what we are trying to avoid in CALCITE-8042.\r\n\r\n### 1. Incorrect implication involving positive and negative zero\r\n\r\nThe following test can be added to `RexImplicationCheckerTest`:\r\n\r\n```java\r\n@Test void testSignedZero() {\r\n  final Fixture f = new Fixture();\r\n  final RelDataType type =\r\n      f.typeFactory.createSqlType(SqlTypeName.DOUBLE);\r\n  final RexNode x = f.rexBuilder.makeInputRef(type, 0);\r\n  final RexNode pos = f.rexBuilder.makeApproxLiteral(0D, type);\r\n  final RexNode neg = f.rexBuilder.makeApproxLiteral(-0D, type);\r\n\r\n  f.checkNotImplies(f.eq(x, pos), f.ne(x, neg));\r\n}\r\n```\r\n\r\nThis currently fails because `definitelyImplies` returns `true`.\r\n\r\nThe predicates correspond to:\r\n\r\n```sql\r\nP: x = 0E0\r\nQ: x <> CAST('-0.0' AS DOUBLE)\r\n```\r\n\r\nFor `x = 0.0`, Calcite's `RexExecutorImpl` evaluates P to TRUE and Q to FALSE. I verified this by executing both expressions.\r\n\r\nThe previous implementation returns `false` for this implication.\r\n\r\nAnother counterexample is:\r\n\r\n```java\r\nf.checkNotImplies(f.eq(x, neg), f.lt(x, pos));\r\n```\r\n\r\nThe underlying issue appears to be that the range reasoning in `RexSimplify` relies on `Comparable.compareTo`, which distinguishes positive and negative zero, whereas numeric equality in Calcite's Java execution engine does not.\r\n\r\nIn other words, although `RexSimplify` uses `RexExecutor`, not all of its reasoning is delegated to the executor. Some assumptions about comparison semantics are still made by the simplifier itself.\r\n\r\nI think we should conservatively decline to prove the implication when these semantics cannot be guaranteed.\r\n\r\n### 2. ClassCastException when comparing exact and approximate numeric literals\r\n\r\nThe following test can also be added to `RexImplicationCheckerTest` (with a static import of `Assertions.assertDoesNotThrow`):\r\n\r\n```java\r\n@Test void testMixedNumericBounds() {\r\n  final Fixture f = new Fixture();\r\n  final RelDataType type =\r\n      f.typeFactory.createSqlType(SqlTypeName.DOUBLE);\r\n  final RexNode x = f.rexBuilder.makeInputRef(type, 0);\r\n  final RexNode p = f.gt(x, f.literal(1));\r\n  final RexNode q = f.gt(x, f.floatLiteral(0.01));\r\n\r\n  assertDoesNotThrow(() ->\r\n      f.simplify.withParanoid(false).definitelyImplies(p, q));\r\n}\r\n```\r\n\r\nThis throws:\r\n\r\n```text\r\njava.lang.ClassCastException:\r\nclass java.math.BigDecimal cannot be cast to class java.lang.Double\r\n\r\n  at java.lang.Double.compareTo(Double.java:216)\r\n  at com.google.common.collect.Range.compareOrThrow(Range.java:690)\r\n  ...\r\n  at RexSimplify.residue(RexSimplify.java:2365)\r\n  at RexSimplify.simplifyUsingPredicates(RexSimplify.java:2273)\r\n  ...\r\n  at RexSimplify.definitelyImplies(RexSimplify.java:313)\r\n```\r\n\r\nThis is not limited to manually constructed Rex expressions. With type coercion disabled, the following predicates on a DOUBLE column produce these operands through SQL-to-Rel conversion:\r\n\r\n```sql\r\nP: x > 1\r\nQ: x > 1E-2\r\n```\r\n\r\nThe corresponding Rex expressions are:\r\n\r\n```text\r\n>($0, 1)\r\n>($0, 0.01E0)\r\n```\r\n\r\nThe previous implementation returns `true` for this case.\r\n\r\nI would be fine with returning `false` if the implication cannot be proved conservatively, but implication checking should not throw an exception.\r\n\r\nThis appears to be an existing limitation of `RexSimplify` that is now exposed through the new implication checking path.\r\n\r\n### 3. AssertionError in StandardConvertletTable when type coercion is disabled\r\n\r\nThe new `commonComparisonType` method unconditionally calls:\r\n\r\n```java\r\nfinal TypeCoercion typeCoercion = cx.getValidator().getTypeCoercion();\r\n```\r\n\r\nHowever, `SqlValidatorImpl.getTypeCoercion()` requires type coercion to be enabled:\r\n\r\n```java\r\n@Override public TypeCoercion getTypeCoercion() {\r\n  assert config.typeCoercionEnabled();\r\n  return this.typeCoercion;\r\n}\r\n```\r\n\r\nThe following test can be added to `PlannerTest`, with an import of `org.apache.calcite.test.schemata.hr.HrSchema`:\r\n\r\n```java\r\n@Test void testComparisonWithoutTypeCoercion() throws Exception {\r\n  final SchemaPlus hr = Frameworks.createRootSchema(true)\r\n      .add(\"hr\", new ReflectiveSchema(new HrSchema()));\r\n  final FrameworkConfig config = Frameworks.newConfigBuilder()\r\n      .defaultSchema(hr)\r\n      .sqlValidatorConfig(\r\n          SqlValidator.Config.DEFAULT.withTypeCoercionEnabled(false))\r\n      .build();\r\n\r\n  try (Planner planner = Frameworks.getPlanner(config)) {\r\n    final String sql =\r\n        \"select * from \\\"emps\\\" where \\\"salary\\\" < 11500.0000001\";\r\n    planner.rel(planner.validate(planner.parse(sql)));\r\n  }\r\n}\r\n```\r\n\r\nWith assertions enabled (`-ea`), this fails with:\r\n\r\n```text\r\nCaused by: java.lang.AssertionError\r\n  at SqlValidatorImpl.getTypeCoercion(SqlValidatorImpl.java:5712)\r\n  at StandardConvertletTable.commonComparisonType(StandardConvertletTable.java:1412)\r\n  at StandardConvertletTable.consistentType(StandardConvertletTable.java:1436)\r\n```\r\n\r\nThe same query successfully converts to a relational expression on the base branch.\r\n\r\nI also agree with your suggestion in the PR description that the changes to `StandardConvertletTable` could be addressed in a separate JIRA, since they affect comparison type coercion beyond implication checking.\r\n\r\n---\r\n\r\nI reproduced these issues against commit `503716657e` using JDK 21 with assertions enabled.\r\n\r\nI still prefer the overall direction of this PR. My main concern is that using simplification as a proof of implication requires the simplification itself to be sound for the relevant comparison semantics.\r\n\r\nCould you please take a look at these cases?"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-22T02:38:00Z",
+    "body": "These are clearly bugs in RexSimplify/RexExecutor. I will probably address them in this PR, although I suspect each could be a separate JIRA issue. If the fixes are small, I will put them in this PR. \r\n\r\nRegarding the convertlet calling type coercion, I am not sure if it's a bug or not. Someone needs to compute these implicit casts. But it should not lead to a crash.\r\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-22T05:14:29Z",
+    "body": "I will submit a fix for 3 as a separate commit for your review.\r\nI propose to merge the PR with this fix.\r\nIssues 1 and 2 are previous bugs in RexSimplify. I will file issues for both, and we can fix them separately."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-22T05:21:14Z",
+    "body": "Filed https://issues.apache.org/jira/browse/CALCITE-8063 to deal with special FP values."
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-22T05:23:56Z",
+    "body": "Filed https://issues.apache.org/jira/browse/CALCITE-8064 to deal with the ClassCastException."
+   },
+   {
+    "author": {
+     "login": "sonarqubecloud"
+    },
+    "createdAt": "2026-12-22T05:29:08Z",
+    "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5548) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [4 New issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5548&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=apache_calcite&pullRequest=5548&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=apache_calcite&pullRequest=5548&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [95.7% Coverage on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5548&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=apache_calcite&pullRequest=5548&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=apache_calcite&pullRequest=5548)\n\n"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-23T03:03:41Z",
+    "body": "@iwanttobepowerful should we merge this, or do you want to merge a solution for  https://issues.apache.org/jira/browse/CALCITE-8063 first? I will submit a PR right away"
+   },
+   {
+    "author": {
+     "login": "iwanttobepowerful"
+    },
+    "createdAt": "2026-12-23T03:09:56Z",
+    "body": "@mihaibudiu \r\nprefer to merge a solution for CALCITE-8063.\r\nThen I also want to port some test cases from #5531"
+   },
+   {
+    "author": {
+     "login": "mihaibudiu"
+    },
+    "createdAt": "2026-12-23T03:11:40Z",
+    "body": "I have a PR for 8063 ready, but it is rebased already on #5554, so I will submit it once CI passes and I can merge it."
+   }
+  ]
+ },
+ "reviews": {
+  "totalCount": 0,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": null
+  },
+  "nodes": []
+ },
+ "reviewThreads": {
+  "totalCount": 0,
+  "pageInfo": {
+   "hasNextPage": false,
+   "endCursor": null
+  },
+  "nodes": []
+ },
+ "files": {
+  "nodes": [
+   {
+    "path": "core/src/main/java/org/apache/calcite/plan/RelOptUtil.java",
+    "additions": 7,
+    "deletions": 13
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/plan/RexImplicationChecker.java",
+    "additions": 6,
+    "deletions": 513
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/plan/SubstitutionVisitor.java",
+    "additions": 3,
+    "deletions": 14
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/plan/VisitorDataContext.java",
+    "additions": 5,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rel/metadata/RelMdPredicates.java",
+    "additions": 4,
+    "deletions": 5
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/rex/RexSimplify.java",
+    "additions": 42,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/main/java/org/apache/calcite/sql2rel/StandardConvertletTable.java",
+    "additions": 29,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/JdbcTest.java",
+    "additions": 16,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/test/RexImplicationCheckerTest.java",
+    "additions": 62,
+    "deletions": 9
+   },
+   {
+    "path": "core/src/test/java/org/apache/calcite/tools/PlannerTest.java",
+    "additions": 22,
+    "deletions": 0
+   },
+   {
+    "path": "core/src/test/resources/log4j2-test.xml",
+    "additions": 0,
+    "deletions": 1
+   },
+   {
+    "path": "server/src/test/resources/log4j2-test.xml",
+    "additions": 0,
+    "deletions": 1
+   },
+   {
+    "path": "testkit/src/main/java/org/apache/calcite/test/RexImplicationCheckerFixtures.java",
+    "additions": 8,
+    "deletions": 6
+   }
+  ]
+ },
+ "commits": {
+  "nodes": [
+   {
+    "commit": {
+     "committedDate": "2026-12-22T05:13:54Z",
+     "statusCheckRollup": {
+      "state": "SUCCESS"
+     }
+    }
+   }
+  ]
+ },
+ "repo": "calcite",
+ "related": {
+  "CALCITE-8042": [
+   "body",
+   "title"
+  ],
+  "CALCITE-8063": [
+   "jira"
+  ]
+ }
+}
