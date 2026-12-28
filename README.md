@@ -57,7 +57,7 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
     Reverted --> InReview: new PR
   ```
 - **JIRA state** is the issue's status in JIRA. *Unresolved*, the default, shows everything except Resolved.
-- **Columns** adds or hides columns. Each added column can be sorted, and most can be filtered. The filters and this menu have a search box. The page address remembers the choice, so a link shares it.
+- **Add columns** adds or hides columns. Each added column can be sorted, and most can be filtered. The filters and this menu have a search box. The page address remembers the choice, so a link shares it.
   - **JIRA**: *Reporter* opened the issue. *JIRA contributors* are its reporter, assignee and everyone who commented. *Last comment* and *Comments* leave out bots. JIRA's own “updated” date isn't used, because bulk edits changed it on many issues.
   - **GitHub**: these columns cover the pull requests linked under the status, whether open, merged or closed, and are empty when there is none. Names are GitHub logins, so one person can have a different name in the JIRA columns. *PR contributors* are the author, assignees, reviewers and everyone who commented, without bots. *PR last activity* is the last comment, review, commit or merge. *PR lines changed* is lines added plus lines removed.
 - **Level of effort** is a rough estimate of the work left for a developer who knows Calcite, including tests and review. XS: under half a day. S: half a day to 2 days. M: 3–5 days. L: 1–3 weeks. XL: over 3 weeks, or needs design agreement first.
