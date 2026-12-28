@@ -6,7 +6,7 @@ Which open [Apache Calcite](https://calcite.apache.org) JIRA issues are already 
 
 Unofficial, and not affiliated with the Apache Software Foundation. The answers were produced by AI agents and have not been reviewed by a person, so check the evidence before you close or start work on an issue. [How to read the report](#how-to-read-the-report) explains how each answer was checked.
 
-JIRA data, pull requests and the mailing list archive are from 27 December 2026. Issues were checked against Calcite's main branch at [`6ffa08497`](https://github.com/apache/calcite/commit/6ffa08497) (26 December 2026). Nothing here updates automatically.
+JIRA data, pull requests and the mailing list archive are from 28 December 2026. Issues were checked against Calcite's main branch at [`6ffa08497`](https://github.com/apache/calcite/commit/6ffa08497) (26 December 2026). Issues and pull requests that changed on 28 December were updated from their discussion, without running queries again. Nothing here updates automatically.
 
 ## How to read the report
 
@@ -65,8 +65,8 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
 - **Reason**: when an issue is fixed, *likely* fixed or *partly* fixed, the line under the answer says why. The Reason column shows it for every issue.
 - **Basis** (only in the CSV) says what the answer mainly rests on: a commit, the code, a test, running a query on main, the ticket or PR discussion, or only the text of the ticket. 182 “not fixed” answers rest on ticket text alone, so some of those may already be fixed.
 - **PR status** (only in the CSV) describes the most relevant pull request, whatever the answer about the issue. For issues with a usable PR, effort is what is left to get it merged.
-- **Discussed on dev mailing list** says *Yes* when a thread names the issue or links to a pull request for it. *Yes* opens the first such message in the newest thread, and the numbers after it open older threads. They cover 19,987 messages from people since May 2014. Automated mail is left out, and so are discussions that never give an issue or PR number. The links were matched by a script and added after the answers were written, so the answers do not take them into account.
-- AI agents read the full JIRA tickets and the full discussion on the 704 related pull requests. They looked at the pull requests’ code only where it could change an answer.
+- **Discussed on dev mailing list** says *Yes* when a thread names the issue or links to a pull request for it. *Yes* opens the first such message in the newest thread, and the numbers after it open older threads. They cover 19,990 messages from people since May 2014. Automated mail is left out, and so are discussions that never give an issue or PR number. The links were matched by a script and added after the answers were written, so the answers do not take them into account.
+- AI agents read the full JIRA tickets and the full discussion on the 707 related pull requests. They looked at the pull requests’ code only where it could change an answer.
 - A person has not reviewed these answers. In spot checks, 30 of 30 sampled fixes matched the commit given for them, but a second round of checking still changed 54 answers, so expect some mistakes.
 - The 47 issues that were both “likely fixed” and *Untraced* were checked again, most of them by running the example from the ticket on older releases and on main. 24 turned out to be fixed, 5 partly fixed and 7 not fixed, 6 could not be reproduced or no longer apply, and 5 are still only “likely fixed”. The 66 *Untraced* issues that were already marked “fixed” were not checked again.
 - Adapters that need a live server, such as Druid, MongoDB and Elasticsearch, were mostly checked by reading code.
@@ -76,10 +76,10 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
 | Path | Contents |
 |---|---|
 | `docs/index.html` | the report, published as the website |
-| `docs/triage.csv` | the same answers as a spreadsheet: one row for each of the 2,567 issues that are not closed |
-| `data/index.tsv` | one line for each of the 8,098 Calcite issues, open and closed |
+| `docs/triage.csv` | the same answers as a spreadsheet: one row for each of the 2,570 issues that are not closed |
+| `data/index.tsv` | one line for each of the 8,102 Calcite issues, open and closed |
 | `data/issues/` | the full JIRA record of each issue, with comments, links and worklogs (attachments are listed, not included) |
-| `data/prs/` | description, comments, reviews and status of the 704 pull requests related to unresolved issues |
+| `data/prs/` | description, comments, reviews and status of the 707 pull requests related to issues that were unresolved when first fetched |
 | `data/diffs/` | the code changes of those pull requests |
 | `data/mailing-list.tsv` | which [dev mailing list](https://lists.apache.org/list.html?dev@calcite.apache.org) threads name which issue, open or closed, with links (message text and addresses are not included) |
 

@@ -1,0 +1,146 @@
+diff --git a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+index 701931a25..9b7ca9f16 100644
+--- a/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
++++ b/core/src/main/java/org/apache/calcite/sql2rel/RelDecorrelator.java
+@@ -4248,19 +4248,19 @@ private static boolean isFieldNotNullRecursive(RelNode rel, int index) {
+       return isFieldNotNullRecursive(filter.getInput(), index);
+     } else if (rel instanceof Join) {
+       Join join = (Join) rel;
++      JoinRelType joinType = join.getJoinType();
++      // Other joins also return non-matching rows
++      if ((joinType == JoinRelType.INNER || joinType == JoinRelType.SEMI)
++          && Strong.isNotTrue(join.getCondition(), ImmutableBitSet.of(index))) {
++        return true;
++      }
+       int leftFieldCnt = join.getLeft().getRowType().getFieldCount();
+-      if (index < join.getLeft().getRowType().getFieldCount()) {
+-        if (!join.getJoinType().generatesNullsOnLeft()) {
+-          return Strong.isNotTrue(join.getCondition(), ImmutableBitSet.of(index))
+-              || isFieldNotNullRecursive(join.getLeft(), index);
+-        }
+-      } else {
+-        if (!join.getJoinType().generatesNullsOnRight()) {
+-          return Strong.isNotTrue(join.getCondition(), ImmutableBitSet.of(index))
+-              || isFieldNotNullRecursive(join.getRight(), index - leftFieldCnt);
+-        }
++      if (index < leftFieldCnt) {
++        return !joinType.generatesNullsOnLeft()
++            && isFieldNotNullRecursive(join.getLeft(), index);
+       }
+-      return false;
++      return !joinType.generatesNullsOnRight()
++          && isFieldNotNullRecursive(join.getRight(), index - leftFieldCnt);
+     } else {
+       return false;
+     }
+diff --git a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+index 5ce02d377..f453cd861 100644
+--- a/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
++++ b/core/src/test/java/org/apache/calcite/sql2rel/RelDecorrelatorTest.java
+@@ -20,6 +20,7 @@
+ import org.apache.calcite.config.CalciteConnectionConfigImpl;
+ import org.apache.calcite.jdbc.CalciteSchema;
+ import org.apache.calcite.plan.RelOptCluster;
++import org.apache.calcite.plan.RelOptUtil;
+ import org.apache.calcite.plan.RelTraitDef;
+ import org.apache.calcite.plan.hep.HepProgram;
+ import org.apache.calcite.prepare.CalciteCatalogReader;
+@@ -2852,4 +2853,38 @@ private RelNode decorrelateSql(String sql) {
+             () -> TopDownGeneralDecorrelator.decorrelateQuery(plan, builder));
+     assertThat(e2.getMessage(), containsString("$cor0 is used in LogicalFilter"));
+   }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8112">[CALCITE-8112]
++   * RelDecorrelator loses rows with NULL in the correlated column when the
++   * sub-query has a LEFT JOIN</a>. */
++  @Test void testDecorrelateNullableColumnOfAntiJoin() {
++    assertThat(decorrelateMgrOfJoin(JoinRelType.ANTI),
++        containsString("IS NOT DISTINCT FROM($3, $17)"));
++  }
++
++  /** Test case for
++   * <a href="https://issues.apache.org/jira/browse/CALCITE-8112">[CALCITE-8112]
++   * RelDecorrelator loses rows with NULL in the correlated column when the
++   * sub-query has a LEFT JOIN</a>. */
++  @Test void testDecorrelateNullableColumnOfSemiJoin() {
++    assertThat(decorrelateMgrOfJoin(JoinRelType.SEMI),
++        containsString("=($3, $17)"));
++  }
++
++  private static String decorrelateMgrOfJoin(JoinRelType joinType) {
++    final RelBuilder builder = RelBuilder.create(config().build());
++    final Holder<RexCorrelVariable> v = Holder.empty();
++    final RelNode before = builder.scan("EMP")
++        .scan("EMP")
++        .join(joinType,
++            builder.equals(builder.field(2, 0, "MGR"), builder.field(2, 1, "EMPNO")))
++        .variable(v::set)
++        .scan("EMP")
++        .filter(
++            builder.isNotDistinctFrom(builder.field("MGR"), builder.field(v.get(), "MGR")))
++        .correlate(JoinRelType.INNER, v.get().id, builder.field(2, 0, "MGR"))
++        .build();
++    return RelOptUtil.toString(RelDecorrelator.decorrelateQuery(before, builder));
++  }
+ }
+diff --git a/core/src/test/resources/sql/sub-query.iq b/core/src/test/resources/sql/sub-query.iq
+index 7ac9f0e14..86454456f 100644
+--- a/core/src/test/resources/sql/sub-query.iq
++++ b/core/src/test/resources/sql/sub-query.iq
+@@ -12359,3 +12359,55 @@ select dname from dept as d where exists (
+ (1 row)
+ 
+ !ok
++
++# [CALCITE-8112] `RelDecorrelator` loses rows with `NULL` in the correlated column when the sub-query has a `LEFT JOIN`
++# Checked in Postgres
++select count(*) as c
++from emp as e
++where exists (
++  select *
++  from dept as d
++  left join emp as e2 on e2.mgr = e.mgr);
+++----+
++| C  |
+++----+
++| 14 |
+++----+
++(1 row)
++
++!ok
++
++# [CALCITE-8112] `RelDecorrelator` loses rows with `NULL` in the correlated column when the sub-query has a `LEFT JOIN`
++# Checked in Postgres
++select count(*) as c
++from emp as m
++right join emp as e on m.empno = e.mgr
++where exists (
++  select *
++  from emp as e2
++  where e2.mgr is not distinct from e.mgr);
+++----+
++| C  |
+++----+
++| 14 |
+++----+
++(1 row)
++
++!ok
++
++# [CALCITE-8112] `RelDecorrelator` loses rows with `NULL` in the correlated column when the sub-query has a `LEFT JOIN`
++# Checked in Postgres
++select count(*) as c
++from emp as e
++where not exists (
++  select *
++  from (select * from dept as d where d.deptno = e.deptno) as d
++  left join emp as e2 on e2.deptno = d.deptno and e2.mgr = e.mgr);
+++---+
++| C |
+++---+
++| 0 |
+++---+
++(1 row)
++
++!ok
