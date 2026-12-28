@@ -6,7 +6,7 @@ Which open [Apache Calcite](https://calcite.apache.org) JIRA issues are already 
 
 Unofficial, and not affiliated with the Apache Software Foundation. The answers were produced by AI agents and have not been reviewed by a person, so check the evidence before you close or start work on an issue. The report explains how each answer was checked.
 
-JIRA data and pull requests are from 27 December 2026. Issues were checked against Calcite's main branch at [`6ffa08497`](https://github.com/apache/calcite/commit/6ffa08497) (26 December 2026). Nothing here updates automatically.
+JIRA data, pull requests and the mailing list archive are from 27 December 2026. Issues were checked against Calcite's main branch at [`6ffa08497`](https://github.com/apache/calcite/commit/6ffa08497) (26 December 2026). Nothing here updates automatically.
 
 ## Contents
 
@@ -18,6 +18,7 @@ JIRA data and pull requests are from 27 December 2026. Issues were checked again
 | `data/issues/` | the full JIRA record of each issue, with comments, links and worklogs (attachments are listed, not included) |
 | `data/prs/` | description, comments, reviews and status of the 704 pull requests related to unresolved issues |
 | `data/diffs/` | the code changes of those pull requests |
+| `data/mailing-list.tsv` | which [dev mailing list](https://lists.apache.org/list.html?dev@calcite.apache.org) threads name which issue, open or closed, with links (message text and addresses are not included) |
 
 ## Source and license
 
