@@ -10,7 +10,7 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
 
 ## How to read the report
 
-- **Status** is where the work on an issue stands. Each issue has exactly one status, and the links under it are the pull requests, commits or tickets it comes from.
+- **Status** is where the work on an issue stands. Each issue has exactly one status, and the links under it are the pull requests, commits or tickets it comes from. The filter can have several checked, and shows the issues with any of them.
 
   | Status | Meaning |
   |---|---|
