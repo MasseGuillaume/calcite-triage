@@ -4,9 +4,21 @@ Which open [Apache Calcite](https://calcite.apache.org) JIRA issues are already 
 
 **Report: https://masseguillaume.github.io/calcite-triage/**
 
-Unofficial, and not affiliated with the Apache Software Foundation. The answers were produced by AI agents and have not been reviewed by a person, so check the evidence before you close or start work on an issue. The report explains how each answer was checked.
+Unofficial, and not affiliated with the Apache Software Foundation. The answers were produced by AI agents and have not been reviewed by a person, so check the evidence before you close or start work on an issue. [How to read the report](#how-to-read-the-report) explains how each answer was checked.
 
 JIRA data, pull requests and the mailing list archive are from 27 December 2026. Issues were checked against Calcite's main branch at [`6ffa08497`](https://github.com/apache/calcite/commit/6ffa08497) (26 December 2026). Nothing here updates automatically.
+
+## How to read the report
+
+- **Source** is the PR, ticket or commit that resolved the issue. An open PR is marked *open*, and related ones *see*. Of the 427 fixed or likely fixed issues, 109 are marked *untraced*: they seem to work now, but the change that fixed them wasn't found.
+- **Level of effort** is a rough estimate of the work left for a developer who knows Calcite, including tests and review. XS: under half a day. S: half a day to 2 days. M: 3–5 days. L: 1–3 weeks. XL: over 3 weeks, or needs design agreement first.
+- **Confidence** (only in the CSV) is about the answer, not the effort. The report is sorted by answer, and within each answer high confidence comes first, then medium, then low. Check anything below high before closing an issue. Retest every “likely fixed” one.
+- **Basis** (only in the CSV) says what the answer mainly rests on: a commit, the code, a test, running a query on main, the ticket or PR discussion, or only the text of the ticket. 182 “not fixed” answers rest on ticket text alone, so some of those may already be fixed.
+- **PR status** describes the most relevant pull request. *Ready to merge*: approved, or only waiting for a merge. *In review*: active, with only minor comments left. *Needs work*: reviewers asked for real changes, or it fails its tests. *Stalled*: open, but inactive since before 2026. *Rejected*: reviewers did not want the change or the approach. For issues with a usable PR, effort is what is left to get it merged.
+- **Discussed on dev mailing list** says *discussed* when a thread names the issue or links to a pull request for it. The link opens the first such message in the newest thread, and the numbers after it open older threads. They cover 19,987 messages from people since May 2014. Automated mail is left out, and so are discussions that never give an issue or PR number. The links were matched by a script and added after the answers were written, so the answers do not take them into account.
+- AI agents read the full JIRA tickets and the full discussion on the 704 related pull requests. They looked at the pull requests’ code only where it could change an answer.
+- A person has not reviewed these answers. In spot checks, 30 of 30 sampled fixes matched the commit given for them, but a second round of checking still changed 54 answers, so expect some mistakes.
+- Adapters that need a live server, such as Druid, MongoDB and Elasticsearch, were mostly checked by reading code.
 
 ## Contents
 
