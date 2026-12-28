@@ -10,12 +10,57 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
 
 ## How to read the report
 
-- **State** is the issue's status in JIRA. *Unresolved*, the default, shows everything except Resolved.
-- **Source** is the PR, ticket or commit that resolved the issue. For a duplicate it is the issue it duplicates, marked *duplicate of*. An open PR is marked *open*, and related ones *see*. Of the 427 fixed or likely fixed issues, 109 are marked *untraced*: they seem to work now, but the change that fixed them wasn't found.
+- **Status** is where the work on an issue stands. Each issue has exactly one status, and the links under it are the pull requests, commits or tickets it comes from.
+
+  | Status | Meaning |
+  |---|---|
+  | No PR | no pull request found |
+  | In review | open PR, active, with only minor comments left |
+  | Needs work | open PR, but reviewers asked for real changes, or it fails its tests |
+  | Stalled | open PR, inactive since before 2026 |
+  | Rejected | reviewers did not want the change or the approach |
+  | PR closed | the PR was closed without being merged |
+  | Ready to merge | open PR, approved or only waiting for a merge |
+  | Partly merged | something was merged, but part of the issue is left |
+  | Merged | the fix is in |
+  | Reverted | the fix was merged, then taken out again |
+  | Untraced | it seems to work now, but the change that fixed it wasn't found |
+  | Duplicate | another issue covers it |
+  | Not needed | it no longer applies, or was resolved without a fix |
+
+  The usual path is as follows. An issue can become *Duplicate*, *Not needed* or *Untraced* from any point.
+
+  ```mermaid
+  stateDiagram-v2
+    [*] --> NoPR
+    NoPR: No PR
+    InReview: In review
+    NeedsWork: Needs work
+    PRClosed: PR closed
+    Ready: Ready to merge
+    Partly: Partly merged
+    NoPR --> InReview
+    InReview --> NeedsWork
+    NeedsWork --> InReview
+    InReview --> Stalled
+    NeedsWork --> Stalled
+    Stalled --> InReview
+    InReview --> Rejected
+    Stalled --> PRClosed
+    Rejected --> PRClosed
+    PRClosed --> InReview: new PR
+    InReview --> Ready
+    Ready --> Merged
+    Ready --> Partly
+    Partly --> InReview: next PR
+    Merged --> Reverted
+    Reverted --> InReview: new PR
+  ```
+- **JIRA state** is the issue's status in JIRA. *Unresolved*, the default, shows everything except Resolved.
 - **Level of effort** is a rough estimate of the work left for a developer who knows Calcite, including tests and review. XS: under half a day. S: half a day to 2 days. M: 3–5 days. L: 1–3 weeks. XL: over 3 weeks, or needs design agreement first.
 - **Confidence** (only in the CSV) is about the answer, not the effort. The report is sorted by answer, and within each answer high confidence comes first, then medium, then low. Check anything below high before closing an issue. Retest every “likely fixed” one.
 - **Basis** (only in the CSV) says what the answer mainly rests on: a commit, the code, a test, running a query on main, the ticket or PR discussion, or only the text of the ticket. 182 “not fixed” answers rest on ticket text alone, so some of those may already be fixed.
-- **PR status** (only in the CSV) describes the most relevant pull request. *Ready to merge*: approved, or only waiting for a merge. *In review*: active, with only minor comments left. *Needs work*: reviewers asked for real changes, or it fails its tests. *Stalled*: open, but inactive since before 2026. *Rejected*: reviewers did not want the change or the approach. For issues with a usable PR, effort is what is left to get it merged.
+- **PR status** (only in the CSV) describes the most relevant pull request, whatever the answer about the issue. For issues with a usable PR, effort is what is left to get it merged.
 - **Discussed on dev mailing list** says *Yes* when a thread names the issue or links to a pull request for it. *Yes* opens the first such message in the newest thread, and the numbers after it open older threads. They cover 19,987 messages from people since May 2014. Automated mail is left out, and so are discussions that never give an issue or PR number. The links were matched by a script and added after the answers were written, so the answers do not take them into account.
 - AI agents read the full JIRA tickets and the full discussion on the 704 related pull requests. They looked at the pull requests’ code only where it could change an answer.
 - A person has not reviewed these answers. In spot checks, 30 of 30 sampled fixes matched the commit given for them, but a second round of checking still changed 54 answers, so expect some mistakes.
