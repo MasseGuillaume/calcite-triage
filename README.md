@@ -10,6 +10,7 @@ JIRA data, pull requests and the mailing list archive are from 27 December 2026.
 
 ## How to read the report
 
+- **State** is the issue's status in JIRA. *Unresolved*, the default, shows everything except Resolved.
 - **Source** is the PR, ticket or commit that resolved the issue. An open PR is marked *open*, and related ones *see*. Of the 427 fixed or likely fixed issues, 109 are marked *untraced*: they seem to work now, but the change that fixed them wasn't found.
 - **Level of effort** is a rough estimate of the work left for a developer who knows Calcite, including tests and review. XS: under half a day. S: half a day to 2 days. M: 3–5 days. L: 1–3 weeks. XL: over 3 weeks, or needs design agreement first.
 - **Confidence** (only in the CSV) is about the answer, not the effort. The report is sorted by answer, and within each answer high confidence comes first, then medium, then low. Check anything below high before closing an issue. Retest every “likely fixed” one.
